@@ -2,6 +2,8 @@
 
 hex's only production deployment is an unprivileged Debian 13 system container on Daniel's Proxmox in the LAN; `compose.yaml` and the container image stay the development and CI path. OpenTofu with the `bpg/proxmox` provider creates the container, its static IP and a separate mount point `/var/lib/hex` (LibSQL, DuckDB and the Outbox) that is protected from destroy and included in Proxmox backups, so replacing the container keeps the state. `bun run deploy` runs `tofu apply` and then, over SSH, installs pinned Bun 1.4.2 and the server bundle, cross-built on the Mac by `scripts/build-server.ts --os linux --cpu x64 --libc glibc`, into `/opt/hex/releases/<git-sha>`; it runs `smoke.js` there, switches the `current` symlink, restarts the systemd unit and waits for `healthcheck.js`, switching back to the previous release on failure (`--app-only` skips Tofu).
 
+Superseded: production runs under docker compose on Daniel's Mac ([ADR 0008](0008-production-runs-under-compose-on-the-mac.md)).
+
 ## Considered Options
 
 - The existing image as a Proxmox OCI app container: a tech preview, and the distroless image has no shell or systemd to debug or supervise with.
