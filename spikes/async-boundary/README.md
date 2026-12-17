@@ -30,14 +30,14 @@ cancel from another handle, and `shutdown` consumes the boundary.
 | | A: [`SyncWorkers`](src/sync_workers.rs) | B: [`IsolatedRuntime`](src/isolated_runtime.rs) |
 | --- | --- | --- |
 | Threads | exactly `capacity` OS threads, started once | one OS thread running a current-thread Tokio runtime |
-| Admission | registry of admitted calls, `len < capacity` else `Refused::Busy`; never queues more than idle workers can take | `Semaphore::try_acquire_owned` else `Refused::Busy` |
-| Deadline | socket connect/read/write timeouts, recomputed before every blocking step; expired means `Timeout` before connecting or sending | `tokio::time::timeout_at` around the exchange (1 ms timer resolution), plus an expiry check before connecting and before sending |
+| Admission | `Refused::Busy` once the admitted calls (queued or running) reach `capacity` | `Semaphore::try_acquire_owned` else `Refused::Busy` |
+| Deadline | remaining budget checked before connect, `write_all` and each read; one write timeout for the whole `write_all` | `tokio::time::timeout_at` around the exchange (1 ms timer resolution), plus an expiry check before connecting and before sending |
 | Cancel | `shutdown(2)` on a clone of the call's socket wakes the blocked `read` | `Notify` races the exchange in `select!`; the losing future and its socket are dropped |
 | Shutdown | stop every admitted call as above, close the job queue, join every worker | drop the runtime on its own thread (every task dropped at its `.await`), join that thread |
 | Dependencies | std only | `tokio` 1.54.2 (`rt`, `net`, `time`, `sync`, `io-util`, `macros`) |
 
-The slot is released before `wait` returns, so "the next call is admitted" is a deterministic
-check, not a race.
+Both implementations release the slot before sending the outcome. The probes check reuse
+after `wait`, not the internal release-before-reply ordering.
 
 ## Probes
 
@@ -107,7 +107,7 @@ harness):
 | both: deadline as `Instant::now() + budget` | same two probes | "overflow when adding duration to instant", 5 of 5 runs |
 | A: `remaining()` returns `Ok(left)` for an expired deadline | `sync_workers::invalid_deadline_is_refused` | 1 ns call not `Timeout` |
 | B: no expiry checks in `exchange` | `isolated_runtime::invalid_deadline_is_refused` | listener's first connection carries `stall e`, not `stall f` |
-| B: no expiry check before connect (pre-send check kept) | same | same |
+| B: no expiry check before connect (pre-send check kept) | `isolated_runtime::invalid_deadline_is_refused` | listener's first connection is empty, not `stall f` |
 | A: `while let Ok(job) = queue.lock().unwrap().recv()` (the historical bug below) | `shutdown_joins_every_worker` | watchdog, 10.01 s |
 | B: `std::mem::forget(runtime)` after `block_on` | `shutdown_joins_the_runtime_thread` | watchdog, 10.01 s |
 | A: `finish` keeps `state.socket` | `sync_workers::deadline_releases_the_slot` | "peer event" (no close while a `Canceller` is held), 5.31 s |
@@ -118,7 +118,8 @@ pre-connect checks are proven; removing B's pre-send check alone leaves every te
 
 ## Evidence
 
-Observed on 2026-12-17, debug build, `cargo test --locked -- --nocapture --test-threads=1`.
+Abridged output from the 2026-12-17 debug run of `cargo test --locked -- --nocapture --test-threads=1`.
+The shutdown rows time the end of two stalled calls; the separate unit tests witness thread exit.
 
 macOS 27.2.1 (Darwin 27.2.0, arm64, Apple M4 Max, 16 cores), rustc 1.100.1:
 
@@ -177,19 +178,22 @@ named, the crate source.
 | SMTP | lettre 0.11.26 | none for `SmtpTransport` | `impl Transport for SmtpTransport` is blocking with `SmtpTransportBuilder::timeout` (`src/transport/smtp/transport.rs`); Tokio is optional (`tokio1`) |
 | Slack Socket Mode | tungstenite 0.30.0 | none | blocking `WebSocket<Stream: Read + Write>`; `client(request, stream)` takes a caller-owned stream |
 | Slack Socket Mode | slack-morphism 2.35.0 | Tokio | the Socket Mode client lives in `src/hyper_tokio/socket_mode`, gated by feature `hyper-base`, which enables Tokio (`rt-multi-thread`, `signal`) and tokio-tungstenite |
-| HTTP | ureq 3.6.0 | none | blocking; `timeout_global` bounds a whole request; owns its sockets |
+| HTTP | ureq 3.6.0 | none | blocking; `timeout_global` budgets a request; default agent manages its sockets |
 | HTTP | reqwest 0.13.5 | Tokio | Tokio is a non-optional dependency. `reqwest::blocking` spawns its own thread running a current-thread Tokio runtime (`src/blocking/client.rs`, `thread::Builder` and `block_on`) |
-| Model client | rig-core 0.47.2 | an executor; Tokio only with the optional `reqwest` feature | async API (`futures`); Tokio is only a dev-dependency. The transport is pluggable (`rig_http::http_client::HttpClientExt`); the bundled one, `rig-reqwest` 0.47.2, is behind feature `reqwest` (not default: `default = ["derive", "rustls"]`, and `rustls = ["rig-reqwest?/rustls", …]` is weak) and depends on reqwest and on `rig-http` with its `tokio` feature |
+| Model client | rig-core 0.47.2 | an executor; Tokio with either bundled transport on native targets | pluggable transport; [`reqwest` and `tungstenite` are opt-in](https://docs.rs/crate/rig-core/0.47.2/features). They enable [`rig-reqwest`](https://docs.rs/crate/rig-reqwest/0.47.2/source/Cargo.toml) and [`rig-tungstenite`](https://docs.rs/crate/rig-tungstenite/0.47.2/source/Cargo.toml.orig), respectively; both pull Tokio |
 | Workflow engine | restate-sdk 0.14.0 | Tokio | non-optional `tokio` (`sync`, `time`); default `http_server` adds hyper and Tokio `net`, `signal`, `macros` |
 | Workflow engine | durare 0.5.0 | Tokio | non-optional `tokio` (`full`) and `sqlx` with `runtime-tokio` |
 
-So a runtime is forced only by the async-only candidates: the model client (Rig: an executor,
-Tokio with its bundled reqwest transport) and either
-workflow engine candidate. Mail, SMTP, SQLite, Socket Mode and plain HTTP all have synchronous
-options. Engine choice stays with its own spike; if it picks Restate or Durare, that engine's
-runtime is its adapter's concern, not Application's.
+Rig requires an executor, and both engine candidates require Tokio. Mail, SMTP, SQLite,
+Socket Mode and plain HTTP have synchronous options; a synchronous API such as
+`reqwest::blocking` can still hide a runtime. [#76](https://github.com/stibbons-ai/hex/issues/76)
+assigns engine selection to a separate spike.
 
 ## Recommendation: smallest viable boundary
+
+Proposed for V1, not a library selection. [#76](https://github.com/stibbons-ai/hex/issues/76)
+says: “Prefer synchronous business logic; isolate async runtimes where justified. Bound
+external operations, retries, connection liveness and reconnects.”
 
 1. Keep Application and Domain synchronous. Ports are synchronous traits returning typed
    outcomes; no `async fn`, `Future` or runtime type crosses a port.
@@ -215,13 +219,21 @@ dependency forces a runtime, not as a general concurrency model.
 
 ## Limitations
 
-- **Cancelling blocking I/O works only on a socket the boundary owns.** A cancels by
-  `shutdown(2)` on its own socket clone. A library that owns its connection (lettre
-  `SmtpTransport`, ureq) cannot be cancelled that way; abandoning the wait leaves the worker
-  occupied until the library's own timeout, so the slot stays used (bounded, not freed). imap
-  and tungstenite accept a caller-owned stream, so A's technique applies there. Connect is not
-  interruptible in A; only its deadline bounds it. A call stopped before a worker picks it up
-  still connects once, then closes without sending (unit-tested).
+- **A's per-call cancellation requires a socket the boundary controls.** A calls `shutdown(2)`
+  on its own socket clone. With library-owned I/O, abandoning the wait does not stop the
+  worker; keeping the slot occupied bounds concurrency, not time. IMAP and tungstenite
+  accept a caller-owned stream. ureq defaults to owning its connections but supports
+  a custom connector via an unversioned API; its
+  [`Agent::shutdown`](https://docs.rs/crate/ureq/3.6.0/source/src/agent.rs) interrupts all
+  registered connections across that agent's clones, not one request or a pending DNS lookup
+  or connect. These are source findings, not provider probes.
+- **A requires explicit `shutdown` to stop and join its workers.** Dropping it closes the
+  queue but does not stop or join admitted work. A's connect is bounded by the call's
+  remaining budget, not interrupted by stop. A call stopped before socket attachment can
+  still connect and close without sending.
+- **The fixture sends one line or stalls.** B stops reading at the first newline. A reads
+  until its accumulated buffer ends in a newline, so trailing bytes can change the result
+  rather than being ignored.
 - **Abandoning a wait does not cancel a syscall already in the kernel** and never undoes a
   remote effect: bytes already written may have reached the peer, and an SMTP server may have
   accepted a message whose reply was lost. That is an uncertain outcome, per #76, not a
@@ -242,13 +254,15 @@ dependency forces a runtime, not as a general concurrency model.
   the queued lookups behind them, and `Runtime::shutdown_timeout` only stops waiting: the
   threads stay detached. Neither makes it equivalent to a non-blocking resolver. Separately,
   `rig-http` 0.47.2 polls every request with the current Tokio handle or, outside a runtime, a
-  process-wide fallback multi-thread runtime (`worker_threads(1)`, never shut down;
-  `src/runtime.rs`), the same hidden runtime as `reqwest::blocking`.
+  [process-wide fallback runtime](https://docs.rs/crate/rig-http/0.47.2/source/src/runtime.rs)
+  with one worker thread that lives for the rest of the process. This differs from
+  `reqwest::blocking`'s per-client runtime thread, joined when the last client handle drops.
 - **B cancels at `.await` points only.** Blocking code inside a task (or `spawn_blocking`,
   `tokio::fs`, DNS through `ToSocketAddrs`) is not interrupted, and dropping a runtime waits for
   its blocking-pool work. The spike uses none of these and connects to a resolved `SocketAddr`.
-- A stop that races a finished exchange reports the stop (`Cancelled`/`Shutdown`), not the
-  response.
+- **Completion can win a stop race.** A returns a stop recorded before `Slot::finish`;
+  B's `select!` can choose completion if both branches are ready. A late stop cannot
+  change an outcome already determined.
 - **Deadlines are checked, not enforced in real time.** Both check expiry before connecting
   and before sending, but a deadline that passes during a step is noticed only by that step's
   timeout (A: socket timeouts; B: Tokio's timer, 1 ms resolution). So a late `Ok` is possible
