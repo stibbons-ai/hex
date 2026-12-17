@@ -85,7 +85,7 @@ macro_rules! uuid_id {
 }
 
 uuid_id!(
-    /// One Intake, keyed by its normalized Message-ID.
+    /// One Intake, keyed by its Message-ID without angle brackets, case retained.
     IntakeId,
     "intake"
 );
@@ -95,7 +95,9 @@ uuid_id!(
     "doc"
 );
 uuid_id!(
-    /// One DocumentReceived handoff: the logical work its consumer runs once.
+    /// One DocumentReceived handoff. The spike also uses it as the key of its single
+    /// consumer's workflow; #76's independent Filing and Forwarding consumers would each need
+    /// an event × consumer key, which the spike does not exercise.
     DocumentReceivedId,
     "docrcv"
 );
@@ -311,7 +313,9 @@ impl From<DocumentReceived> for DocumentReceivedWire {
     }
 }
 
-/// Port: durably accept an Intake and publish its handoffs. Idempotent per [`IntakeId`].
+/// Port: durably accept an Intake and publish its handoffs. Idempotent per [`IntakeId`] only
+/// while the engine retains the Intake's history: Restate forgets a completed key after its
+/// retention (1 day by default) and then accepts and runs the same Intake again.
 pub trait IntakeWorkflow {
     fn accept(&self, intake: &Intake) -> Result<Acceptance, AcceptError>;
 }
@@ -327,7 +331,8 @@ pub enum Acceptance {
 pub enum AcceptError {
     /// Nothing was accepted; retrying is safe.
     Unavailable,
-    /// Acceptance may or may not have happened; retrying is safe because acceptance is idempotent.
+    /// Acceptance may or may not have happened; retrying is safe within the engine's retention,
+    /// where acceptance is idempotent (see [`IntakeWorkflow`]).
     Uncertain,
 }
 
@@ -484,6 +489,10 @@ mod tests {
             format!("intake_{}", id.uuid().simple()).parse::<IntakeId>(),
             Err(IdError::Malformed)
         );
+        assert_eq!(
+            "intake_not-a-uuid".parse::<IntakeId>(),
+            Err(IdError::Malformed)
+        );
     }
 
     #[test]
@@ -521,7 +530,36 @@ mod tests {
             MessageId::parse("<no-at>").unwrap_err(),
             IntakeError::MessageId
         );
+        let at_length = |n: usize| format!("<{}@b>", "a".repeat(n - 2));
+        assert!(MessageId::parse(&at_length(995)).is_ok());
+        assert_eq!(
+            MessageId::parse(&at_length(996)).unwrap_err(),
+            IntakeError::MessageId
+        );
+        assert_eq!(
+            MessageId::parse("<@b>").unwrap_err(),
+            IntakeError::MessageId
+        );
+        for raw in [
+            "<a b@c>",
+            "<a\u{7f}@c>",
+            "<a\u{e9}@c>",
+            "<a<b@c>",
+            "<a>b@c>",
+        ] {
+            assert_eq!(
+                MessageId::parse(raw).unwrap_err(),
+                IntakeError::MessageId,
+                "{raw:?}"
+            );
+        }
         let id = MessageId::parse("<a@b>").unwrap();
+        assert_eq!(id.as_str().len(), 3, "shortest valid Message-ID");
+        let zero = serde_json::to_string(&Intake::new(id.clone(), 1).unwrap())
+            .unwrap()
+            .replace("\"document_count\":1", "\"document_count\":0");
+        assert!(zero.contains("\"document_count\":0"));
+        assert!(serde_json::from_str::<Intake>(&zero).is_err());
         assert_eq!(
             Intake::new(id.clone(), 0).unwrap_err(),
             IntakeError::DocumentCount

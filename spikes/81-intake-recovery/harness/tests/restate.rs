@@ -13,6 +13,14 @@ fn recovers_partial_fan_out() -> Result<()> {
     scenarios::recovers_partial_fan_out(&mut Restate::new("recovers-partial-fan-out")?)
 }
 
+/// The server keeps the invocation accepted while the endpoint is down and runs it once when
+/// the worker returns.
+#[test]
+fn accepted_while_down_runs_once() -> Result<()> {
+    scenarios::accepted_while_down_runs_once(&mut Restate::new("accepted-while-down")?)?;
+    Ok(())
+}
+
 #[test]
 fn duplicate_submission_starts_once() -> Result<()> {
     scenarios::duplicate_submission_starts_once(&mut Restate::new("duplicate-submission")?)

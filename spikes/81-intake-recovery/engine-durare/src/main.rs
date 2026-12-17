@@ -75,8 +75,12 @@ fn run() -> Result<(), String> {
 
 async fn worker(args: &Args, db: &str, app_version: &str) -> Result<(), String> {
     let engine = engine(args, db, app_version).await?;
-    engine.launch().await.map_err(|e| e.to_string())?;
+    // Recover before `launch`: `launch` starts the queue dispatchers, and a later `recover`
+    // would requeue a run a dispatcher had just claimed (live, not stopped) and run it twice.
+    // `recover` requires every selected run's previous execution to have stopped; the harness
+    // runs one worker per database and SIGKILLs it before starting the next.
     let recovered = engine.recover().await.map_err(|e| e.to_string())?;
+    engine.launch().await.map_err(|e| e.to_string())?;
     announce(format_args!("READY recovered={recovered}"));
     std::future::pending::<()>().await;
     Ok(())
@@ -206,7 +210,9 @@ impl IntakeWorkflow for DurareIntakes {
             &self.app_version,
         );
         row.queue_name = Some(INTAKE_QUEUE.to_owned());
-        // `insert_workflow_status` is DO NOTHING on conflict and reports whether it inserted.
+        // Through the `StateProvider` SPI, not `Client::enqueue`: only the SPI reports whether
+        // the row was inserted (DO NOTHING on conflict), which separates `Accepted` from
+        // `AlreadyAccepted`. Ties this adapter to Durare's `workflow_status` row schema.
         match self
             .runtime
             .block_on(self.provider.insert_workflow_status(row))

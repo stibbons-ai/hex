@@ -266,6 +266,8 @@ pub trait Engine {
     fn start(&mut self, spec: WorkerSpec) -> Result<()>;
     /// SIGKILLs the worker and, for an engine server, the server too.
     fn kill(&mut self);
+    /// SIGKILLs only the worker; an engine server stays up and keeps accepting.
+    fn stop_worker(&mut self) -> Result<()>;
     /// Restarts killed engine infrastructure without a worker, to read durable state.
     fn restart_infrastructure(&mut self) -> Result<()>;
     fn worker(&mut self) -> &mut Process;
@@ -373,6 +375,11 @@ impl Engine for Durare {
         if let Some(worker) = &mut self.worker {
             worker.kill();
         }
+    }
+
+    fn stop_worker(&mut self) -> Result<()> {
+        self.kill();
+        Ok(())
     }
 
     fn restart_infrastructure(&mut self) -> Result<()> {
@@ -614,6 +621,27 @@ impl Engine for Restate {
         if let Some(mut server) = self.server.take() {
             server.kill();
         }
+    }
+
+    /// Also proves the registered endpoint is gone: a connection to its port is refused.
+    fn stop_worker(&mut self) -> Result<()> {
+        if let Some(worker) = &mut self.worker {
+            worker.kill();
+        }
+        if TcpStream::connect(("127.0.0.1", self.worker_port)).is_ok() {
+            return Err(HarnessError::Process(format!(
+                "worker endpoint 127.0.0.1:{} still accepts connections",
+                self.worker_port
+            )));
+        }
+        evidence(
+            self,
+            format_args!(
+                "worker stopped; endpoint 127.0.0.1:{} refuses connections",
+                self.worker_port
+            ),
+        );
+        Ok(())
     }
 
     fn restart_infrastructure(&mut self) -> Result<()> {

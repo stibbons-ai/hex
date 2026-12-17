@@ -249,6 +249,64 @@ pub fn recovers_partial_fan_out(engine: &mut impl Engine) -> Result<()> {
     Ok(())
 }
 
+/// An Intake accepted while no worker runs executes once when a worker starts: one set of
+/// raw parent `HANDOFF` lines and one peer attempt per consumer. The peer holds every
+/// consumer, so a second execution cannot hide behind a finished child. Returns the Intake
+/// for engine-specific checks of the started worker.
+pub fn accepted_while_down_runs_once(engine: &mut impl Engine) -> Result<Intake> {
+    let peer = Peer::start(Reply::Hold)?;
+    let intake = intake("accepted-while-down");
+    // Restate accepts work only for a registered deployment: register, then stop the worker.
+    engine.start(spec(&peer))?;
+    engine.stop_worker()?;
+    assert_eq!(engine.accept(&intake)?, Acceptance::Accepted);
+    let queued = snapshot(engine, &intake, "accepted with no worker")?;
+    assert_eq!(
+        (queued.intake, queued.handoffs.len()),
+        (RunState::Unfinished, 0),
+        "engine: nothing may run without a worker"
+    );
+
+    engine.start(spec(&peer))?;
+    progress_until(
+        engine,
+        &intake,
+        "Intake succeeded with five handoffs",
+        SETTLE,
+        |p| p.intake == RunState::Succeeded && p.handoffs.len() == 5,
+    )?;
+    eventually("five consumer attempts", SETTLE, || {
+        Ok((peer.deliveries().len() >= 5).then_some(()))
+    })?;
+    // A second execution would announce again and, for a consumer, deliver again; the held
+    // attempts stay open for the consumer deadline (30 s), longer than this window.
+    std::thread::sleep(Duration::from_secs(3));
+    let announcements = announced(engine.worker(), &intake);
+    evidence(
+        engine,
+        format_args!("worker announced positions {announcements:?}"),
+    );
+    assert_eq!(
+        announcements,
+        [0, 1, 2, 3, 4],
+        "engine: the Intake ran more than once"
+    );
+    for event in events(&intake) {
+        assert_eq!(
+            peer.attempts(event.id),
+            1,
+            "engine: consumer {} attempts",
+            event.id
+        );
+    }
+    assert_eq!(peer.deliveries().len(), 5, "engine: total peer attempts");
+    evidence(
+        engine,
+        format_args!("diagnose: {}", engine.diagnose(&intake)?),
+    );
+    Ok(intake)
+}
+
 /// Duplicate submissions, concurrent and after completion and restart, start one run.
 pub fn duplicate_submission_starts_once(engine: &mut impl Engine) -> Result<()> {
     let peer = Peer::start(Reply::Ok)?;

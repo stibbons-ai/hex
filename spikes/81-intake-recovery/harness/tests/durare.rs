@@ -12,6 +12,36 @@ fn recovers_partial_fan_out() -> Result<()> {
     scenarios::recovers_partial_fan_out(&mut Durare::new("recovers-partial-fan-out")?)
 }
 
+/// Recovery runs before `launch` starts the dispatchers, so it never requeues the Intake
+/// row the new worker's dispatcher claims: nothing recovered, the Intake row never bumped.
+#[test]
+fn accepted_while_down_runs_once() -> Result<()> {
+    let mut engine = Durare::new("accepted-while-down")?;
+    let intake = scenarios::accepted_while_down_runs_once(&mut engine)?;
+    let ready = engine.worker().wait_line("READY", Duration::ZERO)?;
+    assert_eq!(
+        ready, "READY recovered=0",
+        "engine: recovery took an ENQUEUED row"
+    );
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&engine.diagnose(&intake)?)
+        .map_err(|e| harness::HarnessError::Process(e.to_string()))?;
+    let attempts: Vec<(&str, i64)> = rows
+        .iter()
+        .map(|r| {
+            (
+                r["name"].as_str().unwrap_or("?"),
+                r["recovery_attempts"].as_i64().unwrap_or(-1),
+            )
+        })
+        .collect();
+    assert_eq!(rows.len(), 6, "engine: Intake and five consumer rows");
+    assert!(
+        attempts.iter().all(|&(_, n)| n == 0),
+        "engine: recovery_attempts per row: {attempts:?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn duplicate_submission_starts_once() -> Result<()> {
     scenarios::duplicate_submission_starts_once(&mut Durare::new("duplicate-submission")?)
@@ -130,12 +160,25 @@ fn other_app_version_leaves_old_history_unrecovered() -> Result<()> {
     let intake = scenarios::intake("app-version");
     scenarios::crash_after_three(&mut engine, &peer, &intake, false)?;
     peer.set_default(Reply::Ok);
+    let attempts_before = peer.deliveries().len();
 
     engine.set_app_version("spike-81-next");
     engine.start(spec(&peer))?;
     let ready = engine.worker().wait_line("READY", Duration::from_secs(1))?;
     std::thread::sleep(Duration::from_secs(5));
     let progress = scenarios::snapshot(&engine, &intake, "under another app version")?;
+    assert_eq!(
+        peer.deliveries().len(),
+        attempts_before,
+        "engine: another version attempted an old consumer"
+    );
+    assert!(
+        progress
+            .handoffs
+            .iter()
+            .all(|h| h.state == RunState::Unfinished),
+        "engine: old handoffs must stay unfinished: {progress:?}"
+    );
     assert_eq!(
         ready, "READY recovered=0",
         "engine: other version recovered old runs"
