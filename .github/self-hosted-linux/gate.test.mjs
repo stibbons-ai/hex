@@ -1,4 +1,4 @@
-// Offline fixtures for gate.mjs: `node --test .github/n5/gate.test.mjs`.
+// Offline fixtures for gate.mjs: `node --test .github/self-hosted-linux/gate.test.mjs`.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -64,7 +64,7 @@ function baseEnv(GITHUB_EVENT_NAME, actor, triggering, env) {
     GITHUB_ACTOR: actor.login,
     GITHUB_ACTOR_ID: String(actor.id),
     GITHUB_TRIGGERING_ACTOR: triggering.login,
-    N5_ENABLED: "true",
+    SELF_HOSTED_LINUX_ENABLED: "true",
     ...env,
   };
 }
@@ -113,22 +113,22 @@ test("trusted push to main runs the pushed commit", async () => {
   assert.deepEqual(await run(pushEvent({ actor: igor })), { run: true, sha: MAIN_SHA });
 });
 
-test("disabled or missing N5_ENABLED skips everything", async () => {
-  for (const N5_ENABLED of ["false", "1", " true ", undefined]) {
-    assert.equal((await run(prEvent({ env: { N5_ENABLED } }))).run, false);
-    assert.equal((await run(pushEvent({ env: { N5_ENABLED } }))).run, false);
+test("disabled or missing SELF_HOSTED_LINUX_ENABLED skips everything", async () => {
+  for (const SELF_HOSTED_LINUX_ENABLED of ["false", "1", " true ", undefined]) {
+    assert.equal((await run(prEvent({ env: { SELF_HOSTED_LINUX_ENABLED } }))).run, false);
+    assert.equal((await run(pushEvent({ env: { SELF_HOSTED_LINUX_ENABLED } }))).run, false);
   }
 });
 
 test("activation matches Actions' case-insensitive comparison", async () => {
-  for (const N5_ENABLED of ["TRUE", "True"]) {
-    assert.equal((await run(prEvent({ env: { N5_ENABLED } }))).run, true);
-    assert.equal((await run(pushEvent({ env: { N5_ENABLED } }))).run, true);
+  for (const SELF_HOSTED_LINUX_ENABLED of ["TRUE", "True"]) {
+    assert.equal((await run(prEvent({ env: { SELF_HOSTED_LINUX_ENABLED } }))).run, true);
+    assert.equal((await run(pushEvent({ env: { SELF_HOSTED_LINUX_ENABLED } }))).run, true);
   }
 });
 
 test("CLI publishes only approvals, fails refused main pushes and skips fork PRs", (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "n5-gate-"));
+  const dir = mkdtempSync(join(tmpdir(), "self-hosted-linux-gate-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const GITHUB_EVENT_PATH = join(dir, "event.json");
   const GITHUB_OUTPUT = join(dir, "output");
@@ -148,8 +148,8 @@ test("CLI publishes only approvals, fails refused main pushes and skips fork PRs
   cli(pushEvent({ actor: igor, env: { GITHUB_RUN_ATTEMPT: "2" } }), 0, /approved/, `run=true\nsha=${MAIN_SHA}\nattempt=2\n`);
   cli(pushEvent({ actor: igor }), 1, /::error::.*attempt/);
   cli(pushEvent({ actor: igor, env: { GITHUB_RUN_ATTEMPT: "" } }), 1, /::error::.*attempt/);
-  cli(pushEvent({ actor: otherBot, env: { N5_ENABLED: "TRUE" } }), 1, /::error::.*not trusted/);
-  cli(pushEvent({ env: { N5_ENABLED: "false" } }), 0, /::notice::/);
+  cli(pushEvent({ actor: otherBot, env: { SELF_HOSTED_LINUX_ENABLED: "TRUE" } }), 1, /::error::.*not trusted/);
+  cli(pushEvent({ env: { SELF_HOSTED_LINUX_ENABLED: "false" } }), 0, /::notice::/);
   cli(prEvent({ pull: pr({ head: { sha: HEAD, repo: fork } }) }), 0, /::notice::/);
 });
 
