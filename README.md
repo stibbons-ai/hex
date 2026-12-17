@@ -77,6 +77,8 @@ hex is MIT ([LICENSE](LICENSE)); dependency licences are in [THIRD_PARTY_NOTICES
 ## More
 
 - [eval/README.md](eval/README.md): the public synthetic eval fixtures (data only, no runnable eval).
+- [spikes/async-boundary](spikes/async-boundary/README.md): the #80 spike on isolating async I/O
+  from synchronous Rust (experiment and findings, not part of V1).
 - [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES): dependency licences.
 - The retired TypeScript workspace (server, Intake, chat channels, evals) is kept in the signed
   tag [`archive/typescript-v1`](https://github.com/stibbons-ai/hex/tree/archive/typescript-v1)

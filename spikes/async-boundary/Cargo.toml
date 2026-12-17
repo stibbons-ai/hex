@@ -1,0 +1,10 @@
+[package]
+name = "async-boundary"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100.1"
+description = "Spike #80: bounded synchronous workers versus an isolated async runtime"
+publish = false
+
+[dependencies]
+tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
