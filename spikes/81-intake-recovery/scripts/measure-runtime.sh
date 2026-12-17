@@ -2,7 +2,8 @@
 # Measures what FINDINGS.md "Deployment and runtime" reports: release binary sizes, idle
 # RSS and listening sockets of an idle Durare worker, restate-server and Restate worker.
 #   scripts/measure-runtime.sh
-# Loopback only, temporary state; kills only the PIDs it started.
+# Loopback only, temporary state; kills only the PIDs it started. Fails unless the socket
+# inventory succeeds and matches the configured listeners (scripts/check-sockets.sh).
 set -eu
 cd "$(dirname "$0")/.."
 server=${RESTATE_SERVER_BIN:-.tools/restate-server}
@@ -21,17 +22,20 @@ worker_args="--peer 127.0.0.1:9 --deadline-ms 700 --attempts 3"
 
 echo "== $(date -u +%Y-%m-%dT%H:%MZ), $(uname -sm), $("$server" --version)"
 echo "== release sizes (bytes)"
-ls -lL "$durare" "$restate" "$server" | awk '{ print $5, $NF }'
+ls -lL "${durare#"$PWD"/}" "${restate#"$PWD"/}" "$server" | awk '{ print $5, $NF }'
 
 "$durare" worker --db "sqlite:$state/state.db?mode=rwc" --app-version spike-81 $worker_args > "$state/durare.out" 2>&1 &
+durare_pid=$!
 pids="$pids $!"
 env -i RESTATE_BASE_DIR="$state/restate" RESTATE_NODE_NAME=measure RESTATE_LISTEN_MODE=tcp \
   RESTATE_BIND_ADDRESS="127.0.0.1:$fabric" RESTATE_ADVERTISED_ADDRESS="http://127.0.0.1:$fabric/" \
   RESTATE_ADMIN__BIND_ADDRESS="127.0.0.1:$admin" RESTATE_INGRESS__BIND_ADDRESS="127.0.0.1:$ingress" \
   RESTATE_DISABLE_TELEMETRY=true RESTATE_ADMIN__DISABLE_WEB_UI=true RESTATE_DISABLE_PROMETHEUS=true \
   RESTATE_DEFAULT_NUM_PARTITIONS=4 "$server" --no-logo > "$state/server.out" 2>&1 &
+server_pid=$!
 pids="$pids $!"
 "$restate" worker --listen "127.0.0.1:$endpoint" $worker_args > "$state/worker.out" 2>&1 &
+worker_pid=$!
 pids="$pids $!"
 tries=0
 until curl -sf "http://127.0.0.1:$admin/health" > /dev/null; do
@@ -46,8 +50,5 @@ for pid in $pids; do
   kill -0 "$pid" 2>/dev/null || { echo "process $pid exited early" >&2; cat "$state"/*.out >&2; exit 1; }
 done
 echo "== idle ${idle}s after registration, no Intake accepted: RSS (KiB)"
-ps -o pid=,rss=,comm= -p "$(echo $pids | tr ' ' ,)"
-echo "== listening sockets of those PIDs"
-lsof -nP -a -p "$(echo $pids | tr ' ' ,)" -iTCP -sTCP:LISTEN | awk '{ print $1, $2, $9 }'
-echo "== UDP sockets of those PIDs (none expected)"
-lsof -nP -a -p "$(echo $pids | tr ' ' ,)" -iUDP || true
+ps -o pid=,rss=,ucomm= -p "$(echo $pids | tr ' ' ,)"
+scripts/check-sockets.sh "$durare_pid" "$server_pid" "$worker_pid" "$fabric" "$admin" "$ingress" "$endpoint"

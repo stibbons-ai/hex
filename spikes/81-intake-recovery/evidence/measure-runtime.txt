@@ -1,0 +1,19 @@
+== 2026-12-17T21:38Z, Darwin arm64, restate-server 1.8.2
+== release sizes (bytes)
+241739040 .tools/restate-server
+9048304 target/release/intake-durare
+10548256 target/release/intake-restate
+REGISTERED dp_117PJljqWTOSt1wqhbmXeKZ
+== idle 20s after registration, no Intake accepted: RSS (KiB)
+24737  12656 intake-durare   
+24738 168720 restate-server  
+24739   8704 intake-restate  
+== listening TCP sockets of PIDs 24737,24738,24739 (raw lsof)
+COMMAND     PID     USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME
+restate-s 24738      501    9u  IPv4 0x2e4a74fdfa7a1e05      0t0  TCP 127.0.0.1:52474 (LISTEN)
+restate-s 24738      501   10u  IPv4 0x6f317f1293a4726e      0t0  TCP 127.0.0.1:52473 (LISTEN)
+restate-s 24738      501   11u  IPv4 0xaac6924938120e67      0t0  TCP 127.0.0.1:52471 (LISTEN)
+intake-re 24739      501    9u  IPv4 0x5f973b744d8425f7      0t0  TCP 127.0.0.1:52475 (LISTEN)
+== TCP verdict: exactly server 24738 on 127.0.0.1 fabric 52471, admin 52473, ingress 52474 and worker 24739 on endpoint 127.0.0.1:52475; none for Durare 24737
+== UDP sockets of PIDs 24737,24738,24739 (raw lsof)
+== UDP verdict: none (lsof exit 1, no output)
