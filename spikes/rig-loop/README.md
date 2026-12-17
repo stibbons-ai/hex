@@ -65,7 +65,10 @@ assistant turns a request holds, so any regenerated turn would show as a duplica
   a `tool_use` with an empty id or an id repeated in the turn → `Permanent(InvalidOutput)` (Rig
   would give it a local id that replay cannot pair with its result, sending a synthetic error in
   place of the real one). In each case only the prompt stays in the state file, no tool runs, and
-  a rerun asks afresh from the prompt.
+  a rerun asks afresh from the prompt. A `tool_use` reusing a call id from an earlier turn →
+  `Permanent(InvalidOutput)` before it is recorded or run (it would share that call's operation
+  identity, and Rig renames it on the wire, so stored and sent ids would differ); the earlier
+  turn and its results stay.
 - A 500 after the first turn's three tool results: `Retryable(Unavailable { status: 500 })`,
   nothing appended; the restart sends the identical request, runs only `toolu_4`, finishes.
 - Tampered state: a neutral tool name (another valid tool), arguments or text disagreeing with
@@ -85,9 +88,14 @@ assistant turns a request holds, so any regenerated turn would show as a duplica
   passes the check and replays canonically: observed, the thinking text goes out as a plain
   `text` block (`plan`) with no signature. A foreign continuation `format` is rebuilt from the neutral fields
   and resumes, but the thinking block is gone from the replayed turn (the continuation data is
-  required, not decorative); that rebuild with an empty tool name → `Permanent(InvalidState)`
-  before any effect; unparsable JSON or an unknown field → `store failure: invalid data` with no
-  traffic.
+  required, not decorative). On both paths, before format selection, a stored turn with an empty
+  tool name, an empty call id, a call id repeated in the turn (also when edited alike in both
+  copies) or arguments that do not reach the wire unchanged (a JSON string or array; Rig would
+  send a parsed object or `{}`) → `Permanent(InvalidState)` before any effect or request. A
+  stored continuation whose `stop` is a failure (`error` or `aborted`) → `Permanent(InvalidState)`
+  likewise: Rig's history adapt drops an `error` turn with its results and replays only the text
+  of an `aborted` one. Not checked: call ids repeated across stored turns. Unparsable JSON or an
+  unknown field → `store failure: invalid data` with no traffic.
 
 Loop (`tests/agent_loop.rs`, library with an in-memory store and fake ports):
 
@@ -181,7 +189,9 @@ log or conversation storage; the loop, persistence, limits and recovery are hex'
   that call (`toolu_3` above). Recorded successes are never repeated; anything unrecorded may be.
   Mutating tools must deduplicate by the call id (the stable operation identity passed to the
   tool), as #76 requires for `retry_workflow`. Provider call ids carry no global uniqueness
-  guarantee, so a production key should combine the Conversation and the call id.
+  guarantee, so a production key should combine the Conversation and the call id; that key is
+  unique only because the adapter refuses a new turn reusing a recorded call id (hand-edited state
+  repeating an id across turns is not detected).
 - Model calls are also at-least-once across the effect/save gap: a crash after the provider
   answered and before the turn is saved repeats the request (cost, not correctness, since a
   completion has no side effect).

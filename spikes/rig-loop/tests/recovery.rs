@@ -361,6 +361,33 @@ fn empty_or_repeated_tool_call_ids_are_rejected_and_never_recorded() {
     }
 }
 
+#[test]
+fn provider_id_reused_from_an_earlier_turn_is_rejected_before_any_effect() {
+    let call = |key: &str| json!([{"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"key": key}}]);
+    let peer = Peer::start(move |request| match assistant_turns(request) {
+        0 => message(call("a"), "tool_use"),
+        _ => message(call("b"), "tool_use"),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let output = run(&peer, dir.path(), None, &[]);
+    assert_eq!(stderr(&output), "permanent model failure: InvalidOutput");
+    assert_eq!(
+        effects(dir.path()),
+        ["toolu_1 lookup"],
+        "only the first call"
+    );
+    assert_eq!(
+        state(dir.path())
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["kind"].clone())
+            .collect::<Vec<_>>(),
+        ["user", "assistant", "tool_result"]
+    );
+    assert_eq!(peer.requests().len(), 2);
+}
+
 /// A state directory holding the prompt and the first scripted turn.
 fn after_first_turn(peer: &Peer) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -377,7 +404,7 @@ fn edit_first_turn(dir: &Path, edit: impl FnOnce(&mut Value)) {
 #[test]
 fn continuation_disagreeing_with_neutral_fields_is_refused_before_any_effect() {
     type Tamper = fn(&mut Value);
-    let tampers: [(&str, Tamper); 6] = [
+    let tampers: [(&str, Tamper); 9] = [
         // A different valid tool: the loop would run it, the replay name the other.
         ("name", |turn| {
             turn["tool_calls"][0]["name"] = json!("record_note")
@@ -395,6 +422,18 @@ fn continuation_disagreeing_with_neutral_fields_is_refused_before_any_effect() {
         }),
         ("count", |turn| {
             turn["tool_calls"].as_array_mut().unwrap().pop();
+        }),
+        // Rig's history adapt drops an `Error` turn with its results and
+        // replays only the text of an `Aborted` one.
+        ("stop_error", |turn| {
+            turn["continuation"]["data"]["stop"] = json!({"error": "x"})
+        }),
+        ("stop_aborted", |turn| {
+            turn["continuation"]["data"]["stop"] = json!({"aborted": "x"})
+        }),
+        // Agreement alone compares the two copies with each other.
+        ("repeated_id_in_both_copies", |turn| {
+            rename_id(turn, "toolu_2", "toolu_1")
         }),
         // A valid Rig user message: the variant check refuses it, not decoding.
         ("not_assistant", |turn| {
@@ -527,17 +566,46 @@ fn foreign_continuation_format_is_rebuilt_from_neutral_fields() {
 }
 
 #[test]
-fn rebuild_with_an_empty_stored_tool_name_is_refused() {
-    let peer = Peer::start(scripted);
-    let dir = after_first_turn(&peer);
-    edit_first_turn(dir.path(), |turn| {
-        turn["continuation"]["format"] = json!("other");
-        turn["tool_calls"][0]["name"] = json!("");
-    });
-    let output = run(&peer, dir.path(), None, &[]);
-    assert_eq!(stderr(&output), "permanent model failure: InvalidState");
-    assert_eq!(peer.requests().len(), 1);
-    assert!(effects(dir.path()).is_empty());
+fn rebuild_with_invalid_stored_calls_is_refused() {
+    type Tamper = fn(&mut Value);
+    let tampers: [(&str, Tamper); 5] = [
+        ("empty_name", |call| call[0]["name"] = json!("")),
+        ("empty_id", |call| call[0]["id"] = json!("")),
+        ("repeated_id", |call| call[1]["id"] = json!("toolu_1")),
+        // Rig would send these as other `input` than the tool receives.
+        ("string_arguments", |call| {
+            call[0]["arguments"] = json!("{\"key\":\"beta\"}")
+        }),
+        ("array_arguments", |call| call[0]["arguments"] = json!([1])),
+    ];
+    for (field, tamper) in tampers {
+        let peer = Peer::start(scripted);
+        let dir = after_first_turn(&peer);
+        edit_first_turn(dir.path(), |turn| {
+            turn["continuation"]["format"] = json!("other");
+            tamper(&mut turn["tool_calls"]);
+        });
+        let before = state(dir.path());
+        let output = run(&peer, dir.path(), None, &[]);
+        assert_eq!(
+            stderr(&output),
+            "permanent model failure: InvalidState",
+            "{field}"
+        );
+        assert_eq!(peer.requests().len(), 1, "{field}: never sent");
+        assert!(effects(dir.path()).is_empty(), "{field}: no tool ran");
+        assert_eq!(state(dir.path()), before, "{field}: nothing appended");
+    }
+}
+
+/// Replaces every string `from` in `value` by `to`.
+fn rename_id(value: &mut Value, from: &str, to: &str) {
+    match value {
+        Value::String(s) if s == from => *s = to.to_owned(),
+        Value::Array(items) => items.iter_mut().for_each(|v| rename_id(v, from, to)),
+        Value::Object(map) => map.values_mut().for_each(|v| rename_id(v, from, to)),
+        _ => {}
+    }
 }
 
 #[test]

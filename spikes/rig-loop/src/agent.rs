@@ -33,7 +33,8 @@ pub struct ToolInfraError {
 pub trait ToolRunner {
     fn specs(&self) -> &[ToolSpec];
     /// Runs one call. `call.id` is the stable operation identity: a crash after
-    /// the effect and before the result is saved re-runs the call with it.
+    /// the effect and before the result is saved re-runs the call with it. The
+    /// model port refuses a new turn reusing a recorded id.
     fn run(&mut self, call: &ToolCall) -> Result<ToolOutcome, ToolInfraError>;
 }
 

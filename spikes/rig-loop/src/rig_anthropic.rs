@@ -16,6 +16,7 @@ use rig_core::message::{
 };
 use rig_core::providers::anthropic::{AnthropicConfig, Messages};
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::time::Duration;
 
 /// Names the `Continuation` data this adapter writes: Rig's own serialized
@@ -102,10 +103,33 @@ fn tool_name(name: &str) -> Result<ToolName, ModelError> {
 /// provider items (the signed thinking block) replay as stored.
 fn assistant_message(turn: &AssistantTurn) -> Result<Message, ModelError> {
     let invalid = ModelError::Permanent(Cause::InvalidState);
+    // The rules `complete` holds new turns to: ids nonempty and distinct in the
+    // turn, arguments that reach the wire unchanged.
+    let mut ids = HashSet::new();
+    let mut functions = Vec::with_capacity(turn.tool_calls.len());
+    for call in &turn.tool_calls {
+        let function = ToolFunction::new(tool_name(&call.name)?, call.arguments.clone());
+        if call.id.is_empty()
+            || !ids.insert(call.id.as_str())
+            || function.arguments_value() != call.arguments
+        {
+            return Err(invalid);
+        }
+        functions.push(function);
+    }
     if let Some(continuation) = turn.continuation.as_ref().filter(|c| c.format == FORMAT) {
         let Ok(Message::Assistant(mut assistant)) = Message::deserialize(&continuation.data) else {
             return Err(invalid);
         };
+        // Rig's history adapt drops an `Error` turn and replays only the text
+        // of an `Aborted` one, so its calls would rerun or lose their results.
+        if assistant
+            .stop
+            .as_ref()
+            .is_some_and(|stop| stop.is_failure())
+        {
+            return Err(invalid);
+        }
         let agrees = assistant.text() == turn.text
             && assistant
                 .tool_calls()
@@ -139,8 +163,7 @@ fn assistant_message(turn: &AssistantTurn) -> Result<Message, ModelError> {
     if !turn.text.is_empty() {
         content.push(AssistantContent::Text(Text::new(&turn.text)));
     }
-    for call in &turn.tool_calls {
-        let function = ToolFunction::new(tool_name(&call.name)?, call.arguments.clone());
+    for (call, function) in turn.tool_calls.iter().zip(functions) {
         content.push(AssistantContent::ToolCall(
             rig_core::message::ToolCall::from_wire(&call.id, function),
         ));
@@ -213,9 +236,21 @@ impl LanguageModel for RigAnthropic {
         }
         let response = self.call(request)?;
         let invalid = ModelError::Permanent(Cause::InvalidOutput);
-        // Rig gives an empty or repeated provider id a local one, which replay
-        // cannot pair with its result.
-        if response.tool_calls().any(|call| call.id.is_local()) {
+        // Rig gives an empty or in-turn repeated provider id a local one, which
+        // replay cannot pair with its result. An id from an earlier turn would
+        // share that call's operation identity, and Rig renames it on the wire.
+        let recorded: HashSet<&str> = transcript
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Assistant(turn) => Some(turn.tool_calls.iter().map(|c| c.id.as_str())),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        if response
+            .tool_calls()
+            .any(|call| call.id.is_local() || recorded.contains(call.id.wire().as_ref()))
+        {
             return Err(invalid);
         }
         let tool_calls: Vec<ToolCall> = response
