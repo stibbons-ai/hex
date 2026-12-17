@@ -29,6 +29,10 @@ impl TranscriptStore for Memory {
 struct Greedy(Cell<usize>);
 
 impl LanguageModel for Greedy {
+    fn validate(&self, _: &AssistantTurn) -> Result<(), ModelError> {
+        Ok(())
+    }
+
     fn complete(&self, _: &[Entry], _: &[ToolSpec]) -> Result<AssistantTurn, ModelError> {
         self.0.set(self.0.get() + 1);
         Ok(turn(&["c1", "c2", "c3", "c4", "c5"]))

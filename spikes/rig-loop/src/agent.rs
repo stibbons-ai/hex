@@ -13,6 +13,10 @@ pub struct ToolSpec {
 }
 
 pub trait LanguageModel {
+    /// Refuses a persisted turn this model could not send back as recorded,
+    /// so the loop acts on it only while it would replay as stored.
+    fn validate(&self, turn: &AssistantTurn) -> Result<(), ModelError>;
+
     fn complete(
         &self,
         transcript: &[Entry],
@@ -65,8 +69,8 @@ impl fmt::Display for LoopError {
 
 enum Next<'a> {
     CallModel,
-    RunTool(&'a ToolCall),
-    Done(&'a str),
+    RunTool(&'a AssistantTurn, &'a ToolCall),
+    Done(&'a AssistantTurn),
 }
 
 /// The step the persisted Conversation needs next. Recorded work is never
@@ -94,13 +98,15 @@ fn next(entries: &[Entry]) -> Result<Next<'_>, LoopError> {
         }
     }
     Ok(match turn.tool_calls.get(results.len()) {
-        Some(call) => Next::RunTool(call),
-        None if turn.tool_calls.is_empty() => Next::Done(&turn.text),
+        Some(call) => Next::RunTool(turn, call),
+        None if turn.tool_calls.is_empty() => Next::Done(turn),
         None => Next::CallModel,
     })
 }
 
-/// Drives the Conversation in `store` to a final answer. Each model reply and
+/// Drives the Conversation in `store` to a final answer. The latest assistant
+/// turn is validated by the model before a tool runs or its answer returns
+/// (`complete` validates every turn it sends). Each model reply and
 /// each tool result is saved before the next step; limits count persisted
 /// steps, so a restart cannot reset them.
 pub fn run(
@@ -112,7 +118,10 @@ pub fn run(
     loop {
         let entries = store.load().map_err(LoopError::Store)?;
         let entry = match next(&entries)? {
-            Next::Done(answer) => return Ok(answer.to_owned()),
+            Next::Done(turn) => {
+                model.validate(turn).map_err(LoopError::Model)?;
+                return Ok(turn.text.clone());
+            }
             Next::CallModel => {
                 let calls = entries
                     .iter()
@@ -127,7 +136,10 @@ pub fn run(
                         .map_err(LoopError::Model)?,
                 )
             }
-            Next::RunTool(call) => {
+            Next::RunTool(turn, call) => {
+                // Before any effect: a tool must not run from a turn the
+                // next request would replay differently.
+                model.validate(turn).map_err(LoopError::Model)?;
                 let runs = entries
                     .iter()
                     .filter(|e| matches!(e, Entry::ToolResult(_)))

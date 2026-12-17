@@ -39,7 +39,7 @@ the Nth saved assistant turn, saved tool result, or tool effect of that run.
 - `rig_anthropic.rs`: the only module that uses Rig. Owns a current-thread Tokio runtime and a
   per-call deadline, so Rig's async stays inside the adapter.
 
-## Observed (`cargo test --locked`: 1 unit, 2 loop, 6 extraction, 10 recovery tests)
+## Observed (`cargo test --locked`: 1 unit, 2 loop, 7 extraction, 10 recovery tests)
 
 Recovery (`tests/recovery.rs`, real process aborts, one scripted peer that answers by how many
 assistant turns a request holds, so any regenerated turn would show as a duplicate request):
@@ -65,12 +65,18 @@ assistant turns a request holds, so any regenerated turn would show as a duplica
   runs, and a rerun asks afresh from the prompt.
 - A 500 after the first turn's three tool results: `Retryable(Unavailable { status: 500 })`,
   nothing appended; the restart sends the identical request, runs only `toolu_4`, finishes.
-- Tampered state: neutral arguments disagreeing with the stored continuation →
-  `Permanent(InvalidState)` before the request is sent; a foreign continuation `format` is
-  rebuilt from the neutral fields and resumes, but the thinking block is gone from the replayed
-  turn (the continuation data is required, not decorative); that rebuild with an empty tool name
-  → `Permanent(InvalidState)`; unparsable JSON or an unknown field → `store failure: invalid
-  data` with no traffic.
+- Tampered state: a neutral tool name (another valid tool), arguments or text disagreeing with
+  the stored continuation → `Permanent(InvalidState)` with no tool effect, no request and nothing
+  appended. The loop asks the model port to `validate` the latest assistant turn before running
+  any of its tools or returning its answer; the adapter compares the continuation's text and
+  ordered `(id, name, arguments)` with the neutral fields. Guarantee: a tool runs, and an answer
+  returns, only from a turn whose stored continuation agrees with the neutral fields on those
+  values at that step; thinking blocks and other provider items are not cross-checked (nothing
+  neutral duplicates them). A foreign continuation `format` is rebuilt from the neutral fields
+  and resumes, but the thinking block is gone from the replayed turn (the continuation data is
+  required, not decorative); that rebuild with an empty tool name → `Permanent(InvalidState)`
+  before any effect; unparsable JSON or an unknown field → `store failure: invalid data` with no
+  traffic.
 
 Loop (`tests/agent_loop.rs`, library with an in-memory store and fake ports):
 
@@ -85,6 +91,10 @@ Extraction (`tests/extraction.rs`, library against the peer):
 - A PDF goes out as a native `document` block (`source.type` `base64`, `application/pdf`); an
   image as a native `image` block (`image/png`). Both decode to the exact input bytes, including
   non-UTF-8 bytes. The request carries `output_config.format` with the JSON schema.
+- Model id changes the wire: with `claude-opus-5-5` the request body carries
+  `thinking: {"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"drop_block"}}`,
+  which the adapter never set; with the synthetic `spike-model` (used by every other test and the
+  binary) it carries no `thinking`. See Fit.
 - `{"document_date":"2026-11-03"}` → `Found`; `{"document_date":null}` → `Absent`. An impossible
   date, a non-ISO date, a missing field, an extra field or prose → `Permanent(InvalidOutput)`.
   The valid `{"document_date":"2026-11-03"}` from a turn that stopped
@@ -106,9 +116,24 @@ log or conversation storage; the loop, persistence, limits and recovery are hex'
   a fingerprint, plus an `origin` (`api`, `provider`, `model`, `response_id`). Rig replays native
   items only when the origin's api, provider and model equal the target's, otherwise it sends the
   canonical form. Persisting that needs Rig's serde format as stored data; the spike keeps it as
-  an opaque, versioned blob next to neutral fields and checks that the blob's call ids and
-  arguments agree with them. A Rig upgrade that changes the format means migrating or replaying
-  canonically.
+  an opaque, versioned blob next to neutral fields and checks that the blob's text and ordered
+  call ids, names and arguments agree with them before acting on the turn. A Rig upgrade that
+  changes the format means migrating or replaying canonically.
+- The model id silently changes the request and the replay rule. Rig's catalog
+  (`src/catalog/models.json`, 44 entries with `binds_context: true`, Claude models such as
+  `claude-opus-5-5`) marks models whose thinking binds to the request context. For those, when
+  the request sets no `thinking` (or sets adaptive), Rig injects adaptive thinking with
+  `block_binding.prefix_mismatch_behavior: drop_block` (`providers/anthropic/completion.rs`
+  `drops_unbound_thinking`/`drop_unbound_thinking`, `completion/options/merge.rs`
+  `Rewrite::DropUnboundThinking`) and adds the beta header `thinking-binding-controls-2026-08-01`
+  (`providers/anthropic/wire.rs`), so the server, not Rig, may drop a stored thinking block when
+  tools or the system prompt changed. If hex sets non-adaptive thinking instead, Rig additionally
+  requires the origin's tools/system context fingerprint to equal the request's before replaying
+  native items (`operation/completion.rs`, `completion/history.rs` `Same::is`); otherwise the
+  turn goes out canonically. Observed: the injected body field (extraction test with
+  `claude-opus-5-5`). From source only, not observed: the beta header (the peer records bodies)
+  and the fingerprint rule. The recovery tests use the uncatalogued `spike-model`, so they prove
+  the replay wire for that id only, not the wire a catalogued Claude id gets.
 - Rig records turns it will not replay. `CompletionResponse::message()` returns a turn whose
   stop Rig rates failed (`StopReason::Error`: a refusal, content filter, or any unknown
   `stop_reason`, since Anthropic's decoder maps it to `FinishReason::Other` and the request did
@@ -148,7 +173,12 @@ log or conversation storage; the loop, persistence, limits and recovery are hex'
   encrypted reasoning) or Gemini thought signatures exercised. Controlled peers prove wire
   behaviour, not provider acceptance or extraction quality.
 - A truncated reply is a permanent failure at `max_tokens` 1024; nothing raises the budget or
-  continues a cut turn. A real model will hit this on long answers.
+  continues a cut turn. A real model will hit this on long answers, sooner with a catalogued
+  Claude id, where Rig's injected adaptive thinking (also on date extraction) spends the same
+  budget.
+- Replay with thinking was proven only for the uncatalogued `spike-model`; a catalogued Claude
+  id's injected thinking, beta header and server-side block dropping are unexercised beyond the
+  request body.
 - No retries in the loop: a retryable `ModelError` ends the run, and the workflow engine (#76)
   decides when to resume. No token-budget truncation, streaming, concurrency or SQLite storage.
 

@@ -105,13 +105,20 @@ fn assistant_message(turn: &AssistantTurn) -> Result<Message, ModelError> {
         let Message::Assistant(assistant) = &message else {
             return Err(invalid);
         };
-        let agrees = assistant
-            .tool_calls()
-            .map(|c| (c.id.wire(), c.function.arguments_value()))
-            .eq(turn
-                .tool_calls
-                .iter()
-                .map(|c| (c.id.as_str().into(), c.arguments.clone())));
+        let agrees = assistant.text() == turn.text
+            && assistant
+                .tool_calls()
+                .map(|c| {
+                    (
+                        c.id.wire(),
+                        c.function.name.as_str(),
+                        c.function.arguments_value(),
+                    )
+                })
+                .eq(turn
+                    .tool_calls
+                    .iter()
+                    .map(|c| (c.id.as_str().into(), c.name.as_str(), c.arguments.clone())));
         return if agrees { Ok(message) } else { Err(invalid) };
     }
     let mut content = Vec::new();
@@ -173,6 +180,10 @@ fn request(mut messages: Vec<Message>) -> Result<CompletionRequest, ModelError> 
 }
 
 impl LanguageModel for RigAnthropic {
+    fn validate(&self, turn: &AssistantTurn) -> Result<(), ModelError> {
+        assistant_message(turn).map(drop)
+    }
+
     fn complete(
         &self,
         transcript: &[Entry],

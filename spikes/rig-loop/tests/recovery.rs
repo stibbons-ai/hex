@@ -338,19 +338,33 @@ fn edit_first_turn(dir: &Path, edit: impl FnOnce(&mut Value)) {
 }
 
 #[test]
-fn continuation_disagreeing_with_neutral_fields_is_refused() {
-    let peer = Peer::start(scripted);
-    let dir = after_first_turn(&peer);
-    edit_first_turn(dir.path(), |turn| {
-        turn["tool_calls"][0]["arguments"] = json!({"key": "beta"});
-    });
-    let before = state(dir.path());
-    let output = run(&peer, dir.path(), None, &[]);
-    assert_eq!(stderr(&output), "permanent model failure: InvalidState");
-    // The first tool runs from neutral state; the refusal comes at the next request.
-    assert_eq!(effects(dir.path()).len(), 3);
-    assert_eq!(peer.requests().len(), 1, "never sent");
-    assert_eq!(state(dir.path())[1], before[1]);
+fn continuation_disagreeing_with_neutral_fields_is_refused_before_any_effect() {
+    type Tamper = fn(&mut Value);
+    let tampers: [(&str, Tamper); 3] = [
+        // A different valid tool: the loop would run it, the replay name the other.
+        ("name", |turn| {
+            turn["tool_calls"][0]["name"] = json!("record_note")
+        }),
+        ("arguments", |turn| {
+            turn["tool_calls"][0]["arguments"] = json!({"key": "beta"})
+        }),
+        ("text", |turn| turn["text"] = json!("Checked already.")),
+    ];
+    for (field, tamper) in tampers {
+        let peer = Peer::start(scripted);
+        let dir = after_first_turn(&peer);
+        edit_first_turn(dir.path(), tamper);
+        let before = state(dir.path());
+        let output = run(&peer, dir.path(), None, &[]);
+        assert_eq!(
+            stderr(&output),
+            "permanent model failure: InvalidState",
+            "{field}"
+        );
+        assert!(effects(dir.path()).is_empty(), "{field}: no tool ran");
+        assert_eq!(peer.requests().len(), 1, "{field}: never sent");
+        assert_eq!(state(dir.path()), before, "{field}: nothing appended");
+    }
 }
 
 #[test]
@@ -395,6 +409,7 @@ fn rebuild_with_an_empty_stored_tool_name_is_refused() {
     let output = run(&peer, dir.path(), None, &[]);
     assert_eq!(stderr(&output), "permanent model failure: InvalidState");
     assert_eq!(peer.requests().len(), 1);
+    assert!(effects(dir.path()).is_empty());
 }
 
 #[test]

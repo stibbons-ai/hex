@@ -80,6 +80,31 @@ fn image_travels_as_a_native_image_block_and_null_means_absent() {
     assert_eq!(decoded(block), PNG);
 }
 
+/// Rig injects adaptive thinking for a catalogued context-binding Claude id;
+/// the synthetic id the other tests use gets none. Observed wire, not
+/// provider acceptance.
+#[test]
+fn catalogued_claude_model_gets_injected_adaptive_thinking() {
+    for (model, thinking) in [
+        (
+            "claude-opus-5-5",
+            json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}),
+        ),
+        ("spike-model", Value::Null),
+    ] {
+        let peer = Peer::start(|_| reply_text(r#"{"document_date":null}"#));
+        let config = AnthropicConfig::new("synthetic-not-a-key").with_base_url(&peer.url);
+        let outcome = RigAnthropic::new(config, model, Duration::from_secs(5))
+            .unwrap()
+            .extract(&DocumentInput {
+                kind: MediaKind::Pdf,
+                bytes: PDF,
+            });
+        assert_eq!(outcome, Ok(DateOutcome::Absent), "{model}");
+        assert_eq!(peer.requests()[0]["thinking"], thinking, "{model}");
+    }
+}
+
 #[test]
 fn malformed_structured_output_is_a_failure_not_an_absent_date() {
     for text in [
