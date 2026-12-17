@@ -237,14 +237,14 @@ pub fn bounded_retry_timeout_and_sibling_progress(engine: &mut impl Engine) -> R
     assert_eq!(engine.accept(&intake)?, Acceptance::Accepted);
 
     // Siblings 3 and 4 and the parent finish while consumer 0 is still stuck on the peer.
-    let early = eventually("siblings 3 and 4 succeeded", SETTLE, || {
+    let early = eventually("parent and siblings 3 and 4 succeeded", SETTLE, || {
         let p = engine.progress(&intake)?;
         let ok = |pos: u16| {
             p.handoffs
                 .iter()
                 .any(|h| h.position == pos && h.state == RunState::Succeeded)
         };
-        Ok((ok(3) && ok(4)).then_some(p))
+        Ok((p.intake == RunState::Succeeded && ok(3) && ok(4)).then_some(p))
     })?;
     evidence(
         engine,

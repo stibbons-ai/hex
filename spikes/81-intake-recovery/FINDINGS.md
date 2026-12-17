@@ -3,9 +3,10 @@
 Evidence and a recommendation for [#76](https://github.com/stibbons-ai/hex/issues/76), not
 an adoption decision. Observed on 2026-12-17, macOS (Apple silicon), Rust 1.100.1, with
 Durare 0.5.0 (`sqlite` feature only), Restate Rust SDK 0.14.0 and `restate-server` 1.8.2.
-Every result below comes from the tests in `harness/tests/`, rerun with the commands in
-[README.md](README.md#run); each test's `target/spike-81/<engine>-<test>/` folder keeps
-the evidence log and every process's output.
+Every scenario result below comes from the tests in `harness/tests/`, rerun with the
+commands in [README.md](README.md#run); each test's `target/spike-81/<engine>-<test>/`
+folder keeps the evidence log and every process's output. Runtime measurements,
+source references and project data carry their own footnotes.
 
 ## What ran
 
@@ -32,11 +33,11 @@ restart against the same state directory.
 | --- | --- | --- |
 | Kill after exactly 3 durable handoffs; restart (`recovers_partial_fan_out`) | Passed. After the kill, before any worker ran: the Intake was unfinished and exactly handoffs 0–2 were durable. After restart: 5/5 consumers finished, each completed exactly once at the peer (5 completions in 8 attempts; the 3 extra were attempts held when the kill hit). A second restart re-ran nothing. | Passed, with the same counts. |
 | Duplicate submission (`duplicate_submission_starts_once`) | Passed. Four concurrent `accept` processes returned 1 `accepted` and 3 `already_accepted`. Also `already_accepted` after completion and after a restart. 5 peer completions. | Passed, with the same outcome (ingress `Accepted` / `PreviouslyAccepted`). |
-| Bounded retry, real timeout, sibling progress (`bounded_retry_timeout_and_sibling_progress`) | Passed. Consumer 0 was held by the peer, hit its 700 ms deadline 3 times and failed. Consumer 1 succeeded on attempt 3 after 2 `RETRY`s. Consumer 2 was refused once and failed without retry. Consumers 3–4 and the parent succeeded while consumer 0 was still running. | Passed, with the same attempt counts (3/3/1/1/1). |
+| Bounded retry, real timeout, sibling progress (`bounded_retry_timeout_and_sibling_progress`) | Passed. Consumer 0 was held by the peer, hit its 700 ms deadline 3 times and failed. Consumer 1 succeeded on attempt 3 after 2 `RETRY`s. Consumer 2 was refused once and failed without retry. The test waits for one snapshot in which the parent and consumers 3–4 report `succeeded` and asserts in that same snapshot that consumer 0 is `unfinished`. Observed: Intake `succeeded`; consumers 0 and 1 `unfinished`, 2 `failed`, 3 and 4 `succeeded`. | Passed, with the same attempt counts (3/3/1/1/1) and the same early snapshot. |
 | External effect done, not yet recorded, then kill (`effect_before_record_repeats`) | Passed, with the at-least-once gap visible: all 5 effects repeated once (2 peer completions each). | Passed, with the same repetition. |
-| Changed workflow (v2 hands off in reverse) over unfinished v1 history, no versioning (`unversioned_change_*`) | **Silent loss.** Replay matched child starts by workflow name and position only, so v2's starts re-attached to v1's children. Handoffs 3 and 4 were never started; the Intake reported **succeeded** with 3/5 consumers. `verify_replay`, Durare's pre-deploy check, reported `divergence=None matched=5 recorded=5`. Reproducer: `unversioned_change_silently_drops_handoffs`. | **Rejected.** The server logged `Detected journal mismatch … [570 Journal mismatch]` and kept the Intake `backing-off`. No new handoff was accepted and nothing was lost. Restoring v1 code at the same endpoint finished it 5/5, once each (`unversioned_change_is_rejected_until_old_code_returns`). |
+| Changed workflow (v2 hands off in reverse) over unfinished v1 history, no versioning (`unversioned_change_*`) | **Silent loss under the same application version.** v1 and v2 are one binary selected by `--variant`, and both ran under the same explicit application version `spike-81`, so recovery was not version-gated. Replay matched child starts by workflow name and position only, so v2's starts re-attached to v1's children. Handoffs 3 and 4 were never started; the Intake reported **succeeded** with 3/5 consumers. `verify_replay`, Durare's pre-deploy check, reported `divergence=None matched=5 recorded=5`. Reproducer: `unversioned_change_silently_drops_handoffs`. | **Rejected.** The server logged `Detected journal mismatch … [570 Journal mismatch]` and kept the Intake `backing-off`. No new handoff was accepted and nothing was lost. Restoring v1 code at the same endpoint finished it 5/5, once each (`unversioned_change_is_rejected_until_old_code_returns`). |
 | Same change with the engine's versioning (`patched_change_…`, `new_deployment_…`) | Passed with `ctx.patch`: old history finished on the v1 path (order 0–4) and a new Intake took v2 (order 4–0). Each consumer completed once. | Passed with v2 registered as a new deployment and the v1 endpoint kept running: the old invocation stayed pinned to v1 and the new Intake ran on v2. Each consumer completed once. |
-| Version limit (`other_app_version_leaves_old_history_unrecovered`) | A worker with another application version recovered nothing (`READY recovered=0`) and the old Intake stayed at 3/5. A worker with the original version then finished it once. | Not applicable: in-flight invocations are pinned to their deployment, which must stay reachable (previous row). |
+| Version limit (`other_app_version_leaves_old_history_unrecovered`) | A worker with another explicit application version (`spike-81-next`) recovered nothing (`READY recovered=0`) and the old Intake stayed at 3/5: stranded, neither rejected nor lost. A worker with the original version then finished it once. Durare's default version (the executable hash) was not run. | Not applicable: in-flight invocations are pinned to their deployment, which must stay reachable (previous row). |
 | Retention limit (`duplicate_after_workflow_retention_runs_again`) | Not tested. Durare keeps history until a `RetentionPolicy` deletes it; none is configured by default. | With retention cut to 1 s, the server purged the completed Intake. The same `accept` then returned `accepted` and **re-ran all five consumers** (2 completions each). Default retention is `1d` (`default-workflow-completion-retention`, `default-journal-retention`). |
 
 Engine failures and harness failures stay separate. Every engine assertion starts
@@ -51,14 +52,31 @@ surfaces as `HarnessError`. Neither engine produced a harness failure in the fin
 | --- | --- | --- |
 | Processes | The hex process only | hex worker endpoint plus `restate-server`, a second supervised service with its own state |
 | State | One SQLite file (WAL, `synchronous=NORMAL`) | RocksDB data under the server's base dir |
-| Listeners | None | Server: ingress, admin and node fabric ports. Worker: an HTTP/2 endpoint the server calls. All bound to `127.0.0.1` here (checked with `lsof`). None are authenticated by default. |
-| Idle memory (RSS, measured) | Worker ~12 MB | Server ~163 MB; worker endpoint ~8 MB |
-| Size | `intake-durare` release 9.0 MB | `intake-restate` release 10.5 MB; `restate-server` binary 242 MB |
+| Listeners¹ | None (no TCP listener or UDP socket) | Server: ingress, admin and node fabric ports. Worker: an HTTP/2 endpoint the server calls. All four on `127.0.0.1`, no UDP. None are authenticated by default. |
+| Idle RSS¹ | Worker 12,608 KiB | Server 168,144 KiB; worker endpoint 8,784 KiB |
+| Size¹ (bytes) | `intake-durare` release 9,048,304 | `intake-restate` release 10,548,256; `restate-server` 241,739,040 |
 | Restart to work | Immediate (`recover()` at start) | Server health, then partition leadership: state queries failed for a moment after `/health` returned 200. The harness waits for a query to succeed. The server retries the endpoint with backoff (max 2 s in the harness; default policy 500 ms × 2ⁿ up to 1 min, 70 attempts, then **pause**). |
 | Telemetry | None found | **On by default** (`disable-telemetry = false`); the harness sets `RESTATE_DISABLE_TELEMETRY=true` |
-| Upgrades | Pin the application version. Durare's default is a SHA-256 of the executable, so every rebuild would strand unfinished runs; `DBOS__APPVERSION` in the environment overrides code. Wrap workflow changes in `ctx.patch`. | Register each release as a new deployment and keep every older endpoint reachable until its pinned invocations finish. An in-place code change is rejected loudly, not lost. |
+| Upgrades² | Recovery and queue dispatch only claim runs stamped with this process's application version. Its value is `DBOS__APPVERSION`, else the configured one, else a SHA-256 of the executable. Two safe routes: **(a)** keep the default per-build version and run the old binary against the same database until its runs drain; otherwise they stay stranded without any error. **(b)** Keep one stable version and wrap every incompatible change in `ctx.patch`. A stable version with an unguarded change loses handoffs silently, and `verify_replay` passes it. Tested: (b), the loss, and stranding under an explicit second version. Not run: the default hash, and two versions draining side by side on one file. | Register each release as a new deployment and keep every older endpoint reachable until its pinned invocations finish; the server routes old invocations to them. The one in-place incompatible change tested (reversed handoff order) was rejected at replay, not lost. |
 | Fencing | `recover()` requires that the previous executor has stopped. There is no lease: two workers on one file can run the same workflow. | The server owns invocation ownership. |
-| Maturity | Community crate, first published 2026-06, 2 contributors, 0.x API | Server and SDK by Restate, project since 2023, 60+ contributors |
+| Maturity³ | Community crate, 0.x API: repository created 2026-06-10, first crates.io release 2026-07-11, 10 versions, 2 contributors | Server and SDK by Restate: `restatedev/restate` created 2023-01-04, 61 contributors; `restatedev/sdk-rust` created 2024-08-08, 15 contributors |
+
+¹ One run of `scripts/measure-runtime.sh` on 2026-12-17 (Darwin arm64, release builds, restate-server 1.8.2,
+the harness's loopback, telemetry, web UI, Prometheus and partition settings). The run starts each process on loopback with temporary state and registers the Restate
+worker as a deployment. After 20 s idle, with no Intake accepted, it reads `ps -o rss=` and
+`lsof -nP -a -p <pids> -iTCP -sTCP:LISTEN` / `-iUDP` for its own PIDs. Sizes come from `ls -lL`. One sample,
+not a load or steady-state measurement.
+
+² Durare 0.5.0 source: version resolution `engine.rs:175-186, 327-337`; executable hash `engine.rs:356-381`;
+recovery filter `engine.rs:2659-2685`; dequeue gate `sqlite.rs:843-863`. Replay of a child start compares only
+the workflow name recorded at that step position, and re-attaches to the recorded child whatever ID the new
+code passes (`context.rs:972-982`, `sqlite.rs:1600-1617`). Patch markers: `context.rs:820-878`. The harness pins
+`--app-version spike-81` (`harness/src/lib.rs`).
+
+³ Retrieved 2026-12-17: `curl https://crates.io/api/v1/crates/durare` (`created_at`, `versions`);
+`gh api repos/<owner>/<repo> --jq .created_at`; contributors are the paged count of
+`gh api 'repos/<owner>/<repo>/contributors?per_page=100&anon=1' --paginate`, anonymous included.
+Durare's repository is `SamuelXing/durare`.
 
 ### Compatibility with hex's rules
 
@@ -83,20 +101,26 @@ surfaces as `HarnessError`. Neither engine produced a harness failure in the fin
 
 ## Recommendation for #76
 
-**Restate, conditionally.** Durare fails the "replay after workflow changes" criterion
-dangerously. Restate passes every criterion here, at a higher operational cost.
+**Restate, conditionally.** Durare recovers the partial fan-out, but whether "replay after
+workflow changes" is safe depends on deploy discipline, and each way that discipline can
+fail is silent. Restate passed every scenario run here, at a higher operational cost.
 
-1. **Durare's failure is silent.** An ordinary code change, reordering or swapping which
-   Document a handoff goes to, completed an Intake with two Documents never handed off and
-   reported success. Its own replay verifier passed the change. Avoiding this needs
-   `ctx.patch` discipline on every change plus a pinned application version, enforced by
-   review alone. That is exactly the failure #76's "replaying a partial fan-out must neither
-   lose pending consumers" rules out. Adding a hex-side journal check to compensate would
-   be the "second workflow engine" #76 forbids.
-2. **Restate's failure mode is loud and recoverable.** A mismatch stops the invocation and
-   loses nothing. Deployment pinning is built in.
+1. **Durare's upgrade safety depends on deploy discipline, and both failure modes are
+   silent.** Under one stable application version, reversing which Document each handoff
+   goes to completed an Intake with two Documents never handed off and reported success.
+   Its own replay verifier passed the change. Under a new version, old runs are not lost
+   but are stranded until the old binary drains them; nothing reports it. The default
+   per-build version makes every deploy a drain. A stable version avoids that, but then
+   every incompatible change needs `ctx.patch`, enforced by review alone, and a miss is
+   exactly the loss #76's "replaying a partial fan-out must neither lose pending
+   consumers" rules out. Adding a hex-side journal check to compensate would be the
+   "second workflow engine" #76 forbids.
+2. **Restate detected the tested change and lost nothing.** The mismatch stopped the
+   invocation until v1 returned. Routing old invocations to their deployment is built in.
+   Only the reversed-order mismatch was tested, so this shows detection for that change,
+   not for every possible incompatible change.
 3. **Costs to accept with Restate:**
-   - a second supervised, stateful service (~163 MB idle);
+   - a second supervised, stateful service (168,144 KiB idle RSS in one measurement, against 12,608 KiB for the Durare worker);
    - keeping old worker versions reachable until their invocations finish;
    - BSL licensing of the server;
    - telemetry to switch off;

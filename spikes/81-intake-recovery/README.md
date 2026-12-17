@@ -35,6 +35,7 @@ cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked -p application
 cargo test --locked -p harness --test durare
 cargo test --locked -p harness --test restate -- --test-threads=1
+scripts/measure-runtime.sh             # sizes, idle RSS and listeners (FINDINGS "Deployment and runtime")
 ```
 
 `RESTATE_SERVER_BIN` overrides the server path. A missing or different server fails the
