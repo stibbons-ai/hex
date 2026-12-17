@@ -15,6 +15,8 @@ use async_boundary::{Boundary, Busy, Failure};
 const PROMPT: Duration = Duration::from_secs(5);
 /// Deadline for calls that must end some other way first.
 const LONG: Duration = Duration::from_secs(60);
+/// Bound on a whole probe, setup and shutdown included, well below `LONG`.
+const WATCHDOG: Duration = Duration::from_secs(10);
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Event {
@@ -66,14 +68,21 @@ impl Peer {
 fn serve(conn: TcpStream, events: &Sender<Event>) {
     let mut reader = BufReader::new(&conn);
     let mut line = String::new();
-    reader.read_line(&mut line).unwrap();
-    match line.trim_end().split_once(' ').unwrap() {
+    // A call stopped before it sent its request closes without a full line.
+    if reader.read_line(&mut line).is_err() {
+        return;
+    }
+    let Some(request) = line.strip_suffix('\n').and_then(|l| l.split_once(' ')) else {
+        return;
+    };
+    // Sends may outlive the probe that stopped listening; those events are dropped.
+    match request {
         ("ok", id) => writeln!(&conn, "done {id}").unwrap(),
         ("stall", id) => {
-            events.send(Event::Stalled(id.into())).unwrap();
+            let _ = events.send(Event::Stalled(id.into()));
             // Blocks until the client closes or resets the connection.
             let _ = reader.read_to_end(&mut Vec::new());
-            events.send(Event::Closed(id.into())).unwrap();
+            let _ = events.send(Event::Closed(id.into()));
         }
         other => panic!("unexpected request {other:?}"),
     }
@@ -91,6 +100,24 @@ fn timed<T>(f: impl FnOnce() -> T) -> (T, Duration) {
     let start = Instant::now();
     let value = f();
     (value, start.elapsed())
+}
+
+/// Runs `probe` on its own thread and fails, rather than hangs, once it exceeds `WATCHDOG`.
+/// A probe panic is re-raised here. On timeout the probe thread is left behind; the failing test
+/// process ends it.
+fn watchdog(probe: impl FnOnce() + Send + 'static) {
+    let (done, finished) = mpsc::channel();
+    let thread = thread::spawn(move || {
+        probe();
+        let _ = done.send(());
+    });
+    match finished.recv_timeout(WATCHDOG) {
+        Ok(()) => thread.join().unwrap(),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            std::panic::resume_unwind(thread.join().unwrap_err())
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!("probe still running after {WATCHDOG:?}"),
+    }
 }
 
 fn report(kind: &str, probe: &str, what: &str, elapsed: Duration) {
@@ -175,6 +202,42 @@ fn cancellation<B: Boundary>(kind: &str, new: fn(SocketAddr, usize) -> io::Resul
     boundary.shutdown();
 }
 
+/// Capacity 1: a call cancelled, or shut down, right after `submit` ends with that stop and
+/// frees its slot, wherever the stop lands: before a worker or task picks the call up, before
+/// it connects or while the peer holds it. Which one is up to the scheduler; the deterministic
+/// pre-start checks are unit tests next to each alternative.
+fn immediate_stop<B: Boundary>(kind: &str, new: fn(SocketAddr, usize) -> io::Result<B>) {
+    let peer = Peer::start();
+    let boundary = new(peer.addr, 1).unwrap();
+
+    let (outcome, elapsed) = timed(|| {
+        let call = boundary.submit("stall z", LONG).unwrap();
+        call.canceller().cancel();
+        call.wait()
+    });
+    assert_eq!(outcome, Err(Failure::Cancelled));
+    report(
+        kind,
+        "cancel-now",
+        "stall z, cancel right after submit",
+        elapsed,
+    );
+    assert_eq!(
+        boundary.submit("ok v", PROMPT).unwrap().wait(),
+        Ok("done v".into())
+    );
+
+    let call = boundary.submit("stall w", LONG).unwrap();
+    let ((), elapsed) = timed(|| boundary.shutdown());
+    report(
+        kind,
+        "shutdown-now",
+        "stall w, shutdown right after submit",
+        elapsed,
+    );
+    assert_eq!(call.wait(), Err(Failure::Shutdown));
+}
+
 macro_rules! probes {
     ($module:ident, $new:expr) => {
         mod $module {
@@ -183,17 +246,22 @@ macro_rules! probes {
 
             #[test]
             fn progress_backpressure_and_shutdown() {
-                progress_backpressure_shutdown(KIND, $new);
+                watchdog(|| progress_backpressure_shutdown(KIND, $new));
             }
 
             #[test]
             fn deadline_releases_the_slot() {
-                deadline(KIND, $new);
+                watchdog(|| deadline(KIND, $new));
             }
 
             #[test]
             fn cancellation_releases_the_slot() {
-                cancellation(KIND, $new);
+                watchdog(|| cancellation(KIND, $new));
+            }
+
+            #[test]
+            fn immediate_stop_releases_the_slot() {
+                watchdog(|| immediate_stop(KIND, $new));
             }
         }
     };

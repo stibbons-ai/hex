@@ -173,3 +173,34 @@ impl Boundary for SyncWorkers {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use super::*;
+
+    /// A call stopped before its worker attaches the socket (cancelled or shut down while
+    /// queued) connects once, then closes without sending and reports the stop.
+    #[test]
+    fn stopped_before_attach_closes_without_sending() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        for why in [Failure::Cancelled, Failure::Shutdown] {
+            let (reply, _outcome) = mpsc::channel();
+            let job = Job {
+                slot: Arc::default(),
+                request: "stall q\n".into(),
+                // Without the stop check this ends in `Timeout` after 5 s, not in a hang.
+                deadline: Instant::now() + Duration::from_secs(5),
+                reply,
+            };
+            job.slot.stop(why);
+            assert_eq!(exchange(listener.local_addr().unwrap(), &job), Err(why));
+            let (mut conn, _) = listener.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut sent = Vec::new();
+            conn.read_to_end(&mut sent).unwrap();
+            assert!(sent.is_empty(), "sent {sent:?}");
+        }
+    }
+}

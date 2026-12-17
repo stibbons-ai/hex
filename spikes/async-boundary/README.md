@@ -54,9 +54,31 @@ closes the connection. Tests synchronize on those peer events, never on sleeps.
 3. **Cancellation** (capacity 1): `stall x` with a 60 s budget; while held the slot is full
    (`Busy`); `cancel` ends it with `Cancelled`, the peer observes the close, and `ok y` succeeds
    on the freed slot.
+4. **Immediate stop** (capacity 1): `stall z` cancelled right after `submit`, without waiting
+   for `Stalled`, ends with `Cancelled` and `ok v` succeeds on the freed slot; `stall w` shut
+   down right after `submit` ends with `Shutdown`. Where the stop lands (queued, before connect,
+   while held) is up to the scheduler, so this probe only proves the outcome and the release.
 
-Each successful and failing path is bounded: every timed step asserts it finished within 5 s,
-and the fast calls use a 5 s deadline, so a regression fails instead of hanging.
+Two unit tests pin the stop-before-start branches deterministically:
+`sync_workers::tests::stopped_before_attach_closes_without_sending` runs A's exchange with a
+slot already stopped (`Cancelled`, then `Shutdown`) and checks the peer got a connection that
+closed without a byte; `isolated_runtime::tests::cancel_before_the_task_runs_counts` holds B's
+runtime thread in a blocking receive, cancels a call whose task cannot have run yet, and
+expects `Cancelled`.
+
+Every probe runs under a 10 s watchdog covering setup, every wait and shutdown, independent of
+the 60 s call deadline; a probe panic is re-raised, and on timeout the test fails while the
+stuck probe thread is left to the exiting test process. Within that, every timed step asserts
+it finished within 5 s, peer events are awaited for at most 5 s, and the unit tests use a 5 s
+call deadline, so a regression fails within 10 s instead of hanging or waiting out 60 s.
+Checked on a disposable copy with temporary mutations (times as reported by the test harness):
+
+| Mutation | Failing test | Failure |
+| --- | --- | --- |
+| A: no socket read timeout | `sync_workers::deadline_releases_the_slot` | watchdog, 10.01 s |
+| A: `shutdown` skips `slot.stop` | `sync_workers::progress_backpressure_and_shutdown`, `sync_workers::immediate_stop_releases_the_slot` | watchdog, 10.00 s |
+| A: `attach` ignores a prior stop | `stopped_before_attach_closes_without_sending` | `Timeout` instead of `Cancelled`, 5.00 s |
+| B: `notify_waiters` instead of `notify_one` | `cancel_before_the_task_runs_counts` | `Timeout` instead of `Cancelled`, 5.00 s |
 
 ## Evidence
 
@@ -65,24 +87,31 @@ Observed on 2026-12-17, debug build, `cargo test --locked -- --nocapture --test-
 macOS 27.2.1 (Darwin 27.2.0, arm64, Apple M4 Max, 16 cores), rustc 1.100.1:
 
 ```text
-isolated_runtime  cancel       stall x, 60 s budget                   33.333µs
-isolated_runtime  deadline     stall t, 300 ms budget                301.856ms
-isolated_runtime  progress     ok b while a stalled                  163.083µs
-isolated_runtime  backpressure submit at capacity 2/2 refused        334.000ns
-isolated_runtime  shutdown     2 stalled calls, workers joined        74.041µs
-sync_workers      cancel       stall x, 60 s budget                   17.625µs
-sync_workers      deadline     stall t, 300 ms budget                300.204ms
-sync_workers      progress     ok b while a stalled                  113.459µs
-sync_workers      backpressure submit at capacity 2/2 refused        583.000ns
-sync_workers      shutdown     2 stalled calls, workers joined        89.958µs
-test result: ok. 6 passed; 0 failed
+test result: ok. 2 passed; 0 failed (unit tests)
+isolated_runtime  cancel       stall x, 60 s budget                   52.792µs
+isolated_runtime  deadline     stall t, 300 ms budget                301.885ms
+isolated_runtime  cancel-now   stall z, cancel right after submit    199.333µs
+isolated_runtime  shutdown-now stall w, shutdown right after submit   45.792µs
+isolated_runtime  progress     ok b while a stalled                  441.125µs
+isolated_runtime  backpressure submit at capacity 2/2 refused        417.000ns
+isolated_runtime  shutdown     2 stalled calls, workers joined       152.792µs
+sync_workers      cancel       stall x, 60 s budget                   77.125µs
+sync_workers      deadline     stall t, 300 ms budget                301.087ms
+sync_workers      cancel-now   stall z, cancel right after submit    241.709µs
+sync_workers      shutdown-now stall w, shutdown right after submit  140.250µs
+sync_workers      progress     ok b while a stalled                  233.458µs
+sync_workers      backpressure submit at capacity 2/2 refused          1.000µs
+sync_workers      shutdown     2 stalled calls, workers joined        89.042µs
+test result: ok. 8 passed; 0 failed
 ```
 
-20 consecutive parallel runs (`cargo test --locked -q`): 20 × `6 passed`.
+20 consecutive parallel runs (`cargo test --locked -q`): 20 × (`2 passed`, `8 passed`).
 
 Linux 7.2.12 (OrbStack, `rust:1.100.1-bookworm` image, x86_64 emulated), rustc 1.100.1, from
-a copy of the sources with `target/` removed: `6 passed`; cancel 0.8 ms (A) / 3.1 ms (B),
-deadline 307 ms / 312 ms, progress 1.5 ms / 0.7 ms, shutdown 0.6 ms / 1.2 ms. This confirms `shutdown(2)` wakes a
+a copy of the sources with `target/` removed: 5 parallel runs, each `2 passed` and `8 passed`;
+with `--test-threads=1` cancel 0.7 ms (A) / 3.1 ms (B), deadline 304 ms / 306 ms, cancel-now
+0.2 ms / 0.3 ms, shutdown-now 0.2 ms / 1.4 ms, progress 0.5 ms / 1.2 ms, shutdown 0.5 ms /
+0.4 ms. This confirms `shutdown(2)` wakes a
 blocked `recv` on Linux as on macOS.
 
 The first run of A failed the progress probe: `while let Ok(job) = queue.lock().unwrap().recv()`
@@ -143,7 +172,7 @@ dependency forces a runtime, not as a general concurrency model.
   occupied until the library's own timeout, so the slot stays used (bounded, not freed). imap
   and tungstenite accept a caller-owned stream, so A's technique applies there. Connect is not
   interruptible in A; only its deadline bounds it. A call stopped before a worker picks it up
-  still connects once, then closes without sending.
+  still connects once, then closes without sending (unit-tested).
 - **Abandoning a wait does not cancel a syscall already in the kernel** and never undoes a
   remote effect: bytes already written may have reached the peer, and an SMTP server may have
   accepted a message whose reply was lost. That is an uncertain outcome, per #76, not a
@@ -155,7 +184,8 @@ dependency forces a runtime, not as a general concurrency model.
   response.
 - Bounds hold for the demonstrated loopback operations; they do not cover OS scheduling,
   DNS, TLS handshakes or arbitrary blocking calls. Peer fixture threads in the tests are
-  unbounded by design (test only).
+  unbounded by design (test only), and a probe the watchdog gives up on keeps its thread until
+  the test process exits.
 - Not covered: TLS, reconnects, retries, process termination and restart (later spikes and
   #76's recovery tests), and contention between several adapters' pools.
 

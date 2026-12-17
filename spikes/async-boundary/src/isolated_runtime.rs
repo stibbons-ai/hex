@@ -95,3 +95,34 @@ impl Boundary for IsolatedRuntime {
         self.thread.join().expect("runtime thread panicked");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use super::*;
+
+    /// A cancel before the runtime first polls the task still ends it with `Cancelled`. The test
+    /// holds the runtime thread in a blocking receive, so the task cannot have started when
+    /// `cancel` runs.
+    #[test]
+    fn cancel_before_the_task_runs_counts() {
+        // Accepts into its backlog and never answers, like a stalled peer.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let boundary = IsolatedRuntime::new(listener.local_addr().unwrap(), 1).unwrap();
+        let (entered, held) = mpsc::channel();
+        let (release, gate) = mpsc::channel::<()>();
+        boundary.handle.spawn(async move {
+            entered.send(()).unwrap();
+            gate.recv().unwrap(); // deliberately blocks the runtime thread
+        });
+        held.recv().unwrap();
+
+        // Without the stored permit this ends in `Timeout` after 5 s, not in a hang.
+        let call = boundary.submit("stall p", Duration::from_secs(5)).unwrap();
+        call.canceller().cancel();
+        release.send(()).unwrap();
+        assert_eq!(call.wait(), Err(Failure::Cancelled));
+        boundary.shutdown();
+    }
+}
