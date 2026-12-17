@@ -26,9 +26,12 @@ enum Event {
     Stalled(String),
     /// The client side of a stalled connection closed.
     Closed(String),
+    /// The client side of a trickled connection closed after the peer wrote this many bytes.
+    Trickled(String, usize),
 }
 
-/// Loopback peer: answers `ok <id>` with `done <id>`, never answers `stall <id>`.
+/// Loopback peer: answers `ok <id>` with `done <id>`, never answers `stall <id>`, and answers
+/// `trickle <id>` one byte at a time, too slowly for any probe's budget.
 struct Peer {
     addr: SocketAddr,
     events: Receiver<Event>,
@@ -86,9 +89,41 @@ fn serve(conn: TcpStream, events: &Sender<Event>) {
             let _ = reader.read_to_end(&mut Vec::new());
             let _ = events.send(Event::Closed(id.into()));
         }
+        ("trickle", id) => {
+            let _ = events.send(Event::Stalled(id.into()));
+            let sent = trickle(&conn, &mut reader);
+            let _ = events.send(Event::Trickled(id.into(), sent));
+        }
         other => panic!("unexpected request {other:?}"),
     }
 }
+
+/// Writes one byte per [`TRICKLE_PACE`] until the client closes, and returns how many it wrote.
+/// After [`TRICKLE_BYTES`] it ends the line, so a client without a running deadline gets `Ok`
+/// within about 2 s instead of hanging.
+fn trickle(mut conn: &TcpStream, reader: &mut BufReader<&TcpStream>) -> usize {
+    // Paces the writes and, in the same wait, notices the client's close (read returns 0).
+    conn.set_read_timeout(Some(TRICKLE_PACE)).unwrap();
+    let mut sent = 0;
+    loop {
+        let byte: &[u8] = if sent < TRICKLE_BYTES { b"." } else { b"\n" };
+        if conn.write_all(byte).is_err() {
+            return sent;
+        }
+        sent += 1;
+        match reader.read(&mut [0]) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            _ => return sent, // closed or reset
+        }
+    }
+}
+
+const TRICKLE_PACE: Duration = Duration::from_millis(100);
+const TRICKLE_BYTES: usize = 20;
 
 fn stalled(id: &str) -> Event {
     Event::Stalled(id.into())
@@ -167,6 +202,49 @@ fn deadline<B: Boundary>(kind: &str, new: fn(SocketAddr, usize) -> io::Result<B>
     );
     boundary.shutdown();
 }
+
+/// Capacity 1: a peer that keeps sending, one byte per 100 ms and never a full line within the
+/// budget, still times out at the call's deadline, not per read. Timed from before `submit`.
+/// The peer reports how many bytes it wrote before the close, while a canceller is held, and
+/// the slot serves the next call.
+fn trickle_deadline<B: Boundary>(kind: &str, new: fn(SocketAddr, usize) -> io::Result<B>) {
+    let peer = Peer::start();
+    let boundary = new(peer.addr, 1).unwrap();
+    let budget = Duration::from_millis(300);
+
+    let ((outcome, held), elapsed) = timed(|| {
+        let call = boundary.submit("trickle k", budget).unwrap();
+        let held = call.canceller();
+        (call.wait(), held)
+    });
+    assert_eq!(outcome, Err(Failure::Timeout));
+    assert!(elapsed >= budget, "timed out early: {elapsed:?}");
+    assert!(
+        elapsed < budget + TRICKLE_MARGIN,
+        "deadline overrun: {elapsed:?}"
+    );
+    report(kind, "trickle", "trickle k, 300 ms budget", elapsed);
+    peer.expect(vec![stalled("k")]);
+    let event = peer.events.recv_timeout(PROMPT).expect("peer event");
+    let Event::Trickled(id, sent) = event else {
+        panic!("expected Trickled, got {event:?}")
+    };
+    assert_eq!(id, "k");
+    // More than one byte arrived, so a timeout reset on each read would not have fired.
+    assert!(
+        (2..TRICKLE_BYTES).contains(&sent),
+        "peer wrote {sent} bytes"
+    );
+    drop(held);
+    assert_eq!(
+        boundary.submit("ok l", PROMPT).unwrap().wait(),
+        Ok("done l".into())
+    );
+    boundary.shutdown();
+}
+
+/// Slack over the budget for scheduling and timer granularity; a per-read timeout overruns it.
+const TRICKLE_MARGIN: Duration = Duration::from_millis(500);
 
 /// Capacity 1: cancelling a stalled call ends it well before its deadline, closes its socket
 /// and frees the slot.
@@ -282,6 +360,11 @@ macro_rules! probes {
             #[test]
             fn deadline_releases_the_slot() {
                 watchdog(|| deadline(KIND, $new));
+            }
+
+            #[test]
+            fn trickle_times_out_at_the_deadline() {
+                watchdog(|| trickle_deadline(KIND, $new));
             }
 
             #[test]

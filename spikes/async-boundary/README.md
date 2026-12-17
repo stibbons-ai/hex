@@ -70,6 +70,15 @@ closes the connection. Tests synchronize on those peer events, never on sleeps.
    (capacity lost for good). Before B's own expiry check, a deadline that expired before its
    task ran (not only `ZERO`) still connected, sent the request and could return `Ok` after the
    deadline, because `timeout_at` polls the exchange before its timer.
+6. **Trickle deadline** (capacity 1): the peer answers `trickle k` with one byte per 100 ms and
+   no newline (a full line only after 20 bytes, about 2 s). With a 300 ms budget, timed from
+   before `submit`, the call ends with `Timeout` in [300 ms, 800 ms); after `wait` the peer
+   reports it wrote between 2 and 19 bytes before observing the close, while the caller still
+   holds a `Canceller`; the slot then serves `ok l`. More than one byte arrived, so a read
+   timeout set once, or reset per read, would not have fired: the per-read recompute from the
+   call's deadline is what ends the call. B gets the same bound from `timeout_at` around the
+   whole exchange. The peer paces with a 100 ms read timeout that also notices the close; the
+   test itself synchronizes only on peer events and `wait`.
 
 Two unit tests pin `shutdown` joins without sleeps, each with calls held by a silent listener:
 `sync_workers::tests::shutdown_joins_every_worker` checks that the workers' clones of the
@@ -111,10 +120,16 @@ harness):
 | A: `while let Ok(job) = queue.lock().unwrap().recv()` (the historical bug below) | `shutdown_joins_every_worker` | watchdog, 10.01 s |
 | B: `std::mem::forget(runtime)` after `block_on` | `shutdown_joins_the_runtime_thread` | watchdog, 10.01 s |
 | A: `finish` keeps `state.socket` | `sync_workers::deadline_releases_the_slot` | "peer event" (no close while a `Canceller` is held), 5.31 s |
+| A: read timeout set once before the read loop, not recomputed per read | `sync_workers::trickle_times_out_at_the_deadline` | `Ok("....................")` instead of `Timeout`, 2.04 s |
 
-Not pinned: the expiry check right before sending, in either alternative. A deadline that
-expires exactly during connect cannot be produced without a timing race, so only the
-pre-connect checks are proven; removing B's pre-send check alone leaves every test green.
+Not pinned:
+
+- The expiry check right before sending, in either alternative. A deadline that expires
+  exactly during connect cannot be produced without a timing race, so only the pre-connect
+  checks are proven; removing B's pre-send check alone leaves every test green.
+- A's connect timeout. A loopback connect to a listening port completes at once, so replacing
+  `connect_timeout(&peer, remaining()?)` with an expiry check plus `TcpStream::connect(peer)`
+  leaves every test green. Nothing here demonstrates a hanging connect or its bound.
 
 ## Evidence
 
@@ -126,34 +141,37 @@ macOS 27.2.1 (Darwin 27.2.0, arm64, Apple M4 Max, 16 cores), rustc 1.100.1:
 
 ```text
 test result: ok. 4 passed; 0 failed (unit tests)
-isolated_runtime  cancel       stall x, 60 s budget                   29.250µs
-isolated_runtime  deadline     stall t, 300 ms budget                301.487ms
-isolated_runtime  cancel-now   stall z, cancel right after submit     38.542µs
-isolated_runtime  shutdown-now stall w, shutdown right after submit   33.125µs
-isolated_runtime  bad-deadline Duration::ZERO refused                125.000ns
-isolated_runtime  bad-deadline Duration::MAX refused                  84.000ns
-isolated_runtime  bad-deadline 1 ns expired before connect            20.208µs
-isolated_runtime  progress     ok b while a stalled                  151.917µs
-isolated_runtime  backpressure submit at capacity 2/2 refused        291.000ns
-isolated_runtime  shutdown     2 stalled calls, workers joined        80.125µs
-sync_workers      cancel       stall x, 60 s budget                   15.958µs
-sync_workers      deadline     stall t, 300 ms budget                302.056ms
-sync_workers      cancel-now   stall z, cancel right after submit    133.625µs
-sync_workers      shutdown-now stall w, shutdown right after submit   93.375µs
-sync_workers      bad-deadline Duration::ZERO refused                250.000ns
-sync_workers      bad-deadline Duration::MAX refused                  84.000ns
-sync_workers      bad-deadline 1 ns expired before connect            16.791µs
-sync_workers      progress     ok b while a stalled                  109.750µs
-sync_workers      backpressure submit at capacity 2/2 refused        625.000ns
-sync_workers      shutdown     2 stalled calls, workers joined        33.917µs
-test result: ok. 10 passed; 0 failed
+isolated_runtime  cancel       stall x, 60 s budget                   26.916µs
+isolated_runtime  deadline     stall t, 300 ms budget                303.197ms
+isolated_runtime  cancel-now   stall z, cancel right after submit     63.125µs
+isolated_runtime  shutdown-now stall w, shutdown right after submit   24.667µs
+isolated_runtime  bad-deadline Duration::ZERO refused                166.000ns
+isolated_runtime  bad-deadline Duration::MAX refused                 125.000ns
+isolated_runtime  bad-deadline 1 ns expired before connect            13.459µs
+isolated_runtime  progress     ok b while a stalled                   92.291µs
+isolated_runtime  backpressure submit at capacity 2/2 refused        167.000ns
+isolated_runtime  shutdown     2 stalled calls, workers joined        40.750µs
+isolated_runtime  trickle      trickle k, 300 ms budget              304.033ms
+sync_workers      cancel       stall x, 60 s budget                   28.459µs
+sync_workers      deadline     stall t, 300 ms budget                302.078ms
+sync_workers      cancel-now   stall z, cancel right after submit    177.959µs
+sync_workers      shutdown-now stall w, shutdown right after submit  291.708µs
+sync_workers      bad-deadline Duration::ZERO refused                333.000ns
+sync_workers      bad-deadline Duration::MAX refused                 542.000ns
+sync_workers      bad-deadline 1 ns expired before connect            41.041µs
+sync_workers      progress     ok b while a stalled                    2.732ms
+sync_workers      backpressure submit at capacity 2/2 refused          1.833µs
+sync_workers      shutdown     2 stalled calls, workers joined        71.208µs
+sync_workers      trickle      trickle k, 300 ms budget              302.082ms
+test result: ok. 12 passed; 0 failed
 ```
 
-20 consecutive parallel runs (`cargo test --locked -q`): 20 × (`4 passed`, `10 passed`).
+20 consecutive parallel runs (`cargo test --locked -q`): 20 × (`4 passed`, `12 passed`).
 
 Earlier revision on Linux 7.2.12 (OrbStack, `rust:1.100.1-bookworm` image, x86_64 emulated),
 rustc 1.100.1: 5 parallel runs from clean build inputs, each `4 passed` and `10 passed`.
-These runs predate the 1 ns probe, the held canceller and the unit-test watchdog;
+These runs predate the 1 ns probe, the trickle probe, the held canceller and the unit-test
+watchdog;
 with `--test-threads=1` cancel 0.7 ms (A) / 4.3 ms (B), deadline 307 ms / 304 ms, cancel-now
 0.2 ms / 0.4 ms, shutdown-now 0.2 ms / 0.8 ms, bad deadline ≤ 11 µs / ≤ 13 µs, progress
 0.2 ms / 1.0 ms, shutdown 0.4 ms / 0.4 ms. This confirms `shutdown(2)` wakes a blocked `recv`
@@ -179,7 +197,7 @@ named, the crate source.
 | SMTP | lettre 0.11.26 | none for `SmtpTransport` | `impl Transport for SmtpTransport` is blocking with `SmtpTransportBuilder::timeout` (`src/transport/smtp/transport.rs`); Tokio is optional (`tokio1`) |
 | Slack Socket Mode | tungstenite 0.30.0 | none | blocking `WebSocket<Stream: Read + Write>`; `client(request, stream)` takes a caller-owned stream |
 | Slack Socket Mode | slack-morphism 2.35.0 | Tokio | the Socket Mode client lives in `src/hyper_tokio/socket_mode`, gated by feature `hyper-base`, which enables Tokio (`rt-multi-thread`, `signal`) and tokio-tungstenite |
-| HTTP | ureq 3.6.0 | none | blocking; `timeout_global` budgets a request; default agent manages its sockets |
+| HTTP | ureq 3.6.0 | none, but see Limitations | blocking; `timeout_global` budgets a request; default agent manages its sockets; with any timeout set, its default resolver runs each lookup on a detached thread (Limitations) |
 | HTTP | reqwest 0.13.5 | Tokio | Tokio is a non-optional dependency. `reqwest::blocking` spawns its own thread running a current-thread Tokio runtime (`src/blocking/client.rs`, `thread::Builder` and `block_on`) |
 | Model client | rig-core 0.47.2 | an executor; Tokio with either bundled transport on native targets | pluggable transport; [`reqwest` and `tungstenite` are opt-in](https://docs.rs/crate/rig-core/0.47.2/features). They enable [`rig-reqwest`](https://docs.rs/crate/rig-reqwest/0.47.2/source/Cargo.toml) and [`rig-tungstenite`](https://docs.rs/crate/rig-tungstenite/0.47.2/source/Cargo.toml.orig), respectively; both pull Tokio |
 | Workflow engine | restate-sdk 0.14.0 | Tokio | non-optional `tokio` (`sync`, `time`); default `http_server` adds hyper and Tokio `net`, `signal`, `macros` |
@@ -202,14 +220,30 @@ external operations, retries, connection liveness and reconnects.”
    with try-admission: a full adapter refuses (`Busy`, a retryable port error) instead of
    queueing or spawning. One slow provider then only uses up its own adapter's capacity. Give
    every external operation a deadline the adapter enforces through the library's own timeout
-   or a socket it owns.
+   or a socket it owns. A library timeout can itself spawn unbounded work: with ureq, use a
+   custom `Resolver` (see Limitations).
 3. Only where the chosen library is async-only (a Rig model client, a Tokio-based engine SDK),
    put one isolated runtime inside that adapter (alternative B): a current-thread runtime on a
    dedicated thread, semaphore admission, a synchronous `submit`/`wait` facade. B's bounds and
    joined shutdown hold only while nothing in the runtime blocks: the spike's own code uses no
    `spawn_blocking`, but both bundled Rig transports can do so for DNS (see Limitations).
-   For reqwest, use a client with a non-blocking resolver (reqwest feature `hickory-dns`, or
-   `ClientBuilder::dns_resolver`) wrapped with `ReqwestClient::from(client)`. For WebSocket,
+   For reqwest, enable reqwest's `hickory-dns` feature in the adapter's manifest and keep
+   `ReqwestClient::default()`. rig-reqwest 0.47.2 depends on `reqwest = "0.13"`, so Cargo
+   unifies it with the adapter's `reqwest` 0.13 into one package with the feature on, and
+   reqwest 0.13.5's builder defaults to `hickory_dns: cfg!(feature = "hickory-dns")`
+   (`src/async_impl/client.rs:371`): Rig's shared client then resolves through hickory without
+   `spawn_blocking`, and keeps Rig's cross-origin redirect guard. Do not wrap a custom client
+   with `ReqwestClient::from(client)` (including one built for `ClientBuilder::dns_resolver`)
+   unless it sets `redirect::Policy::none()`: rig-reqwest follows redirects itself only for its
+   shared client (`src/lib.rs:451`, `matches!(self.0, Built::Shared(_))`; doc at `:45-49`), and
+   reqwest's own policy strips only `Authorization`, `Cookie`, `cookie2`,
+   `Proxy-Authorization` and `WWW-Authenticate` cross-origin (`src/redirect.rs:239-250`), so
+   Anthropic's `x-api-key` (rig-core `src/providers/anthropic/wire.rs:464`) would follow a
+   redirect to another origin. With `Policy::none()` a custom client returns redirects
+   unfollowed. Limits of hickory (source, not run): reqwest's `HickoryDnsResolver` builds its
+   resolver inside the first lookup's future from the system configuration (a synchronous
+   file read, once), falling back to Google DNS if that fails (`src/dns/hickory.rs`); it is
+   not `getaddrinfo`, so system-specific resolution may differ. For WebSocket,
    a proposed alternative is a custom transport that dials a pre-resolved `SocketAddr` and
    preserves the hostname for TLS. Make Rig calls from a task on B's runtime so `rig-http`
    does not start its fallback runtime.
@@ -234,7 +268,17 @@ dependency forces a runtime, not as a general concurrency model.
   queue but does not stop or join admitted work. A's connect is bounded by the call's
   remaining budget, not interrupted by stop. A call stopped before socket attachment can
   still connect and close without sending.
-- **The fixture sends one line or stalls.** B stops reading at the first newline. A reads
+- **ureq with any timeout spawns a detached thread per DNS lookup.** Verified in the source,
+  not run: ureq 3.6.0's `DefaultResolver` takes `resolve_async` whenever a timeout applies
+  (`src/unversioned/resolver.rs:113-121`; `timeout_global` alone is enough, `src/timings.rs`),
+  which runs `thread::spawn(move || tx.send(addr.to_socket_addrs()))` and returns
+  `Error::Timeout` from `rx.recv_timeout` without joining it (`:147-153`). Under a stalled
+  resolver those threads outlive the call and A's slot, growing with request rate × stall
+  time, outside the pool's bound. IP literals or pre-resolved addresses in the URL do not skip
+  the spawn (the host string still goes to `resolve_async`), but std parses a literal without
+  `getaddrinfo`, so that thread ends at once. To avoid the spawn, give the agent a custom
+  `Resolver` (unversioned API) that returns pre-resolved addresses.
+- **The fixture sends one line, trickles bytes or stalls.** B stops reading at the first newline. A reads
   until its accumulated buffer ends in a newline, so trailing bytes can change the result
   rather than being ignored.
 - **Abandoning a wait does not cancel a syscall already in the kernel** and never undoes a
