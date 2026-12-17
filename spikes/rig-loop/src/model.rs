@@ -26,8 +26,11 @@ pub enum Cause {
     Authentication,
     /// The reply could not be decoded as the provider's format.
     InvalidResponse,
-    /// The reply decoded but its content breaks the contract (schema, empty answer).
+    /// The reply decoded but its content breaks the contract (schema, empty
+    /// answer, a turn the provider failed or refused).
     InvalidOutput,
+    /// The output-token limit cut the reply.
+    Truncated,
     /// The request could not be built from persisted state.
     InvalidState,
 }

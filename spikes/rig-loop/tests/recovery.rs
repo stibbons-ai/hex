@@ -244,6 +244,14 @@ fn model_call_limit_bounds_a_runaway_loop_across_restarts() {
     assert_eq!(peer.requests().len(), 3, "limit counts persisted calls");
 }
 
+fn state(dir: &Path) -> Value {
+    serde_json::from_slice(&fs::read(dir.join("state.json")).unwrap()).unwrap()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).trim().to_owned()
+}
+
 #[test]
 fn tool_infrastructure_failure_ends_the_run_and_retries_only_that_call() {
     let peer = Peer::start(|request| match assistant_turns(request) {

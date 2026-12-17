@@ -39,7 +39,7 @@ the Nth saved assistant turn, saved tool result, or tool effect of that run.
 - `rig_anthropic.rs`: the only module that uses Rig. Owns a current-thread Tokio runtime and a
   per-call deadline, so Rig's async stays inside the adapter.
 
-## Observed (`cargo test --locked`: 1 unit, 5 extraction, 3 recovery tests)
+## Observed (`cargo test --locked`: 1 unit, 2 loop, 6 extraction, 10 recovery tests)
 
 Recovery (`tests/recovery.rs`, real process aborts, one scripted peer that answers by how many
 assistant turns a request holds, so any regenerated turn would show as a duplicate request):
@@ -54,11 +54,31 @@ assistant turns a request holds, so any regenerated turn would show as a duplica
   message with `tool_result` blocks for `toolu_1..3` in order, `toolu_2` with `is_error: true`.
   Request 3 carried `sig-turn-2` and `toolu_4`'s result.
 - Rerunning a completed Conversation prints the same answer with no traffic and no effects.
+- Every request carries the tool definitions `lookup`, `record_note`, `explode` with their
+  `input_schema`.
 - A peer that always calls a tool stops at `--max-model-calls 3` after 3 requests; a restart
   fails at once without a request. A tool infrastructure failure ends the run with nothing
   recorded; a restart re-runs only that call and never reaches the model.
-- Replacing the stored continuation with the neutral rebuild (mutation check) drops the thinking
-  block from request 2 and fails the test: the continuation data is required, not decorative.
+- A turn with an unknown `stop_reason` (`foo`) or a `refusal` → `Permanent(InvalidOutput)`; a
+  `max_tokens` turn, with or without a tool call → `Permanent(Truncated)`; an empty turn →
+  `Permanent(InvalidOutput)`. In each case only the prompt stays in the state file, no tool
+  runs, and a rerun asks afresh from the prompt.
+- A 500 after the first turn's three tool results: `Retryable(Unavailable { status: 500 })`,
+  nothing appended; the restart sends the identical request, runs only `toolu_4`, finishes.
+- Tampered state: neutral arguments disagreeing with the stored continuation →
+  `Permanent(InvalidState)` before the request is sent; a foreign continuation `format` is
+  rebuilt from the neutral fields and resumes, but the thinking block is gone from the replayed
+  turn (the continuation data is required, not decorative); that rebuild with an empty tool name
+  → `Permanent(InvalidState)`; unparsable JSON or an unknown field → `store failure: invalid
+  data` with no traffic.
+
+Loop (`tests/agent_loop.rs`, library with an in-memory store and fake ports):
+
+- One turn asking for five calls with `max_tool_calls: 3` runs three and stops with
+  `ToolCallLimit(3)`; resuming from that state runs nothing more and calls no model. The model-call
+  limit alone would not bound calls within one turn.
+- Results beyond the calls, out of order, with an unknown id, or a non-result after the turn →
+  `InconsistentState`, with nothing run, called or appended.
 
 Extraction (`tests/extraction.rs`, library against the peer):
 
@@ -67,6 +87,8 @@ Extraction (`tests/extraction.rs`, library against the peer):
   non-UTF-8 bytes. The request carries `output_config.format` with the JSON schema.
 - `{"document_date":"2026-11-03"}` → `Found`; `{"document_date":null}` → `Absent`. An impossible
   date, a non-ISO date, a missing field, an extra field or prose → `Permanent(InvalidOutput)`.
+  The valid `{"document_date":"2026-11-03"}` from a turn that stopped
+  with `max_tokens` → `Permanent(Truncated)`, with `foo` or `refusal` → `Permanent(InvalidOutput)`.
 - 429 → `Retryable(RateLimited)`; 500, 529 → `Retryable(Unavailable)`; 400 →
   `Permanent(Rejected)`; 401 → `Permanent(Authentication)`; HTML on 200 →
   `Permanent(InvalidResponse)`; a stalled peer → `Retryable(Timeout)`; a closed port →
@@ -87,6 +109,16 @@ log or conversation storage; the loop, persistence, limits and recovery are hex'
   an opaque, versioned blob next to neutral fields and checks that the blob's call ids and
   arguments agree with them. A Rig upgrade that changes the format means migrating or replaying
   canonically.
+- Rig records turns it will not replay. `CompletionResponse::message()` returns a turn whose
+  stop Rig rates failed (`StopReason::Error`: a refusal, content filter, or any unknown
+  `stop_reason`, since Anthropic's decoder maps it to `FinishReason::Other` and the request did
+  not opt into `accept_unknown_finish_reasons`), and Rig's history replay omits that turn and its
+  tool results. Persisting it would run its tools and then send a request without them, so the
+  model regenerates the work. The adapter rejects `stop().is_failure()` before anything is saved;
+  every Rig adapter needs that check.
+- Truncation is not an error in Rig: `max_tokens` is a successful `StopReason::Length`, and
+  `unfinished_calls` stays empty for a unary reply (only streaming marks calls unfinished). The
+  adapter rejects `finish_reason().truncated_output()` as `Truncated`.
 - Typed errors need an adapter, which the README requires anyway. `ProviderError::is_retryable`
   gives a usable verdict, but its `Display` includes the provider's raw body, so the adapter never
   formats it. A completion's 401 arrives as `ProviderResponse { status: 401 }`, not
@@ -115,6 +147,8 @@ log or conversation storage; the loop, persistence, limits and recovery are hex'
 - One provider wire (Anthropic Messages) and one model; no OpenAI Responses (`previous_response_id`,
   encrypted reasoning) or Gemini thought signatures exercised. Controlled peers prove wire
   behaviour, not provider acceptance or extraction quality.
+- A truncated reply is a permanent failure at `max_tokens` 1024; nothing raises the budget or
+  continues a cut turn. A real model will hit this on long answers.
 - No retries in the loop: a retryable `ModelError` ends the run, and the workflow engine (#76)
   decides when to resume. No token-budget truncation, streaming, concurrency or SQLite storage.
 

@@ -51,8 +51,16 @@ impl RigAnthropic {
             Err(_) => return Err(ModelError::Retryable(Cause::Timeout)),
             Ok(reply) => reply.map_err(|error| classify(&error))?,
         };
-        if response.error.is_some() || response.aborted.is_some() {
+        // Rig persists a failed turn (refusal, unknown `stop_reason`) but omits
+        // it and its tool results on replay, so it must never be recorded.
+        if response.stop().is_failure() {
             return Err(ModelError::Permanent(Cause::InvalidOutput));
+        }
+        if response
+            .finish_reason()
+            .is_some_and(|reason| reason.truncated_output())
+        {
+            return Err(ModelError::Permanent(Cause::Truncated));
         }
         Ok(response)
     }
@@ -180,9 +188,6 @@ impl LanguageModel for RigAnthropic {
         }
         let response = self.call(request)?;
         let invalid = ModelError::Permanent(Cause::InvalidOutput);
-        if response.unfinished_calls().next().is_some() {
-            return Err(invalid);
-        }
         let tool_calls: Vec<ToolCall> = response
             .tool_calls()
             .map(|call| ToolCall {
