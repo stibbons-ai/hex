@@ -1,0 +1,129 @@
+# rig-loop: Rig as a model client in a checkpointed agent loop
+
+Spike for [#82](https://github.com/stibbons-ai/hex/issues/82) under [#76](https://github.com/stibbons-ai/hex/issues/76).
+Question: can [Rig](https://github.com/0xPlaygrounds/rig) (`rig-core` 0.47.2) serve as the model
+client while hex owns the agent loop and its recovery? Not a service, not wired into anything, no
+decision binding V1 to Rig. Tests talk only to scripted peers on loopback with synthetic data; no
+live model, credential or paid traffic.
+
+## Run
+
+From `spikes/rig-loop`:
+
+```sh
+cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked
+```
+
+The binary runs one Conversation against an Anthropic-format peer and resumes from its state file:
+
+```sh
+cargo run --locked -- --state state.json --effects effects.log --base-url http://127.0.0.1:PORT --prompt "…"
+```
+
+`RIG_LOOP_HALT=assistant:N|result:N|effect:N` aborts the process (SIGABRT, no cleanup) right after
+the Nth saved assistant turn, saved tool result, or tool effect of that run.
+
+## Shape
+
+- `agent.rs`: the application-owned loop. Synchronous; `LanguageModel` and `ToolRunner` ports;
+  picks the next step only from persisted state: call the model, run the first unanswered tool
+  call in order, or return the final answer. Model-call and tool-call limits count persisted
+  steps, so a restart cannot reset them. Typed tool business failures become error results the
+  model reads; tool infrastructure failures and exhausted limits end the run.
+- `transcript.rs`: neutral persisted entries (user text, assistant text + ordered tool calls,
+  tool results) plus an opaque per-turn `Continuation` the loop never reads. One JSON file,
+  replaced atomically (write, fsync, rename, fsync dir) after every step.
+- `model.rs`: `ModelError` (retryable/permanent + a redacted `Cause`), `DocumentDate`, and the
+  separate `DateExtractor` port whose outcome is `Found(date)` or `Absent`; every failure is an
+  error, never `Absent`.
+- `rig_anthropic.rs`: the only module that uses Rig. Owns a current-thread Tokio runtime and a
+  per-call deadline, so Rig's async stays inside the adapter.
+
+## Observed (`cargo test --locked`: 1 unit, 5 extraction, 3 recovery tests)
+
+Recovery (`tests/recovery.rs`, real process aborts, one scripted peer that answers by how many
+assistant turns a request holds, so any regenerated turn would show as a duplicate request):
+
+- Abort after the first assistant turn is saved: 1 peer request, no tool effects. Abort after two
+  of three ordered tool results: still 1 request, effects `toolu_1`, `toolu_2`. Abort after the
+  third tool's effect, before its result is saved: effect `toolu_3` once. Restart: `toolu_3` runs
+  again with the same id, then `toolu_4`, then the final answer. Peer saw exactly 3 requests,
+  with 0, 1 and 2 assistant turns.
+- Request 2 carried the first turn back as sent: the `thinking` block with its signature
+  `sig-turn-1`, the text, then `tool_use` `toolu_1..3` with their inputs in order, and one user
+  message with `tool_result` blocks for `toolu_1..3` in order, `toolu_2` with `is_error: true`.
+  Request 3 carried `sig-turn-2` and `toolu_4`'s result.
+- Rerunning a completed Conversation prints the same answer with no traffic and no effects.
+- A peer that always calls a tool stops at `--max-model-calls 3` after 3 requests; a restart
+  fails at once without a request. A tool infrastructure failure ends the run with nothing
+  recorded; a restart re-runs only that call and never reaches the model.
+- Replacing the stored continuation with the neutral rebuild (mutation check) drops the thinking
+  block from request 2 and fails the test: the continuation data is required, not decorative.
+
+Extraction (`tests/extraction.rs`, library against the peer):
+
+- A PDF goes out as a native `document` block (`source.type` `base64`, `application/pdf`); an
+  image as a native `image` block (`image/png`). Both decode to the exact input bytes, including
+  non-UTF-8 bytes. The request carries `output_config.format` with the JSON schema.
+- `{"document_date":"2026-11-03"}` → `Found`; `{"document_date":null}` → `Absent`. An impossible
+  date, a non-ISO date, a missing field, an extra field or prose → `Permanent(InvalidOutput)`.
+- 429 → `Retryable(RateLimited)`; 500, 529 → `Retryable(Unavailable)`; 400 →
+  `Permanent(Rejected)`; 401 → `Permanent(Authentication)`; HTML on 200 →
+  `Permanent(InvalidResponse)`; a stalled peer → `Retryable(Timeout)`; a closed port →
+  `Retryable(Transport)`. Each failure was one request (no hidden retry). A secret and personal
+  data in the provider body appear in neither `Display` nor `Debug` of the error.
+
+## Fit
+
+Rig fits as a client, not as the loop owner. Used here: `Model::call` (one unary request), its
+message types and `ProviderError`. Not used: Rig's agent runtime, tool executor, `effect` replay
+log or conversation storage; the loop, persistence, limits and recovery are hex's.
+
+- Continuation is handled well but is Rig-shaped. The persisted assistant `Message` holds each
+  provider item (`native.item`, e.g. the thinking block with its signature, each `tool_use`) with
+  a fingerprint, plus an `origin` (`api`, `provider`, `model`, `response_id`). Rig replays native
+  items only when the origin's api, provider and model equal the target's, otherwise it sends the
+  canonical form. Persisting that needs Rig's serde format as stored data; the spike keeps it as
+  an opaque, versioned blob next to neutral fields and checks that the blob's call ids and
+  arguments agree with them. A Rig upgrade that changes the format means migrating or replaying
+  canonically.
+- Typed errors need an adapter, which the README requires anyway. `ProviderError::is_retryable`
+  gives a usable verdict, but its `Display` includes the provider's raw body, so the adapter never
+  formats it. A completion's 401 arrives as `ProviderResponse { status: 401 }`, not
+  `InvalidAuthentication` (that variant comes only from `verify`). Rig has no uncertain outcome; a
+  model call is read-only, so hex needs none here.
+- Native Documents work for the Anthropic wire (`DocumentContent` with `DocumentMediaType::PDF`,
+  `Image`). Coverage differs per wire and Rig converts what a wire cannot carry (its Anthropic
+  encoder sends a non-PDF base64 document as text), so each provider hex enables needs its own
+  wire test.
+- Async: `Model::call` needs a Tokio runtime with time and I/O drivers; a per-adapter
+  current-thread runtime with `block_on` keeps business logic synchronous. The adapter bounds every
+  call with its own deadline.
+- Weight: 140 locked packages with no TLS. A real provider needs `rig-core`'s `rustls` feature,
+  which resolved to 235 packages (including CDLA-Permissive-2.0 roots), all MIT-compatible.
+
+## Limits
+
+- At-least-once tools only. A crash after a tool's effect and before its result is saved re-runs
+  that call (`toolu_3` above). Recorded successes are never repeated; anything unrecorded may be.
+  Mutating tools must deduplicate by the call id (the stable operation identity passed to the
+  tool), as #76 requires for `retry_workflow`. Provider call ids carry no global uniqueness
+  guarantee, so a production key should combine the Conversation and the call id.
+- Model calls are also at-least-once across the effect/save gap: a crash after the provider
+  answered and before the turn is saved repeats the request (cost, not correctness, since a
+  completion has no side effect).
+- One provider wire (Anthropic Messages) and one model; no OpenAI Responses (`previous_response_id`,
+  encrypted reasoning) or Gemini thought signatures exercised. Controlled peers prove wire
+  behaviour, not provider acceptance or extraction quality.
+- No retries in the loop: a retryable `ModelError` ends the run, and the workflow engine (#76)
+  decides when to resume. No token-budget truncation, streaming, concurrency or SQLite storage.
+
+## Alternatives if Rig is rejected
+
+The ports would stay the same; only `rig_anthropic.rs` changes.
+
+- A thin hand-written client per provider over `reqwest` + `serde_json`: full control of wire,
+  continuation and error redaction, smaller dependency tree; costs writing and tracking each
+  provider's format (Rig's value is exactly that tracking).
+- Rig's wire types behind hex's own `driver::Transport`, to keep Rig's format knowledge but own
+  transport and errors. Not tried here.
