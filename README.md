@@ -46,7 +46,7 @@ Scheduling, the log format, exit codes and limits: [crates/hex-sync/README.md](c
 
 ## Development
 
-The single reference for humans and agents. [#76](https://github.com/stibbons-ai/hex/issues/76) is the authority for V1 (planned, not a runnable workspace); only `crates/hex-sync` exists today. It uses Rust edition 2024. Read [GLOSSARY.md](GLOSSARY.md) and [docs/agents/domain.md](docs/agents/domain.md) before designing.
+Design and testing rules for humans and agents. [#76](https://github.com/stibbons-ai/hex/issues/76) is the authority for V1 (planned, not a runnable workspace); only `crates/hex-sync` exists today. It uses Rust edition 2024. Read [GLOSSARY.md](GLOSSARY.md) and [docs/agents/domain.md](docs/agents/domain.md) before designing.
 
 ### Design
 
@@ -68,7 +68,7 @@ The single reference for humans and agents. [#76](https://github.com/stibbons-ai
 - Drive public behaviour against controlled peers and isolated state; for recovery, really terminate and restart.
 - Use narrower contract tests for mixed IDs, stable vectors, validation and error mapping. No wiring assertions.
 - Multi-cause public errors: a source test per cause, plus tests over the real transport proving the same redacted public result and exactly one correct private attribution per failure.
-- From `crates/hex-sync`, run the [development check chain](crates/hex-sync/README.md#development). [CI](.github/workflows/hex-sync.yml) runs the full chain on stable Rust on macOS and Linux, plus `cargo test --locked` on Linux with the minimum supported Rust version, 1.100.1.
+- From `crates/hex-sync`, run the [development check chain](crates/hex-sync/README.md#development). [CI](.github/workflows/hex-sync.yml) runs the full chain on stable Rust on macOS and Linux, plus `cargo test --locked` on Linux with the minimum supported Rust version ([`rust-version`](crates/hex-sync/Cargo.toml)).
 
 ### Licences
 

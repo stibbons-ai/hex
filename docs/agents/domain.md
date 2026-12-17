@@ -20,7 +20,7 @@ The ADRs predate the V1 Rust plan ([#76](https://github.com/stibbons-ai/hex/issu
 | --- | --- |
 | [0001](../adr/0001-sync-moves-documents-out-of-the-server.md) | Binding. hex-sync is local and additive: remove a source only after a byte-identical Archive copy exists; never overwrite or delete in the Archive. Its 0007 amendment is withdrawn. |
 | [0002](../adr/0002-mastra-on-bun-effect-inside-steps.md), [0003](../adr/0003-dependency-versions-only-in-the-root-catalog.md), [0004](../adr/0004-orpc-api-instead-of-mastra-routes.md) | Records of the retired TypeScript workspace's runtime, Bun catalog and API. ADR 0004 supersedes ADR 0002 in part by replacing Mastra's routes with oRPC. None are Rust requirements. |
-| [0005](../adr/0005-container-binds-all-interfaces-publish-on-loopback.md), [0008](../adr/0008-production-runs-under-compose-on-the-mac.md) | Evaluate their isolation and deployment constraints before replacing Compose; do not silently grant full user privileges. Not instructions to run a stack today. |
+| [0005](../adr/0005-container-binds-all-interfaces-publish-on-loopback.md), [0008](../adr/0008-production-runs-under-compose-on-the-mac.md) | Evaluate their isolation and deployment constraints before replacing Compose; do not silently grant full user privileges. Not instructions to run a stack today. The Intake reports mentioned in 0008 are historical and no longer sent. V1 sends Failure reports only for actionable terminal failures. |
 | [0006](../adr/0006-production-in-a-proxmox-lxc-tofu-and-one-deploy-script.md), [0007](../adr/0007-hex-sync-pulls-the-outbox-over-ssh.md) | Superseded by 0008. |
 | [0009](../adr/0009-hex-reaches-herdr-core-over-ssh-through-a-gate.md) | Preserve the Herdr gate's fixed command set. |
 

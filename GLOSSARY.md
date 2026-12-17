@@ -17,7 +17,7 @@ The date printed on a Document, as opposed to the date it was received. A Docume
 _Avoid_: Invoice date, received date
 
 **Filing**:
-Placing one Document under `YYYY-MM/<Category>/` by its Document date. Independent per Document: one Document's outcome never decides another's. Only a genuinely absent Document date allows falling back to the Intake's received date; a failed extraction is a failure, not a fallback.
+Placing one Document under `YYYY-MM/<Category>/` by its Document date. Independent per Document: one Document's outcome never decides another's. Only a genuinely absent Document date allows falling back to the Intake's received date; a failed extraction is a failure, not a fallback. Filing records the fallback locally without sending an alert ([#93](https://github.com/stibbons-ai/hex/issues/93)).
 _Avoid_: Saving, archiving
 
 **Category**:
@@ -40,10 +40,15 @@ _Avoid_: Output folder, staging, export
 Daniel's bookkeeping folder in Proton Drive (`Buchhaltung`), the sole durable store for filed Documents.
 _Avoid_: Buchhaltung, drive, destination
 
-When hex deletes expired temporary copies of Documents, it leaves the Outbox and Archive untouched. See [#76](https://github.com/stibbons-ai/hex/issues/76) for the retention policy.
+**Temporary copy**:
+A copy of a Document kept for processing until it expires, distinct from copies in the Outbox or Archive, which this retention policy does not touch. See [#76](https://github.com/stibbons-ai/hex/issues/76).
+_Avoid_: Backup, staging copy
+
+**Run ID**:
+Identifies one specific execution attempt, not the logical work. Use it to identify the failed run to retry.
 
 **Failure report**:
-A message to the Main channel about one actionable terminal failure, carrying its run ID. Not sent for success, a transient failure that is retried, or a date fallback.
+A message to the Main channel about one actionable terminal failure, carrying its Run ID. Not sent for success, a transient failure that is retried, or a date fallback.
 _Avoid_: Intake report, notification, alert
 
 **Conversation**:
@@ -51,5 +56,5 @@ One direct-message root and its replies.
 _Avoid_: Chat, session, thread (for the whole exchange)
 
 **Main channel**:
-The designated direct message (Slack or Signal) where hex reaches Daniel unprompted with proactive reports. Chat failures are not reported here; they stay in their own Conversation's thread.
+The designated direct message (Slack or Signal) where hex reaches Daniel unprompted with proactive reports. Chat failures are not reported here; they stay in their own Conversation.
 _Avoid_: Default channel, notification channel
