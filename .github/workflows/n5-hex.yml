@@ -1,0 +1,102 @@
+# Linux CI on the self-hosted N5 runner (.github/n5/README.md). The runner group admits only
+# this file on main. Never add pull_request, workflow_dispatch, workflow_call, inputs,
+# secrets, caches or a checkout of pull request code to the privileged gate job.
+name: n5-hex
+
+on:
+  push:
+    branches: [main]
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  gate:
+    if: vars.N5_ENABLED == 'true' && github.repository == 'stibbons-ai/hex'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+      sha: ${{ steps.decide.outputs.sha }}
+      attempt: ${{ steps.decide.outputs.attempt }}
+    steps:
+      # The trusted base commit (pull_request_target) or the pushed main commit, never PR code.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/n5
+      - name: Verify trusted gate commit
+        run: |
+          head=$(git rev-parse HEAD)
+          echo "Gate HEAD $head; expected $GITHUB_SHA"
+          test "$head" = "$GITHUB_SHA"
+      - id: decide
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          N5_ENABLED: ${{ vars.N5_ENABLED }}
+        run: node .github/n5/gate.mjs
+
+  n5-linux:
+    needs: gate
+    if: >-
+      vars.N5_ENABLED == 'true' && needs.gate.outputs.run == 'true' &&
+      needs.gate.outputs.attempt != '' && needs.gate.outputs.attempt == github.run_attempt
+    concurrency:
+      group: n5-hex-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
+    runs-on: [self-hosted, linux, x64, stibbons-linux]
+    timeout-minutes: 60
+    permissions: {}
+    defaults:
+      run:
+        shell: bash
+    env:
+      SHA: ${{ needs.gate.outputs.sha }}
+    steps:
+      - name: Fetch the approved commit without credentials
+        run: |
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init -q hex
+          cd hex
+          GIT_TERMINAL_PROMPT=0 git fetch -q --no-tags --depth=1 https://github.com/stibbons-ai/hex.git "$SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$SHA"
+
+      - name: Install Rust stable and 1.100.1
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf -o rustup-init \
+              https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init
+            echo 'dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13  rustup-init' | sha256sum -c -
+            chmod +x rustup-init
+            ./rustup-init -y --no-modify-path --profile minimal --default-toolchain none
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install stable --no-self-update --profile minimal --component rustfmt,clippy
+          # Keep in step with `rust-version` in crates/hex-sync/Cargo.toml and the msrv job + check steps in hex-sync.yml.
+          rustup toolchain install 1.100.1 --no-self-update --profile minimal
+
+      - name: Check hex-sync
+        working-directory: hex/crates/hex-sync
+        run: |
+          cargo +stable fmt --check
+          cargo +stable clippy --all-targets --locked -- -D warnings
+          cargo +stable test --locked
+          cargo +1.100.1 test --locked
+
+  n5-stale:
+    needs: [gate, n5-linux]
+    if: always() && needs.gate.outputs.run == 'true' && needs.gate.outputs.attempt != github.run_attempt
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    permissions: {}
+    steps:
+      - run: |
+          echo "::error::stale N5 approval, use Re-run all jobs"
+          exit 1
