@@ -49,6 +49,25 @@ fn awaited_settings_decide_the_fallback_month_under_both_roots() {
 }
 
 #[test]
+fn unopenable_fallback_log_fails_the_fallback_under_both_roots() {
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    // A regular file as the log's parent directory: opening fails regardless of permissions.
+    let parent = tmp.join("cli-not-a-directory");
+    fs::write(&parent, "").unwrap();
+    for root in ["explicit", "shaku"] {
+        let output = run(root, &fixture("utc.toml"), &parent.join("fallback.log"));
+
+        assert!(output.status.success(), "{root}: {output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "undated.txt failed: fallback not recorded\n",
+            "{root}"
+        );
+        assert!(output.stderr.is_empty(), "{root}");
+    }
+}
+
+#[test]
 fn failed_startup_stops_both_roots_before_filing() {
     let log = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli-startup.log");
     for root in ["explicit", "shaku"] {

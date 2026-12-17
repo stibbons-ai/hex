@@ -40,17 +40,17 @@ fn main() -> ExitCode {
         return usage();
     };
     let (settings, log) = (Path::new(settings), Path::new(log));
-    let lines = match root.as_str() {
+    let workers = match root.as_str() {
         "explicit" => block_on(explicit::production(settings, log, documents)),
         "shaku" => block_on(shaku_root::production(settings, log, documents)),
         _ => {
             return usage();
         }
     };
-    match lines {
-        Ok(lines) => {
-            for line in lines {
-                println!("{line}");
+    match workers {
+        Ok(workers) => {
+            for worker in workers {
+                println!("{}", worker.join().expect("Filing worker panicked"));
             }
             ExitCode::SUCCESS
         }

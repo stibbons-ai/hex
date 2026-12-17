@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::thread;
+use std::thread::{self, JoinHandle};
 
 use composition_spike_inner::application::{DateExtractor, Document, ResolveFilingMonth};
 use composition_spike_inner::domain::DocumentDate;
@@ -11,17 +11,19 @@ use crate::adapters::{FileFallbackLog, FixtureDates, PrintedDateExtractor, Recor
 use crate::report;
 use crate::startup::{StartupError, load_utc_offset};
 
-/// Files each Document on its own worker thread. The workers are spawned with
-/// `thread::spawn`, so each owns its handle on the one extractor: `Arc` for multiple owners,
-/// `Send + Sync` for the threads. Each worker owns its fallback log exclusively.
+/// Starts one Filing worker per Document and hands the running workers to the caller, which
+/// joins them. The workers outlive this call, so each owns a share of the one extractor: `Arc`
+/// for those owners, `Send + Sync` for the threads. Each worker owns its fallback log
+/// exclusively. A root that keeps every worker inside its own scope (`thread::scope`) lends
+/// the extractor by reference instead: concurrency alone is no reason for `Arc`.
 pub async fn production(
     settings: &Path,
     fallback_log: &Path,
     documents: Vec<Document>,
-) -> Result<Vec<String>, StartupError> {
+) -> Result<Vec<JoinHandle<String>>, StartupError> {
     let offset = load_utc_offset(settings).await?;
     let dates: Arc<dyn DateExtractor + Send + Sync> = Arc::new(PrintedDateExtractor);
-    let workers: Vec<_> = documents
+    Ok(documents
         .into_iter()
         .map(|document| {
             let dates = Arc::clone(&dates);
@@ -32,10 +34,6 @@ pub async fn production(
                 report(&document, &filing.resolve(&document))
             })
         })
-        .collect();
-    Ok(workers
-        .into_iter()
-        .map(|worker| worker.join().expect("Filing worker panicked"))
         .collect())
 }
 

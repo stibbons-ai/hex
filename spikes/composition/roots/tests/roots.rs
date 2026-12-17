@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use composition_spike_inner::application::Document;
 use composition_spike_inner::domain::{DocumentDate, ReceivedAt};
@@ -43,6 +44,13 @@ fn date(text: &str) -> Option<DocumentDate> {
     Some(text.parse().unwrap())
 }
 
+fn join(workers: Vec<JoinHandle<String>>) -> Vec<String> {
+    workers
+        .into_iter()
+        .map(|worker| worker.join().unwrap())
+        .collect()
+}
+
 #[test]
 fn production_adapters_file_the_same_way_under_both_roots() {
     let expected = [
@@ -54,19 +62,23 @@ fn production_adapters_file_the_same_way_under_both_roots() {
     let explicit_log = fresh_path("explicit-production.log");
     let shaku_log = fresh_path("shaku-production.log");
 
+    // Each root returns once startup is awaited and its workers are started; the workers own
+    // their shares and are joined here, after the composing future has completed.
     let explicit = block_on(explicit::production(
         &fixture("utc-plus-1.toml"),
         &explicit_log,
         documents(),
-    ));
+    ))
+    .unwrap();
     let shaku = block_on(shaku_root::production(
         &fixture("utc-plus-1.toml"),
         &shaku_log,
         documents(),
-    ));
+    ))
+    .unwrap();
 
-    assert_eq!(explicit.unwrap(), expected);
-    assert_eq!(shaku.unwrap(), expected);
+    assert_eq!(join(explicit), expected);
+    assert_eq!(join(shaku), expected);
     assert_eq!(
         fs::read_to_string(explicit_log).unwrap(),
         "undated.txt 2026-12\n"
@@ -116,4 +128,11 @@ fn replacement_adapters_change_the_outcome_under_both_roots() {
     assert_eq!(shaku.unwrap(), expected);
     assert_eq!(explicit_recorded, ["undated.txt 2026-12"]);
     assert_eq!(*shaku_recorded.lock().unwrap(), ["undated.txt 2026-12"]);
+}
+
+/// Stock shaku_derive: a required parameter the root omits panics at `build()`, at runtime.
+#[test]
+#[should_panic(expected = "no default value")]
+fn shaku_root_without_startup_parameters_panics_at_build() {
+    let _ = shaku_root::FilingModule::builder().build();
 }

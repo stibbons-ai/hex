@@ -5,7 +5,7 @@
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 
 use composition_spike_inner::application::{
     DateExtractor, Document, ExtractionFailed, FallbackLog, RecordFailed, ResolveFilingMonth,
@@ -25,12 +25,11 @@ pub trait FilingConfig: Interface {
     fn fallback_log(&self) -> &Path;
 }
 
+/// Neither field has a `#[shaku(default)]`, so a root that omits these parameters panics in
+/// `build()` at runtime; explicit constructors make the omission a compile error.
 #[derive(shaku::Component)]
 #[shaku(interface = FilingConfig)]
 pub struct LoadedConfig {
-    // Shaku builds a missing parameter from its default; panic rather than file under a
-    // made-up offset.
-    #[shaku(default = unreachable!("startup sets the awaited UTC offset"))]
     utc_offset: UtcOffset,
     fallback_log: PathBuf,
 }
@@ -102,25 +101,23 @@ fn build(utc_offset: UtcOffset, fallback_log: PathBuf) -> shaku::ModuleBuilder<F
     })
 }
 
-/// Files each Document on its own worker thread. The workers share the whole module through
-/// `Arc`; a provided `Box<dyn FallbackLog>` is not `Send`, so each worker provides its own.
+/// Starts one Filing worker per Document and hands the running workers to the caller, which
+/// joins them. The workers outlive this call and share the whole module through `Arc`. Each
+/// worker asks the provider for its own log: the root chose `dyn FallbackLog` without `Send`
+/// as the provided interface, so the log is created where it is used.
 pub async fn production(
     settings: &Path,
     fallback_log: &Path,
     documents: Vec<Document>,
-) -> Result<Vec<String>, StartupError> {
+) -> Result<Vec<JoinHandle<String>>, StartupError> {
     let utc_offset = load_utc_offset(settings).await?;
     let module = Arc::new(build(utc_offset, fallback_log.to_owned()).build());
-    let workers: Vec<_> = documents
+    Ok(documents
         .into_iter()
         .map(|document| {
             let module = Arc::clone(&module);
             thread::spawn(move || file(&module, &document))
         })
-        .collect();
-    Ok(workers
-        .into_iter()
-        .map(|worker| worker.join().expect("Filing worker panicked"))
         .collect())
 }
 
