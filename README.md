@@ -56,6 +56,8 @@ The single reference for humans and agents. [#76](https://github.com/stibbons-ai
 - Business logic is synchronous. Isolate justified async, and bound every external operation and retry.
 - DI, runtime, engine and model-client choices are left to spikes.
 - IDs, dates, addresses and paths are validated, distinct newtypes, also on decode and persistence reads. Share repeated ID behaviour with a small declarative macro; no aliases, no raw UUIDs.
+- Give each internal UUID type an explicit, unique prefix that survives Rust renames. The macro uses `<prefix>_<canonical UUID>` (e.g. `doc_550e8400-e29b-51d4-a716-446655440000`) for `Display` and serialization, and includes it in `Debug`. `FromStr` and deserialization must round-trip that form and reject missing or wrong prefixes.
+- Bind UUIDs directly to native UUID columns or 16-byte SQLite BLOBs. Keep prefixes out of database keys and UUIDv5 inputs; never derive either from formatted or serialized IDs.
 - Keep external IDs, generated UUIDv7 and deterministic UUIDv5 apart. UUIDv5 uses fixed namespaces and unambiguous canonical inputs, with stable vectors across rename and restart. Logical work is distinct from its attempts: Forwarding is keyed by Document and stable target; a retry creates another attempt for that same work.
 - Model states as variants carrying only valid data.
 - Adapters map dependency failures into typed port errors that keep decision fields and safe causes, not library types or string matching. Retryable, permanent and uncertain outcomes stay separate.
