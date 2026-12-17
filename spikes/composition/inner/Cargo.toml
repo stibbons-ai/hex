@@ -1,0 +1,8 @@
+[package]
+name = "composition-spike-inner"
+description = "Domain and Application of the composition spike; std only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true

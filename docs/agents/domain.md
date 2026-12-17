@@ -15,7 +15,7 @@ Name domain concepts as `GLOSSARY.md` defines them (issue titles, proposals, hyp
 
 ## Which decisions bind
 
-The ADRs predate the V1 Rust plan ([#76](https://github.com/stibbons-ai/hex/issues/76)). This guide does not supersede any decision.
+ADRs 0001 to 0009 predate the V1 Rust plan ([#76](https://github.com/stibbons-ai/hex/issues/76)). This guide does not supersede any decision.
 
 | ADR | Reading |
 | --- | --- |
@@ -24,6 +24,7 @@ The ADRs predate the V1 Rust plan ([#76](https://github.com/stibbons-ai/hex/issu
 | [0005](../adr/0005-container-binds-all-interfaces-publish-on-loopback.md), [0008](../adr/0008-production-runs-under-compose-on-the-mac.md) | Evaluate their isolation and deployment constraints before replacing Compose; do not silently grant full user privileges. Not instructions to run a stack today. The Intake reports mentioned in 0008 are historical and no longer sent. V1 sends Failure reports only for actionable terminal failures. |
 | [0006](../adr/0006-production-in-a-proxmox-lxc-tofu-and-one-deploy-script.md), [0007](../adr/0007-hex-sync-pulls-the-outbox-over-ssh.md) | Superseded by 0008. |
 | [0009](../adr/0009-hex-reaches-herdr-core-over-ssh-through-a-gate.md) | Preserve the Herdr gate's fixed command set. |
+| [0010](../adr/0010-v1-composes-services-explicitly-without-shaku.md) | Binding for V1. Compose services with plain constructors in Server; no DI container, no DI bounds in inner layers. |
 
 ## Flag ADR conflicts
 

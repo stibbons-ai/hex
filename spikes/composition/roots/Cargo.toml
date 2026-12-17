@@ -1,0 +1,16 @@
+[package]
+name = "composition-spike-roots"
+description = "Adapters and the explicit and Shaku composition roots of the composition spike"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+composition-spike-inner.workspace = true
+shaku.workspace = true
+
+[[bin]]
+name = "composition-spike"
+path = "src/main.rs"

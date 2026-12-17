@@ -1,27 +1,37 @@
 hex third-party notices
 =======================
 
-hex is MIT licensed (see LICENSE). Its only runnable code is the Rust crate
-crates/hex-sync; dependencies keep their own licences.
+hex is MIT licensed (see LICENSE). Its only runnable production code is the
+Rust crate crates/hex-sync; spikes/composition is a non-production experiment
+(#79). Dependencies keep their own licences.
 
-The list below holds every external package in crates/hex-sync/Cargo.lock as
-resolved by
+The first list below holds every external package in crates/hex-sync/Cargo.lock
+as resolved by
 
   cargo metadata --locked --format-version 1 --manifest-path crates/hex-sync/Cargo.toml
 
 including transitive, target-specific (Windows, UEFI, Linux) and
-dev-dependencies: 54 packages, all from crates.io. Licence is the package's
-SPDX metadata; "upstream" is its repository, or its crates.io page when it
-declares none. filetime declares the legacy form "MIT/Apache-2.0", listed here
-as "MIT OR Apache-2.0". Where a package offers a choice, hex makes no election
-here; every licence, copyright and notice file each package ships is reproduced
-below, identical texts once. No package ships a NOTICE file. r-efi ships no
-LICENSE file; its AUTHORS file carries its licence terms and copyright holders.
+dev-dependencies: 54 packages, all from crates.io. The second list holds every
+external package in spikes/composition/Cargo.lock as resolved by
 
-When updating Cargo.lock, regenerate this file from the same metadata.
+  cargo metadata --locked --format-version 1 --manifest-path spikes/composition/Cargo.toml
 
-Packages
---------
+7 packages, all from crates.io; proc-macro2, quote and unicode-ident are the
+same versions as in the first list. Licence is the package's SPDX metadata;
+"upstream" is its repository, or its crates.io page when it declares none.
+filetime, shaku and shaku_derive declare the legacy form "MIT/Apache-2.0",
+listed here as "MIT OR Apache-2.0". Where a package offers a choice, hex makes
+no election here; every licence, copyright and notice file each package ships
+is reproduced below, identical texts once. No package ships a NOTICE file.
+r-efi ships no LICENSE file; its AUTHORS file carries its licence terms and
+copyright holders. shaku and shaku_derive ship no licence file; the
+LICENSE-MIT and LICENSE-APACHE at the root of their upstream repository
+(https://github.com/AzureMarker/shaku, tag v0.6.4) are reproduced instead.
+
+When updating either Cargo.lock, regenerate this file from the same metadata.
+
+Packages: crates/hex-sync
+-------------------------
 
 anstream 1.0.0
   Licence: MIT OR Apache-2.0
@@ -185,6 +195,31 @@ windows-sys 0.61.2
 winnow 1.0.4
   Licence: MIT
   Upstream: https://github.com/winnow-rs/winnow
+
+Packages: spikes/composition
+----------------------------
+
+anymap3 1.1.0
+  Licence: BlueOak-1.0.0 OR MIT OR Apache-2.0
+  Upstream: https://github.com/reivilibre/anymap3
+proc-macro2 1.0.107
+  Licence: MIT OR Apache-2.0
+  Upstream: https://github.com/dtolnay/proc-macro2
+quote 1.0.47
+  Licence: MIT OR Apache-2.0
+  Upstream: https://github.com/dtolnay/quote
+shaku 0.6.4
+  Licence: MIT OR Apache-2.0
+  Upstream: https://github.com/AzureMarker/shaku
+shaku_derive 0.6.4
+  Licence: MIT OR Apache-2.0
+  Upstream: https://github.com/AzureMarker/shaku
+syn 3.0.10
+  Licence: MIT OR Apache-2.0
+  Upstream: https://github.com/dtolnay/syn
+unicode-ident 1.0.27
+  Licence: (MIT OR Apache-2.0) AND Unicode-3.0
+  Upstream: https://github.com/dtolnay/unicode-ident
 
 Licence texts
 -------------
@@ -461,6 +496,7 @@ SOFTWARE.
   once_cell 1.21.4: LICENSE-APACHE
   rustix 1.1.6: LICENSE-APACHE
   tempfile 3.27.0: LICENSE-APACHE
+  shaku 0.6.4 and shaku_derive 0.6.4, upstream repository at tag v0.6.4 (not packaged): LICENSE-APACHE
 
                               Apache License
                         Version 2.0, January 2004
@@ -1345,6 +1381,7 @@ DEALINGS IN THE SOFTWARE.
   serde 1.0.229: LICENSE-MIT
   serde_core 1.0.229: LICENSE-MIT
   serde_derive 1.0.229: LICENSE-MIT
+  syn 3.0.10: LICENSE-MIT
   syn 3.0.9: LICENSE-MIT
   unicode-ident 1.0.27: LICENSE-MIT
 
@@ -1768,6 +1805,7 @@ DEALINGS IN THE SOFTWARE.
   serde 1.0.229: LICENSE-APACHE
   serde_core 1.0.229: LICENSE-APACHE
   serde_derive 1.0.229: LICENSE-APACHE
+  syn 3.0.10: LICENSE-APACHE
   syn 3.0.9: LICENSE-APACHE
   unicode-ident 1.0.27: LICENSE-APACHE
   utf8parse 0.2.2: LICENSE-APACHE
@@ -3012,3 +3050,49 @@ NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
 LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+
+==== Text 39 ====
+  anymap3 1.1.0: COPYING
+
+Copyright © 2014–2022 Chris Morgan
+
+This project is distributed under the terms of three different licenses,
+at your choice:
+
+- Blue Oak Model License 1.0.0: https://blueoakcouncil.org/license/1.0.0
+- MIT License: https://opensource.org/licenses/MIT
+- Apache License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0
+
+If you do not have particular cause to select the MIT or the Apache-2.0
+license, Chris Morgan recommends that you select BlueOak-1.0.0, which is
+better and simpler than both MIT and Apache-2.0, which are only offered
+due to their greater recognition and their conventional use in the Rust
+ecosystem. (BlueOak-1.0.0 was only published in March 2019.)
+
+When using this code, ensure you comply with the terms of at least one of
+these licenses.
+
+
+==== Text 40 ====
+  shaku 0.6.4 and shaku_derive 0.6.4, upstream repository at tag v0.6.4 (not packaged): LICENSE-MIT
+
+The MIT License (MIT)
+Copyright (c) 2017 Mark Drobnak and Boris Gbahoué
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

@@ -1,0 +1,3 @@
+Invoice 4711
+Date: 2026-11-30
+Total: 119.00 EUR

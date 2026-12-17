@@ -1,0 +1,16 @@
+# Spike for #79 (Shaku versus explicit composition). Not production code; see README.md.
+[workspace]
+resolver = "3"
+members = ["inner", "roots", "probes"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+composition-spike-inner = { path = "inner" }
+composition-spike-roots = { path = "roots" }
+shaku = "=0.6.4"
