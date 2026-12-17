@@ -13,11 +13,12 @@ const repo = { id: 1, full_name: REPO };
 const fork = { id: 2, full_name: "mallory/hex" };
 const daniel = { login: "dVelopment", id: 591304, type: "User" };
 const reader = { login: "reader", id: 7, type: "User" };
+const writer = { login: "writer", id: 8, type: "User" };
 const igor = { login: "stibbons-igor-agent[bot]", id: 350647306, type: "Bot" };
 const dorfl = { login: "stibbons-dorfl-agent[bot]", id: 350647359, type: "Bot" };
 const otherBot = { login: "dependabot[bot]", id: 49699333, type: "Bot" };
-const people = [daniel, reader, igor, dorfl, otherBot];
-const permissions = { dVelopment: "admin", reader: "read" };
+const people = [daniel, reader, writer, igor, dorfl, otherBot];
+const permissions = { dVelopment: "admin", reader: "read", writer: "write" };
 
 function pr(over = {}) {
   return {
@@ -89,6 +90,11 @@ test("trusted human pull request runs the event's head commit", async () => {
   for (const action of ["opened", "synchronize", "reopened"]) {
     assert.deepEqual(await run(prEvent({ action })), { run: true, sha: HEAD });
   }
+});
+
+test("write collaborators can run pull requests and main pushes", async () => {
+  assert.deepEqual(await run(prEvent({ pull: pr({ user: writer }) })), { run: true, sha: HEAD });
+  assert.deepEqual(await run(pushEvent({ actor: writer })), { run: true, sha: MAIN_SHA });
 });
 
 test("allowlisted agent bot pull requests run", async () => {

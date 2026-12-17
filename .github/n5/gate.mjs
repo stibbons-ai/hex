@@ -1,5 +1,5 @@
 // Decides whether one event may run on the self-hosted N5 Linux runner (README.md here).
-// Runs on a GitHub-hosted runner from the trusted base commit; never reads PR code.
+// Runs on a GitHub-hosted runner from trusted main (the PR base for pull_request_target, the pushed commit for push); never reads PR code.
 // Anything unexpected throws, so the workflow fails closed.
 import { appendFileSync, readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";

@@ -11,7 +11,7 @@ the required `check (ubuntu-latest)`, `check (macos-latest)` and `msrv`; macOS s
 | --- | --- | --- |
 | Pull request into `main` | all checks, unchanged | additionally, if trusted |
 | Push to `main`, `N5_ENABLED` off | all checks | none |
-| Push to `main`, `N5_ENABLED` on | `check (macos-latest)` only | stable checks and MSRV |
+| Push to `main`, `N5_ENABLED` on | `check (macos-latest)`, `n5-gate` | stable checks and MSRV |
 
 `n5-linux` runs `cargo fmt --check`, clippy and tests on stable, then `cargo test --locked` on
 Rust 1.100.1, for `crates/hex-sync`.
@@ -36,8 +36,8 @@ skipped. Any API error or refused enabled push to `main` fails the gate; a refus
   suffixes are never trusted.
 
 `n5-linux` checks `N5_ENABLED` again and requires approval from the current run attempt.
-Re-running only `n5-linux` skips it because the previous approval has expired. Use **Re-run
-all jobs** to retry N5 so the gate checks trust and PR freshness again.
+A partial retry that reuses the gate's approval skips `n5-linux`, and `n5-stale` fails the run.
+Use **Re-run all jobs** to retry N5 so the gate checks trust and PR freshness again.
 
 `n5-linux` requests `permissions: {}`, passes no repository secrets and uses no cache action.
 It fetches the approved SHA anonymously from the public repository, checks it out detached and
@@ -66,7 +66,8 @@ and rely on TLS and rustup manifest hashes, not an independent signature check.
 6. Update the same trusted PR while its `n5-linux` job is running. Verify the next approved
    job cancels the previous one and passes on the new SHA. Check two consecutive `main`
    pushes each get a result, even if the first is still queued when the second arrives.
-   Re-run only `n5-linux` on an approved run and confirm it skips without starting a VM.
+   On an approved run where `n5-linux` failed, choose **Re-run failed jobs**. Confirm that
+   `n5-linux` skips without starting a VM and `n5-stale` fails the run.
 
 ## Disable
 

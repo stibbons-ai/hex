@@ -89,3 +89,14 @@ jobs:
           cargo +stable clippy --all-targets --locked -- -D warnings
           cargo +stable test --locked
           cargo +1.100.1 test --locked
+
+  n5-stale:
+    needs: [gate, n5-linux]
+    if: always() && needs.gate.outputs.run == 'true' && needs.gate.outputs.attempt != github.run_attempt
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    permissions: {}
+    steps:
+      - run: |
+          echo "::error::stale N5 approval, use Re-run all jobs"
+          exit 1
