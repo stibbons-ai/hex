@@ -271,7 +271,7 @@ test("API failures and unknown users fail closed by throwing", async () => {
 });
 
 // Property 2 (main pushes always get Linux + MSRV) holds only while every reader agrees on the variable name.
-test("workflows read one enable variable and keep the stale guard", () => {
+test("workflows read one enable variable and keep the linux and stale guards", () => {
   const workflow = (name) => readFileSync(new URL(`../workflows/${name}`, import.meta.url), "utf8");
   for (const [name, min] of [["hex-sync.yml", 2], ["self-hosted-linux.yml", 2]]) {
     // Every vars read, so a typo that drops the _ENABLED suffix still fails.
@@ -281,6 +281,18 @@ test("workflows read one enable variable and keep the stale guard", () => {
   }
   // gate.mjs reads process.env.SELF_HOSTED_LINUX_ENABLED; a renamed env key would skip every run.
   assert.match(workflow("self-hosted-linux.yml"), /^ +SELF_HOSTED_LINUX_ENABLED: \$\{\{ vars\.SELF_HOSTED_LINUX_ENABLED \}\}$/m);
+  // Property 1: linux runs only when enabled, for the run attempt the gate approved.
+  const linux = workflow("self-hosted-linux.yml").match(/^  linux:\n((?:    .*\n|\n)*)/m)?.[1];
+  assert.ok(linux, "linux job missing");
+  assert.ok(
+    linux.includes(
+      "    if: >-\n" +
+        "      vars.SELF_HOSTED_LINUX_ENABLED == 'true' && needs.gate.outputs.run == 'true' &&\n" +
+        "      needs.gate.outputs.attempt != '' && needs.gate.outputs.attempt == github.run_attempt\n" +
+        "    concurrency:\n",
+    ),
+    "linux if: guard changed",
+  );
   const stale = workflow("self-hosted-linux.yml").match(/^  stale:\n((?:    .*\n|\n)*)/m)?.[1];
   assert.ok(stale, "stale job missing");
   assert.match(stale, /^    needs: \[gate, linux\]$/m);
