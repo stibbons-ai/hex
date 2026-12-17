@@ -219,6 +219,11 @@ fn resumes_after_crashes_without_repeating_recorded_work() {
     );
     assert_eq!(second.as_array().unwrap().len(), 3);
     let third = &requests[2]["messages"];
+    // Request 3 re-sends turn 1 and its ordered results exactly as request 2 did.
+    assert_eq!(
+        third.as_array().unwrap()[..3],
+        second.as_array().unwrap()[..]
+    );
     assert_eq!(third[3]["content"][0]["signature"], "sig-turn-2");
     assert_eq!(third[4]["content"][0]["tool_use_id"], "toolu_4");
 
@@ -316,12 +321,44 @@ fn failed_and_truncated_turns_are_rejected_and_never_recorded() {
 }
 
 #[test]
-fn empty_turn_is_rejected_and_never_recorded() {
-    let peer = Peer::start(|_| message(json!([]), "end_turn"));
-    let dir = tempfile::tempdir().unwrap();
-    let output = run(&peer, dir.path(), None, &[]);
-    assert_eq!(stderr(&output), "permanent model failure: InvalidOutput");
-    assert_eq!(state(dir.path()).as_array().unwrap().len(), 1);
+fn answerless_turn_is_rejected_and_never_recorded() {
+    for content in [
+        json!([]),
+        json!([{"type": "text", "text": "   "}]),
+        json!([{"type": "thinking", "thinking": "plan", "signature": "sig-turn-1"}]),
+    ] {
+        let peer = Peer::start(move |_| message(content.clone(), "end_turn"));
+        let dir = tempfile::tempdir().unwrap();
+        let output = run(&peer, dir.path(), None, &[]);
+        assert_eq!(stderr(&output), "permanent model failure: InvalidOutput");
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            state(dir.path()).as_array().unwrap().len(),
+            1,
+            "only the prompt"
+        );
+    }
+}
+
+#[test]
+fn empty_or_repeated_tool_call_ids_are_rejected_and_never_recorded() {
+    let call = |id: &str, key: &str| json!({"type": "tool_use", "id": id, "name": "lookup", "input": {"key": key}});
+    for content in [
+        json!([call("", "a")]),
+        json!([call("toolu_1", "a"), call("toolu_1", "b")]),
+    ] {
+        let peer = Peer::start(move |_| message(content.clone(), "tool_use"));
+        let dir = tempfile::tempdir().unwrap();
+        let output = run(&peer, dir.path(), None, &[]);
+        assert_eq!(stderr(&output), "permanent model failure: InvalidOutput");
+        assert!(effects(dir.path()).is_empty(), "no tool ran");
+        assert_eq!(
+            state(dir.path()).as_array().unwrap().len(),
+            1,
+            "only the prompt"
+        );
+        assert_eq!(peer.requests().len(), 1);
+    }
 }
 
 /// A state directory holding the prompt and the first scripted turn.
@@ -382,6 +419,58 @@ fn continuation_disagreeing_with_neutral_fields_is_refused_before_any_effect() {
         assert_eq!(peer.requests().len(), 1, "{field}: never sent");
         assert_eq!(state(dir.path()), before, "{field}: nothing appended");
     }
+}
+
+#[test]
+fn stored_provider_items_never_override_checked_fields_on_replay() {
+    let peer = Peer::start(scripted);
+    let dir = after_first_turn(&peer);
+    edit_first_turn(dir.path(), |turn| {
+        let content = &mut turn["continuation"]["data"]["content"];
+        content[1]["native"]["item"]["text"] = json!("Other.");
+        content[2]["native"]["item"]["input"] = json!({"key": "beta"});
+        content[2]["native"]["item"]["name"] = json!("record_note");
+    });
+    let done = run(&peer, dir.path(), None, &[]);
+    assert!(done.status.success(), "{}", stderr(&done));
+    assert_eq!(effects(dir.path())[0], "toolu_1 lookup");
+    let replayed = &peer.requests()[1]["messages"][1]["content"];
+    assert_eq!(replayed[0]["signature"], "sig-turn-1");
+    assert_eq!(replayed[1], json!({"type": "text", "text": "Checking."}));
+    assert_eq!(
+        (&replayed[2]["name"], &replayed[2]["input"]),
+        (&json!("lookup"), &json!({"key": "alpha"}))
+    );
+}
+
+/// Documents a Rig limit: a turn from another model id passes `validate` and
+/// replays canonically, its private thinking sent as plain assistant text.
+#[test]
+fn turn_from_another_model_replays_its_thinking_as_text() {
+    let peer = Peer::start(scripted);
+    let dir = after_first_turn(&peer);
+    edit_first_turn(dir.path(), |turn| {
+        turn["continuation"]["data"]["origin"]["model"] = json!("other-model")
+    });
+    let done = run(&peer, dir.path(), None, &[]);
+    assert!(done.status.success(), "{}", stderr(&done));
+    let replayed = peer.requests()[1]["messages"][1]["content"].clone();
+    let blocks = replayed.as_array().unwrap();
+    assert_eq!(
+        blocks[..2],
+        [
+            json!({"type": "text", "text": "plan"}),
+            json!({"type": "text", "text": "Checking."})
+        ]
+    );
+    assert!(blocks.iter().all(|b| b["type"] != "thinking"));
+    assert_eq!(
+        blocks[2..]
+            .iter()
+            .map(|b| b["id"].clone())
+            .collect::<Vec<_>>(),
+        ["toolu_1", "toolu_2", "toolu_3"]
+    );
 }
 
 #[test]

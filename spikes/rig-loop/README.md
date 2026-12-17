@@ -60,9 +60,12 @@ assistant turns a request holds, so any regenerated turn would show as a duplica
   fails at once without a request. A tool infrastructure failure ends the run with nothing
   recorded; a restart re-runs only that call and never reaches the model.
 - A turn with an unknown `stop_reason` (`foo`) or a `refusal` → `Permanent(InvalidOutput)`; a
-  `max_tokens` turn, with or without a tool call → `Permanent(Truncated)`; an empty turn →
-  `Permanent(InvalidOutput)`. In each case only the prompt stays in the state file, no tool
-  runs, and a rerun asks afresh from the prompt.
+  `max_tokens` turn, with or without a tool call → `Permanent(Truncated)`; a turn with no answer
+  and no call (empty, whitespace-only text, or signed thinking only) → `Permanent(InvalidOutput)`;
+  a `tool_use` with an empty id or an id repeated in the turn → `Permanent(InvalidOutput)` (Rig
+  would give it a local id that replay cannot pair with its result, sending a synthetic error in
+  place of the real one). In each case only the prompt stays in the state file, no tool runs, and
+  a rerun asks afresh from the prompt.
 - A 500 after the first turn's three tool results: `Retryable(Unavailable { status: 500 })`,
   nothing appended; the restart sends the identical request, runs only `toolu_4`, finishes.
 - Tampered state: a neutral tool name (another valid tool), arguments or text disagreeing with
@@ -71,8 +74,16 @@ assistant turns a request holds, so any regenerated turn would show as a duplica
   any of its tools or returning its answer; the adapter compares the continuation's text and
   ordered `(id, name, arguments)` with the neutral fields. Guarantee: a tool runs, and an answer
   returns, only from a turn whose stored continuation agrees with the neutral fields on those
-  values at that step; thinking blocks and other provider items are not cross-checked (nothing
-  neutral duplicates them). A foreign continuation `format` is rebuilt from the neutral fields
+  values at that step. Replay sends text and `tool_use` blocks in their checked canonical form,
+  never the stored provider item: Rig would send an edited `native.item` (other input, name or
+  text) as written, since its fingerprint covers only the canonical fields. Observed: such edits
+  replay as the neutral values. Only the thinking block replays its stored item (with its
+  signature) and is not cross-checked (nothing neutral duplicates it). Not checked: whether an
+  Anthropic text item carries data beyond Rig's canonical text and citations; it would not
+  replay. A turn
+  whose stored `origin` model differs from the adapter's (a changed model id between restarts)
+  passes the check and replays canonically: observed, the thinking text goes out as a plain
+  `text` block (`plan`) with no signature. A foreign continuation `format` is rebuilt from the neutral fields
   and resumes, but the thinking block is gone from the replayed turn (the continuation data is
   required, not decorative); that rebuild with an empty tool name → `Permanent(InvalidState)`
   before any effect; unparsable JSON or an unknown field → `store failure: invalid data` with no
@@ -115,10 +126,15 @@ log or conversation storage; the loop, persistence, limits and recovery are hex'
   provider item (`native.item`, e.g. the thinking block with its signature, each `tool_use`) with
   a fingerprint, plus an `origin` (`api`, `provider`, `model`, `response_id`). Rig replays native
   items only when the origin's api, provider and model equal the target's, otherwise it sends the
-  canonical form. Persisting that needs Rig's serde format as stored data; the spike keeps it as
+  canonical form, turning reasoning into plain assistant text unless the request opts into
+  foreign reasoning (the spike does not). So a changed model id replays the model's private
+  thinking as visible text without its signature; hex would need to refuse or strip such turns.
+  Persisting that needs Rig's serde format as stored data; the spike keeps it as
   an opaque, versioned blob next to neutral fields and checks that the blob's text and ordered
-  call ids, names and arguments agree with them before acting on the turn. A Rig upgrade that
-  changes the format means migrating or replaying canonically.
+  call ids, names and arguments agree with them before acting on the turn, then replays text
+  and calls canonically (Rig trusts a stored item whose canonical fingerprint matches, even if
+  the item was edited). A Rig upgrade that changes the format means migrating or replaying
+  canonically.
 - The model id silently changes the request and the replay rule. Rig's catalog
   (`src/catalog/models.json`, 44 entries with `binds_context: true`, Claude models such as
   `claude-opus-5-5`) marks models whose thinking binds to the request context. For those, when

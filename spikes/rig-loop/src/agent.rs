@@ -13,8 +13,8 @@ pub struct ToolSpec {
 }
 
 pub trait LanguageModel {
-    /// Refuses a persisted turn this model could not send back as recorded,
-    /// so the loop acts on it only while it would replay as stored.
+    /// Refuses a persisted turn whose stored continuation disagrees with its
+    /// neutral text and ordered calls; other provider data is not checked.
     fn validate(&self, turn: &AssistantTurn) -> Result<(), ModelError>;
 
     fn complete(

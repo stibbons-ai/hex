@@ -98,11 +98,12 @@ fn tool_name(name: &str) -> Result<ToolName, ModelError> {
 
 /// The persisted assistant turn as Rig replays it: the stored Rig message when
 /// this adapter wrote it, else a canonical rebuild from the neutral fields.
+/// Text and calls always go out in the checked canonical form; only other
+/// provider items (the signed thinking block) replay as stored.
 fn assistant_message(turn: &AssistantTurn) -> Result<Message, ModelError> {
     let invalid = ModelError::Permanent(Cause::InvalidState);
     if let Some(continuation) = turn.continuation.as_ref().filter(|c| c.format == FORMAT) {
-        let message = Message::deserialize(&continuation.data).map_err(|_| invalid)?;
-        let Message::Assistant(assistant) = &message else {
+        let Ok(Message::Assistant(mut assistant)) = Message::deserialize(&continuation.data) else {
             return Err(invalid);
         };
         let agrees = assistant.text() == turn.text
@@ -119,7 +120,20 @@ fn assistant_message(turn: &AssistantTurn) -> Result<Message, ModelError> {
                     .tool_calls
                     .iter()
                     .map(|c| (c.id.as_str().into(), c.name.as_str(), c.arguments.clone())));
-        return if agrees { Ok(message) } else { Err(invalid) };
+        if !agrees {
+            return Err(invalid);
+        }
+        // A stored item replays whenever its fingerprint matches the canonical
+        // fields, which an edited item keeps, so it must not reach the wire.
+        for part in &mut assistant.content {
+            if matches!(
+                part,
+                AssistantContent::Text(_) | AssistantContent::ToolCall(_)
+            ) {
+                *part = part.canonical();
+            }
+        }
+        return Ok(Message::Assistant(assistant));
     }
     let mut content = Vec::new();
     if !turn.text.is_empty() {
@@ -199,6 +213,11 @@ impl LanguageModel for RigAnthropic {
         }
         let response = self.call(request)?;
         let invalid = ModelError::Permanent(Cause::InvalidOutput);
+        // Rig gives an empty or repeated provider id a local one, which replay
+        // cannot pair with its result.
+        if response.tool_calls().any(|call| call.id.is_local()) {
+            return Err(invalid);
+        }
         let tool_calls: Vec<ToolCall> = response
             .tool_calls()
             .map(|call| ToolCall {
@@ -210,7 +229,7 @@ impl LanguageModel for RigAnthropic {
         let text = response.text();
         let message = response
             .message()
-            .filter(|_| !text.is_empty() || !tool_calls.is_empty())
+            .filter(|_| !text.trim().is_empty() || !tool_calls.is_empty())
             .ok_or(invalid)?;
         Ok(AssistantTurn {
             text,
