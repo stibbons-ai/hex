@@ -31,7 +31,7 @@ cancel from another handle, and `shutdown` consumes the boundary.
 | --- | --- | --- |
 | Threads | exactly `capacity` OS threads, started once | one OS thread running a current-thread Tokio runtime |
 | Admission | `Refused::Busy` once the admitted calls (queued or running) reach `capacity` | `Semaphore::try_acquire_owned` else `Refused::Busy` |
-| Deadline | remaining budget checked before connect, `write_all` and each read; one write timeout for the whole `write_all` | `tokio::time::timeout_at` around the exchange (1 ms timer resolution), plus an expiry check before connecting and before sending |
+| Deadline | remaining budget checked before connect, `write_all` and each read; the write timeout applies to each syscall, so a `write_all` that takes several writes can exceed the remaining budget | `tokio::time::timeout_at` around the exchange (1 ms timer resolution), plus an expiry check before connecting and before sending |
 | Cancel | `shutdown(2)` on a clone of the call's socket wakes the blocked `read` | `Notify` races the exchange in `select!`; the losing future and its socket are dropped |
 | Shutdown | stop every admitted call as above, close the job queue, join every worker | drop the runtime on its own thread (every task dropped at its `.await`), join that thread |
 | Dependencies | std only | `tokio` 1.54.2 (`rt`, `net`, `time`, `sync`, `io-util`, `macros`) |
@@ -119,7 +119,8 @@ pre-connect checks are proven; removing B's pre-send check alone leaves every te
 ## Evidence
 
 Abridged output from the 2026-12-17 debug run of `cargo test --locked -- --nocapture --test-threads=1`.
-The shutdown rows time the end of two stalled calls; the separate unit tests witness thread exit.
+The shutdown rows time the return of `shutdown` with two stalled calls. Despite the log
+label “workers joined”, only the separate unit tests witness thread exit.
 
 macOS 27.2.1 (Darwin 27.2.0, arm64, Apple M4 Max, 16 cores), rustc 1.100.1:
 
@@ -150,9 +151,9 @@ test result: ok. 10 passed; 0 failed
 
 20 consecutive parallel runs (`cargo test --locked -q`): 20 × (`4 passed`, `10 passed`).
 
-Linux 7.2.12 (OrbStack, `rust:1.100.1-bookworm` image, x86_64 emulated), rustc 1.100.1, from
-a copy of the sources with `target/` removed, before the 1 ns probe, the held canceller and the
-unit-test watchdog were added: 5 parallel runs, each `4 passed` and `10 passed`;
+Earlier revision on Linux 7.2.12 (OrbStack, `rust:1.100.1-bookworm` image, x86_64 emulated),
+rustc 1.100.1: 5 parallel runs from clean build inputs, each `4 passed` and `10 passed`.
+These runs predate the 1 ns probe, the held canceller and the unit-test watchdog;
 with `--test-threads=1` cancel 0.7 ms (A) / 4.3 ms (B), deadline 307 ms / 304 ms, cancel-now
 0.2 ms / 0.4 ms, shutdown-now 0.2 ms / 0.8 ms, bad deadline ≤ 11 µs / ≤ 13 µs, progress
 0.2 ms / 1.0 ms, shutdown 0.4 ms / 0.4 ms. This confirms `shutdown(2)` wakes a blocked `recv`
@@ -206,10 +207,12 @@ external operations, retries, connection liveness and reconnects.”
    put one isolated runtime inside that adapter (alternative B): a current-thread runtime on a
    dedicated thread, semaphore admission, a synchronous `submit`/`wait` facade. B's bounds and
    joined shutdown hold only while nothing in the runtime blocks: the spike's own code uses no
-   `spawn_blocking`, but a library may. Rig over reqwest does (see Limitations), so give it a
-   client with a non-blocking resolver (reqwest feature `hickory-dns`, or
-   `ClientBuilder::dns_resolver`) wrapped with `ReqwestClient::from(client)`, and make every Rig
-   call from a task on B's runtime so `rig-http` does not start its fallback runtime.
+   `spawn_blocking`, but both bundled Rig transports can do so for DNS (see Limitations).
+   For reqwest, use a client with a non-blocking resolver (reqwest feature `hickory-dns`, or
+   `ClientBuilder::dns_resolver`) wrapped with `ReqwestClient::from(client)`. For WebSocket,
+   a proposed alternative is a custom transport that dials a pre-resolved `SocketAddr` and
+   preserves the hostname for TLS. Make Rig calls from a task on B's runtime so `rig-http`
+   does not start its fallback runtime.
    `reqwest::blocking` is not a shortcut: it hides one more runtime thread per client behind a
    sync call that the caller can bound only through reqwest's own timeouts.
 
@@ -257,6 +260,11 @@ dependency forces a runtime, not as a general concurrency model.
   [process-wide fallback runtime](https://docs.rs/crate/rig-http/0.47.2/source/src/runtime.rs)
   with one worker thread that lives for the rest of the process. This differs from
   `reqwest::blocking`'s per-client runtime thread, joined when the last client handle drops.
+- **Rig over tungstenite also blocks in DNS.** The [bundled transport](https://docs.rs/crate/rig-tungstenite/0.47.2/source/src/native.rs)
+  calls [`connect_async`](https://docs.rs/crate/tokio-tungstenite/0.29.0/source/src/connect.rs),
+  which passes a hostname and port to Tokio. For hostnames, [Tokio's string address resolver](https://docs.rs/crate/tokio/1.54.2/source/src/net/addr.rs)
+  runs the lookup in `spawn_blocking`; the reqwest resolver setting does not affect that path.
+  This is a source finding, not a provider probe.
 - **B cancels at `.await` points only.** Blocking code inside a task (or `spawn_blocking`,
   `tokio::fs`, DNS through `ToSocketAddrs`) is not interrupted, and dropping a runtime waits for
   its blocking-pool work. The spike uses none of these and connects to a resolved `SocketAddr`.
