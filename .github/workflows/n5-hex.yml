@@ -79,7 +79,7 @@ jobs:
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           rustup toolchain install stable --no-self-update --profile minimal --component rustfmt,clippy
-          # Keep in step with `rust-version` in crates/hex-sync/Cargo.toml.
+          # Keep in step with `rust-version` in crates/hex-sync/Cargo.toml and the msrv job + check steps in hex-sync.yml.
           rustup toolchain install 1.100.1 --no-self-update --profile minimal
 
       - name: Check hex-sync
