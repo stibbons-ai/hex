@@ -270,6 +270,23 @@ test("API failures and unknown users fail closed by throwing", async () => {
   await assert.rejects(run(pushEvent({ triggering: { login: "ghost" } })));
 });
 
+// Property 2 (main pushes always get Linux + MSRV) holds only while every reader agrees on the variable name.
+test("workflows read one enable variable and keep the stale guard", () => {
+  const workflow = (name) => readFileSync(new URL(`../workflows/${name}`, import.meta.url), "utf8");
+  for (const [name, min] of [["hex-sync.yml", 2], ["self-hosted-linux.yml", 2]]) {
+    // Every vars read, so a typo that drops the _ENABLED suffix still fails.
+    const vars = [...workflow(name).matchAll(/vars\.(\w+)/g)].map((m) => m[1]);
+    assert.ok(vars.length >= min, `${name}: ${vars.length} enable reads`);
+    for (const v of vars) assert.equal(v, "SELF_HOSTED_LINUX_ENABLED", name);
+  }
+  // gate.mjs reads process.env.SELF_HOSTED_LINUX_ENABLED; a renamed env key would skip every run.
+  assert.match(workflow("self-hosted-linux.yml"), /^ +SELF_HOSTED_LINUX_ENABLED: \$\{\{ vars\.SELF_HOSTED_LINUX_ENABLED \}\}$/m);
+  const stale = workflow("self-hosted-linux.yml").match(/^  stale:\n((?:    .*\n|\n)*)/m)?.[1];
+  assert.ok(stale, "stale job missing");
+  assert.match(stale, /^    needs: \[gate, linux\]$/m);
+  assert.match(stale, /^    if: .*needs\.gate\.outputs\.attempt != github\.run_attempt/m);
+});
+
 test("a malformed commit id fails closed", async () => {
   await assert.rejects(run(pushEvent({ env: { GITHUB_SHA: "main" }, event: { after: "main" } })));
   const pull = pr({ head: { sha: "HEAD", repo } });
