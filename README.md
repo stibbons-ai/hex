@@ -46,7 +46,7 @@ Scheduling, the log format, exit codes and limits: [crates/hex-sync/README.md](c
 
 ## Development
 
-Design and testing rules for humans and agents. [#76](https://github.com/stibbons-ai/hex/issues/76) is the authority for V1 (planned, not a runnable workspace); only `crates/hex-sync` exists today. It uses Rust edition 2024. Read [GLOSSARY.md](GLOSSARY.md) and [docs/agents/domain.md](docs/agents/domain.md) before designing.
+Design and testing rules for humans and agents. [#76](https://github.com/stibbons-ai/hex/issues/76) is the authority for V1 (planned, not a runnable workspace); only `crates/hex-sync` exists today. It uses Rust edition 2024. Before designing, read the list in [docs/agents/domain.md](docs/agents/domain.md#before-designing-read-these).
 
 ### Design
 

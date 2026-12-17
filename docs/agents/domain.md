@@ -4,9 +4,10 @@ How engineering agents read this repo's domain documentation. Single-context rep
 
 ## Before designing, read these
 
-1. [`GLOSSARY.md`](../../GLOSSARY.md): the vocabulary.
-2. [`docs/adr/`](../adr/): the records that touch your area (below).
-3. [`README.md#development`](../../README.md#development): design and testing rules.
+1. The assigned slice and [#76](https://github.com/stibbons-ai/hex/issues/76), the V1 plan.
+2. [`GLOSSARY.md`](../../GLOSSARY.md): the vocabulary.
+3. [`docs/adr/`](../adr/): the records that touch your area (below).
+4. [`README.md#development`](../../README.md#development): design and testing rules.
 
 ## Use the glossary's vocabulary
 

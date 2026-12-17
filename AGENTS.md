@@ -16,4 +16,4 @@ Single-context: root `GLOSSARY.md` + `docs/adr/`. See `docs/agents/domain.md`.
 
 ## Rust implementation and review
 
-Before designing, read the assigned slice, [#76](https://github.com/stibbons-ai/hex/issues/76), `README.md#development`, `GLOSSARY.md` and `docs/agents/domain.md`.
+Before designing, read the list in [`docs/agents/domain.md`](docs/agents/domain.md#before-designing-read-these).
