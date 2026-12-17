@@ -157,7 +157,7 @@ cost; earlier failing runs traced to two harness races, both fixed (see Limitati
    (`engine-restate/src/main.rs:271-274`), exactly like a stranded Durare run. Restate
    therefore needs an alert on server invocation errors.
 3. **Costs to accept with Restate:**
-   - a second supervised, stateful service (168,144 KiB idle RSS in one measurement, against 12,608 KiB for the Durare worker);
+   - a second supervised, stateful service (see the Idle RSS row above);
    - keeping old worker versions reachable until their invocations finish;
    - BSL licensing of the server;
    - telemetry to switch off;
