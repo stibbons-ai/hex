@@ -40,7 +40,7 @@ jobs:
       # Keep in step with `rust-version` in Cargo.toml.
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.88"
+          toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: crates/hex-sync
