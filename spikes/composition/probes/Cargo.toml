@@ -1,0 +1,20 @@
+[package]
+name = "composition-spike-probes"
+description = "Compile probes: each feature turns one control into the rejected variant"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+borrowed_component = []
+borrowed_provider = []
+mutable_component = []
+single_thread_component = []
+framework_free_port_component = []
+
+[dependencies]
+composition-spike-inner.workspace = true
+composition-spike-roots.workspace = true
+shaku.workspace = true

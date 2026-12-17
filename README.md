@@ -46,7 +46,7 @@ Scheduling, the log format, exit codes and limits: [crates/hex-sync/README.md](c
 
 ## Development
 
-Design and testing rules for humans and agents. [#76](https://github.com/stibbons-ai/hex/issues/76) is the authority for V1 (planned, not a runnable workspace); only `crates/hex-sync` exists today. It uses Rust edition 2024. Before designing, read the list in [docs/agents/domain.md](docs/agents/domain.md#before-designing-read-these).
+Design and testing rules for humans and agents. [#76](https://github.com/stibbons-ai/hex/issues/76) is the authority for V1 (planned, not a runnable workspace); only `crates/hex-sync` exists today. It uses Rust edition 2024. [`spikes/`](spikes/composition/README.md) holds non-production experiments. Before designing, read the list in [docs/agents/domain.md](docs/agents/domain.md#before-designing-read-these).
 
 ### Design
 
@@ -54,7 +54,7 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
 - Every service dependency, including service to service inside Application, is a trait; data stays concrete.
 - Borrow first, `Box` for exclusive ownership, `Arc` only for necessary sharing; dependency injection never imposes `'static`, `Send` or `Sync`.
 - Business logic is synchronous. Isolate justified async, and bound every external operation and retry.
-- DI, runtime, engine and model-client choices are left to spikes.
+- The Server crate wires services with plain constructors, no DI container ([ADR 0010](docs/adr/0010-v1-composes-services-explicitly-without-shaku.md)). Runtime, engine and model-client choices are left to spikes.
 - IDs, dates, addresses and paths are validated, distinct newtypes, also on decode and persistence reads. Share repeated ID behaviour with a small declarative macro; no aliases, no raw UUIDs.
 - Give each internal UUID type an explicit, unique prefix that survives Rust renames. The macro uses `<prefix>_<canonical UUID>` (e.g. `doc_550e8400-e29b-51d4-a716-446655440000`) for `Display` and serialization, and includes it in `Debug`. `FromStr` and deserialization must round-trip that form and reject missing or wrong prefixes.
 - Bind UUIDs directly to native UUID columns or 16-byte SQLite BLOBs. Keep prefixes out of database keys and UUIDv5 inputs; never derive either from formatted or serialized IDs.
