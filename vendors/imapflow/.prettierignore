@@ -1,7 +1,0 @@
-node_modules
-coverage
-dist
-package-lock.json
-CHANGELOG.md
-src/package-info.ts
-.wrangler/

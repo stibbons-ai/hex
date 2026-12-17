@@ -1,12 +1,10 @@
 node_modules/
 .data/
-# `bun run studio` (`mastra build --studio`, then `mastra start`) builds and runs Studio's server here.
 .mastra/
 coverage/
 dist/
 .env
 .env.*
-!.env.example
 *.db
 *.db-shm
 *.db-wal
@@ -26,8 +24,8 @@ entities.json
 # Eval results stay local too.
 *.[eE][mM][lL]
 expected.json
-!/packages/eval-harness/fixtures/synthetic/*.eml
-!/packages/eval-harness/fixtures/synthetic/expected.json
+!/eval/fixtures/synthetic/*.eml
+!/eval/fixtures/synthetic/expected.json
 **/fixtures/real/
 **/fixtures/private/
 eval-results/
