@@ -182,11 +182,16 @@ mod tests {
     use std::net::TcpListener;
 
     use super::*;
+    use crate::watchdog::watchdog;
 
     /// A call stopped before its worker attaches the socket (cancelled or shut down while
     /// queued) connects once, then closes without sending and reports the stop.
     #[test]
     fn stopped_before_attach_closes_without_sending() {
+        watchdog(stopped_before_attach_closes_without_sending_body);
+    }
+
+    fn stopped_before_attach_closes_without_sending_body() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         for why in [Failure::Cancelled, Failure::Shutdown] {
             let (reply, _outcome) = mpsc::channel();
@@ -211,6 +216,10 @@ mod tests {
     /// peer: the workers' references to the registry are already dropped by then.
     #[test]
     fn shutdown_joins_every_worker() {
+        watchdog(shutdown_joins_every_worker_body);
+    }
+
+    fn shutdown_joins_every_worker_body() {
         // Accepts into its backlog and never answers, like a stalled peer.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let boundary = SyncWorkers::new(listener.local_addr().unwrap(), 2).unwrap();

@@ -11,12 +11,14 @@ use async_boundary::isolated_runtime::IsolatedRuntime;
 use async_boundary::sync_workers::SyncWorkers;
 use async_boundary::{Boundary, Failure, Refused};
 
+#[path = "../src/watchdog.rs"]
+mod watchdog;
+use watchdog::watchdog;
+
 /// Upper bound for anything that should be prompt; only reached when a probe fails.
 const PROMPT: Duration = Duration::from_secs(5);
 /// Deadline for calls that must end some other way first.
 const LONG: Duration = Duration::from_secs(60);
-/// Bound on a whole probe, setup and shutdown included, well below `LONG`.
-const WATCHDOG: Duration = Duration::from_secs(10);
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Event {
@@ -102,24 +104,6 @@ fn timed<T>(f: impl FnOnce() -> T) -> (T, Duration) {
     (value, start.elapsed())
 }
 
-/// Runs `probe` on its own thread and fails, rather than hangs, once it exceeds `WATCHDOG`.
-/// A probe panic is re-raised here. On timeout the probe thread is left behind; the failing test
-/// process ends it.
-fn watchdog(probe: impl FnOnce() + Send + 'static) {
-    let (done, finished) = mpsc::channel();
-    let thread = thread::spawn(move || {
-        probe();
-        let _ = done.send(());
-    });
-    match finished.recv_timeout(WATCHDOG) {
-        Ok(()) => thread.join().unwrap(),
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            std::panic::resume_unwind(thread.join().unwrap_err())
-        }
-        Err(mpsc::RecvTimeoutError::Timeout) => panic!("probe still running after {WATCHDOG:?}"),
-    }
-}
-
 fn report(kind: &str, probe: &str, what: &str, elapsed: Duration) {
     eprintln!("{kind:<17} {probe:<12} {what:<36} {elapsed:>10.3?}");
     assert!(elapsed < PROMPT, "{kind} {probe}: {what} took {elapsed:?}");
@@ -160,16 +144,23 @@ fn progress_backpressure_shutdown<B: Boundary>(
 }
 
 /// Capacity 1: a stalled call times out, its socket closes and the slot serves the next call.
+/// A canceller stays held until the peer saw the close, so the close cannot come from dropping
+/// the call's last handle.
 fn deadline<B: Boundary>(kind: &str, new: fn(SocketAddr, usize) -> io::Result<B>) {
     let peer = Peer::start();
     let boundary = new(peer.addr, 1).unwrap();
     let budget = Duration::from_millis(300);
 
-    let (outcome, elapsed) = timed(|| boundary.submit("stall t", budget).unwrap().wait());
+    let ((outcome, held), elapsed) = timed(|| {
+        let call = boundary.submit("stall t", budget).unwrap();
+        let held = call.canceller();
+        (call.wait(), held)
+    });
     assert_eq!(outcome, Err(Failure::Timeout));
     assert!(elapsed >= budget, "timed out early: {elapsed:?}");
     report(kind, "deadline", "stall t, 300 ms budget", elapsed);
     peer.expect(vec![stalled("t"), closed("t")]);
+    drop(held);
     assert_eq!(
         boundary.submit("ok u", PROMPT).unwrap().wait(),
         Ok("done u".into())
@@ -239,7 +230,8 @@ fn immediate_stop<B: Boundary>(kind: &str, new: fn(SocketAddr, usize) -> io::Res
 }
 
 /// Capacity 1: a zero or unrepresentable deadline is refused before admission, so it neither
-/// connects nor takes the slot.
+/// connects nor takes the slot. A 1 ns deadline is admitted but has expired before the call
+/// connects, so it ends in `Timeout` without connecting and frees the slot.
 fn invalid_deadline<B: Boundary>(kind: &str, new: fn(SocketAddr, usize) -> io::Result<B>) {
     // Accepts into its backlog and never answers, so every connection stays countable.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -251,6 +243,14 @@ fn invalid_deadline<B: Boundary>(kind: &str, new: fn(SocketAddr, usize) -> io::R
         let what = format!("Duration::{name} refused");
         report(kind, "bad-deadline", &what, elapsed);
     }
+    let (outcome, elapsed) = timed(|| {
+        boundary
+            .submit("stall e", Duration::from_nanos(1))
+            .unwrap()
+            .wait()
+    });
+    assert_eq!(outcome, Err(Failure::Timeout));
+    report(kind, "bad-deadline", "1 ns expired before connect", elapsed);
     // The single slot is still free, and its call makes the only connection.
     let call = boundary.submit("stall f", LONG).unwrap();
     let (conn, _) = listener.accept().unwrap();

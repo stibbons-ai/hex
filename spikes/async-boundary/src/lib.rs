@@ -7,6 +7,8 @@
 
 pub mod isolated_runtime;
 pub mod sync_workers;
+#[cfg(test)]
+mod watchdog;
 
 use std::io;
 use std::sync::{Arc, mpsc};

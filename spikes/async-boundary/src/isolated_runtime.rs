@@ -56,9 +56,18 @@ impl IsolatedRuntime {
     }
 }
 
-async fn exchange(peer: SocketAddr, request: &str) -> Outcome {
+/// `timeout_at` polls this before its 1 ms-resolution timer, so an already expired deadline is
+/// checked here before connecting and again before sending, as A's `remaining()` does.
+async fn exchange(peer: SocketAddr, request: &str, deadline: Instant) -> Outcome {
     let io = |e: io::Error| Failure::Io(e.kind());
+    let expired = || Instant::now() >= deadline;
+    if expired() {
+        return Err(Failure::Timeout);
+    }
     let mut socket = TcpStream::connect(peer).await.map_err(io)?;
+    if expired() {
+        return Err(Failure::Timeout);
+    }
     socket.write_all(request.as_bytes()).await.map_err(io)?;
     let mut response = Vec::new();
     let mut reader = BufReader::with_capacity(MAX_RESPONSE, socket).take(MAX_RESPONSE as u64);
@@ -79,7 +88,7 @@ impl Boundary for IsolatedRuntime {
         let (reply, outcome) = mpsc::channel();
         self.handle.spawn(async move {
             let outcome = tokio::select! {
-                result = timeout_at(deadline, exchange(peer, &request)) => {
+                result = timeout_at(deadline, exchange(peer, &request, deadline)) => {
                     result.unwrap_or(Err(Failure::Timeout))
                 }
                 () = cancelled.notified() => Err(Failure::Cancelled),
@@ -103,12 +112,17 @@ mod tests {
     use std::net::TcpListener;
 
     use super::*;
+    use crate::watchdog::watchdog;
 
     /// A cancel before the runtime first polls the task still ends it with `Cancelled`. The test
     /// holds the runtime thread in a blocking receive, so the task cannot have started when
     /// `cancel` runs.
     #[test]
     fn cancel_before_the_task_runs_counts() {
+        watchdog(cancel_before_the_task_runs_counts_body);
+    }
+
+    fn cancel_before_the_task_runs_counts_body() {
         // Accepts into its backlog and never answers, like a stalled peer.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let boundary = IsolatedRuntime::new(listener.local_addr().unwrap(), 1).unwrap();
@@ -145,6 +159,10 @@ mod tests {
     /// peer: the thread's exit witness has already reported.
     #[test]
     fn shutdown_joins_the_runtime_thread() {
+        watchdog(shutdown_joins_the_runtime_thread_body);
+    }
+
+    fn shutdown_joins_the_runtime_thread_body() {
         // Accepts into its backlog and never answers, like a stalled peer.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let boundary = IsolatedRuntime::new(listener.local_addr().unwrap(), 1).unwrap();
