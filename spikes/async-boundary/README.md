@@ -52,9 +52,9 @@ closes the connection. Tests synchronize on those peer events, never on sleeps.
    report `Shutdown` and the peer observes both connections closed. That the threads were
    joined is pinned by unit tests below.
 2. **Deadline** (capacity 1): `stall t` with a 300 ms budget ends with `Timeout` in
-   [300 ms, 800 ms); the peer observes the close while the caller still holds a `Canceller` (so the close
-   comes from the boundary, not from dropping the call's last handle), and the single slot
-   serves `ok u`.
+   [300 ms, 800 ms), allowing up to 500 ms of scheduling slack. The peer observes the close
+   while the caller still holds a `Canceller` (so the close comes from the boundary, not from
+   dropping the call's last handle), and the single slot serves `ok u`.
 3. **Cancellation** (capacity 1): `stall x` with a 60 s budget; while held the slot is full
    (`Refused::Busy`); `cancel` ends it with `Cancelled`, the peer observes the close, and `ok y` succeeds
    on the freed slot.
@@ -74,11 +74,11 @@ closes the connection. Tests synchronize on those peer events, never on sleeps.
    no newline (a full line only after 20 bytes, about 2 s). With a 300 ms budget, timed from
    before `submit`, the call ends with `Timeout` in [300 ms, 800 ms); after `wait` the peer
    reports it wrote between 2 and 19 bytes before observing the close, while the caller still
-   holds a `Canceller`; the slot then serves `ok l`. More than one byte arrived, so a read
-   timeout set once, or reset per read, would not have fired: the per-read recompute from the
-   call's deadline is what ends the call. B gets the same bound from `timeout_at` around the
-   whole exchange. The peer paces with a 100 ms read timeout that also notices the close; the
-   test itself synchronizes only on peer events and `wait`.
+   holds a `Canceller`; the slot then serves `ok l`. A checks the remaining budget and adjusts
+   the socket timeout before each read. This probe detects relying on an idle timeout alone;
+   it does not distinguish an adjusted socket timeout from a fixed one paired with a pre-read
+   deadline check. B uses `timeout_at` around the whole exchange. The peer paces with a 100 ms
+   read timeout that also notices the close; the test synchronizes on peer events and `wait`.
 
 Two unit tests pin `shutdown` joins without sleeps, each with calls held by a silent listener:
 `sync_workers::tests::shutdown_joins_every_worker` checks that the workers' clones of the
@@ -104,7 +104,7 @@ awaited for at most 5 s, so a regression fails within 10 s instead of hanging or
 60 s. Checked on a disposable copy with temporary mutations (times as reported by the test
 harness):
 
-| Mutation | Failing test | Failure |
+| Mutation | Example failing tests | Observed failure |
 | --- | --- | --- |
 | A: no socket read timeout | `sync_workers::deadline_releases_the_slot` | watchdog, 10.01 s |
 | A: `shutdown` skips `slot.stop` | `sync_workers::progress_backpressure_and_shutdown`, `sync_workers::immediate_stop_releases_the_slot` | watchdog, 10.00 s |
@@ -198,7 +198,7 @@ named, the crate source.
 | SMTP | lettre 0.11.26 | none for `SmtpTransport` | `impl Transport for SmtpTransport` is blocking with `SmtpTransportBuilder::timeout` (`src/transport/smtp/transport.rs`); Tokio is optional (`tokio1`) |
 | Slack Socket Mode | tungstenite 0.30.0 | none | blocking `WebSocket<Stream: Read + Write>`; `client(request, stream)` takes a caller-owned stream |
 | Slack Socket Mode | slack-morphism 2.35.0 | Tokio | the Socket Mode client lives in `src/hyper_tokio/socket_mode`, gated by feature `hyper-base`, which enables Tokio (`rt-multi-thread`, `signal`) and tokio-tungstenite |
-| HTTP | ureq 3.6.0 | none, but see Limitations | blocking; `timeout_global` budgets a request; default agent manages its sockets; with any timeout set, its default resolver runs each lookup on a detached thread (Limitations) |
+| HTTP | ureq 3.6.0 | none, but see Limitations | blocking; `timeout_global` budgets a request; default agent manages its sockets; a timeout that applies to DNS makes the default resolver start a thread for the lookup (Limitations) |
 | HTTP | reqwest 0.13.5 | Tokio | Tokio is a non-optional dependency. `reqwest::blocking` spawns its own thread running a current-thread Tokio runtime (`src/blocking/client.rs`, `thread::Builder` and `block_on`) |
 | Model client | rig-core 0.47.2 | an executor; Tokio with either bundled transport on native targets | pluggable transport; [`reqwest` and `tungstenite` are opt-in](https://docs.rs/crate/rig-core/0.47.2/features). They enable [`rig-reqwest`](https://docs.rs/crate/rig-reqwest/0.47.2/source/Cargo.toml) and [`rig-tungstenite`](https://docs.rs/crate/rig-tungstenite/0.47.2/source/Cargo.toml.orig), respectively; both pull Tokio |
 | Workflow engine | restate-sdk 0.14.0 | Tokio | non-optional `tokio` (`sync`, `time`); default `http_server` adds hyper and Tokio `net`, `signal`, `macros` |
@@ -269,10 +269,16 @@ dependency forces a runtime, not as a general concurrency model.
   queue but does not stop or join admitted work. A's connect is bounded by the call's
   remaining budget, not interrupted by stop. A call stopped before socket attachment can
   still connect and close without sending.
-- **ureq with any timeout spawns a detached thread per DNS lookup.** Verified in the source,
-  not run: ureq 3.6.0's `DefaultResolver` takes `resolve_async` whenever a timeout applies
-  (`src/unversioned/resolver.rs:113-121`; `timeout_global` alone is enough, `src/timings.rs`),
-  which runs `thread::spawn(move || tx.send(addr.to_socket_addrs()))` and returns
+- **A's write timeout is per syscall, not per request.** For a request larger than the socket
+  buffer, repeated partial writes can compound the overrun; the write duration depends on how
+  slowly the peer reads. The one-line probes do not cover that workload.
+- **ureq can leave timed-out DNS lookups running.** In ureq 3.6.0, direct resolution uses
+  [`Timeout::Resolve`](https://docs.rs/ureq/3.6.0/src/ureq/run.rs.html#387-390), which checks
+  `timeout_resolve`, `timeout_global` and `timeout_per_call`
+  ([timeout selection](https://docs.rs/ureq/3.6.0/src/ureq/timings.rs.html#68-86)).
+  Unrelated timeouts do not trigger this path. When a timeout applies to the lookup, the
+  [`DefaultResolver`](https://docs.rs/crate/ureq/3.6.0/source/src/unversioned/resolver.rs)
+  calls `resolve_async`: it runs `thread::spawn(move || tx.send(addr.to_socket_addrs()))` and returns
   `Error::Timeout` from `rx.recv_timeout` without joining it (`:147-153`). Under a stalled
   resolver those threads outlive the call and A's slot, growing with request rate × stall
   time, outside the pool's bound. IP literals or pre-resolved addresses in the URL do not skip
