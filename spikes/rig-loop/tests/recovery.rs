@@ -141,6 +141,23 @@ fn resumes_after_crashes_without_repeating_recorded_work() {
         requests.iter().map(assistant_turns).collect::<Vec<_>>(),
         [0, 1, 2]
     );
+    let string_arg = |name: &str| json!({"type": "object", "properties": {name: {"type": "string"}}, "required": [name]});
+    for request in &requests {
+        let tools: Vec<_> = request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| (t["name"].clone(), t["input_schema"].clone()))
+            .collect();
+        assert_eq!(
+            tools,
+            [
+                (json!("lookup"), string_arg("key")),
+                (json!("record_note"), string_arg("text")),
+                (json!("explode"), json!({"type": "object"}))
+            ]
+        );
+    }
     let second = &requests[1]["messages"];
     assert_eq!(
         second[0],
@@ -250,6 +267,191 @@ fn state(dir: &Path) -> Value {
 
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).trim().to_owned()
+}
+
+#[test]
+fn failed_and_truncated_turns_are_rejected_and_never_recorded() {
+    let with_call = json!([
+        {"type": "text", "text": "Checking."},
+        {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"key": "alpha"}}
+    ]);
+    let truncated = json!([{"type": "text", "text": "The answer is trunc"}]);
+    for (content, stop_reason, expected) in [
+        (
+            with_call.clone(),
+            "foo",
+            "permanent model failure: InvalidOutput",
+        ),
+        (
+            with_call.clone(),
+            "refusal",
+            "permanent model failure: InvalidOutput",
+        ),
+        (
+            with_call,
+            "max_tokens",
+            "permanent model failure: Truncated",
+        ),
+        (
+            truncated,
+            "max_tokens",
+            "permanent model failure: Truncated",
+        ),
+    ] {
+        let peer = Peer::start(move |_| message(content.clone(), stop_reason));
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        for attempt in 1..=2 {
+            let output = run(&peer, dir, None, &[]);
+            assert!(!output.status.success());
+            assert_eq!(stderr(&output), expected, "{stop_reason}");
+            assert!(output.stdout.is_empty(), "{stop_reason}");
+            assert_eq!(state(dir).as_array().unwrap().len(), 1, "only the prompt");
+            assert!(effects(dir).is_empty());
+            // Each run asks afresh from the prompt; nothing recorded is dropped.
+            assert_eq!(peer.requests().len(), attempt);
+            assert_eq!(assistant_turns(&peer.requests()[attempt - 1]), 0);
+        }
+    }
+}
+
+#[test]
+fn empty_turn_is_rejected_and_never_recorded() {
+    let peer = Peer::start(|_| message(json!([]), "end_turn"));
+    let dir = tempfile::tempdir().unwrap();
+    let output = run(&peer, dir.path(), None, &[]);
+    assert_eq!(stderr(&output), "permanent model failure: InvalidOutput");
+    assert_eq!(state(dir.path()).as_array().unwrap().len(), 1);
+}
+
+/// A state directory holding the prompt and the first scripted turn.
+fn after_first_turn(peer: &Peer) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(aborted(run(peer, dir.path(), Some("assistant:1"), &[])));
+    dir
+}
+
+fn edit_first_turn(dir: &Path, edit: impl FnOnce(&mut Value)) {
+    let mut state = state(dir);
+    edit(&mut state[1]);
+    fs::write(dir.join("state.json"), state.to_string()).unwrap();
+}
+
+#[test]
+fn continuation_disagreeing_with_neutral_fields_is_refused() {
+    let peer = Peer::start(scripted);
+    let dir = after_first_turn(&peer);
+    edit_first_turn(dir.path(), |turn| {
+        turn["tool_calls"][0]["arguments"] = json!({"key": "beta"});
+    });
+    let before = state(dir.path());
+    let output = run(&peer, dir.path(), None, &[]);
+    assert_eq!(stderr(&output), "permanent model failure: InvalidState");
+    // The first tool runs from neutral state; the refusal comes at the next request.
+    assert_eq!(effects(dir.path()).len(), 3);
+    assert_eq!(peer.requests().len(), 1, "never sent");
+    assert_eq!(state(dir.path())[1], before[1]);
+}
+
+#[test]
+fn foreign_continuation_format_is_rebuilt_from_neutral_fields() {
+    let peer = Peer::start(scripted);
+    let dir = after_first_turn(&peer);
+    edit_first_turn(dir.path(), |turn| {
+        turn["continuation"]["format"] = json!("other")
+    });
+    let done = run(&peer, dir.path(), None, &[]);
+    assert!(done.status.success(), "{}", stderr(&done));
+    let replayed = &peer.requests()[1]["messages"][1]["content"];
+    // The canonical rebuild loses the thinking block: the stored data matters.
+    assert_eq!(replayed[0], json!({"type": "text", "text": "Checking."}));
+    assert_eq!(
+        replayed
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["type"] == "tool_use")
+            .map(|b| b["id"].clone())
+            .collect::<Vec<_>>(),
+        ["toolu_1", "toolu_2", "toolu_3"]
+    );
+    assert!(
+        replayed
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|b| b["type"] != "thinking")
+    );
+}
+
+#[test]
+fn rebuild_with_an_empty_stored_tool_name_is_refused() {
+    let peer = Peer::start(scripted);
+    let dir = after_first_turn(&peer);
+    edit_first_turn(dir.path(), |turn| {
+        turn["continuation"]["format"] = json!("other");
+        turn["tool_calls"][0]["name"] = json!("");
+    });
+    let output = run(&peer, dir.path(), None, &[]);
+    assert_eq!(stderr(&output), "permanent model failure: InvalidState");
+    assert_eq!(peer.requests().len(), 1);
+}
+
+#[test]
+fn model_failure_mid_loop_records_nothing_and_resumes() {
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let peer = Peer::start(move |request| {
+        if assistant_turns(request) == 1 && !failed.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return (500, json!({"type": "error"}).to_string());
+        }
+        scripted(request)
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let output = run(&peer, dir, None, &[]);
+    assert_eq!(
+        stderr(&output),
+        "retryable model failure: Unavailable { status: 500 }"
+    );
+    assert_eq!(
+        state(dir).as_array().unwrap().len(),
+        5,
+        "prompt, turn, 3 results"
+    );
+    assert_eq!(effects(dir).len(), 3);
+
+    let done = run(&peer, dir, None, &[]);
+    assert!(done.status.success(), "{}", stderr(&done));
+    assert_eq!(effects(dir).len(), 4, "only toolu_4 is new");
+    assert_eq!(
+        peer.requests()
+            .iter()
+            .map(assistant_turns)
+            .collect::<Vec<_>>(),
+        [0, 1, 1, 2]
+    );
+    assert_eq!(
+        peer.requests()[1],
+        peer.requests()[2],
+        "same request retried"
+    );
+}
+
+#[test]
+fn unreadable_state_is_a_store_failure_before_any_traffic() {
+    let peer = Peer::start(scripted);
+    for corrupt in [
+        "not json".to_owned(),
+        json!([{"kind": "user", "text": "hi", "extra": 1}]).to_string(),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("state.json"), corrupt).unwrap();
+        let output = run(&peer, dir.path(), None, &[]);
+        assert_eq!(stderr(&output), "store failure: invalid data");
+        assert!(effects(dir.path()).is_empty());
+    }
+    assert!(peer.requests().is_empty());
 }
 
 #[test]

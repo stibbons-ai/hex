@@ -99,6 +99,23 @@ fn malformed_structured_output_is_a_failure_not_an_absent_date() {
 }
 
 #[test]
+fn valid_output_from_a_failed_or_truncated_turn_is_not_a_date() {
+    let valid = json!([{"type": "text", "text": r#"{"document_date":"2026-11-03"}"#}]);
+    for (stop_reason, expected) in [
+        ("max_tokens", Cause::Truncated),
+        ("foo", Cause::InvalidOutput),
+        ("refusal", Cause::InvalidOutput),
+    ] {
+        let (outcome, _) = extract_with(message(valid.clone(), stop_reason), MediaKind::Pdf, PDF);
+        assert_eq!(
+            outcome,
+            Err(ModelError::Permanent(expected)),
+            "{stop_reason}"
+        );
+    }
+}
+
+#[test]
 fn provider_failures_map_to_typed_redacted_errors() {
     let hostile = |status: u16| {
         (
