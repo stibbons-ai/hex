@@ -1,0 +1,154 @@
+//! Embedded Durare 0.5 over SQLite, driven through the shared process contract.
+
+use std::time::Duration;
+
+use application::{Acceptance, RunState};
+use harness::scenarios::{self, announced, spec};
+use harness::{Durare, Engine, Result, WorkerSpec};
+use peer::{Peer, Reply};
+
+#[test]
+fn recovers_partial_fan_out() -> Result<()> {
+    scenarios::recovers_partial_fan_out(&mut Durare::new("recovers-partial-fan-out")?)
+}
+
+#[test]
+fn duplicate_submission_starts_once() -> Result<()> {
+    scenarios::duplicate_submission_starts_once(&mut Durare::new("duplicate-submission")?)
+}
+
+#[test]
+fn bounded_retry_timeout_and_sibling_progress() -> Result<()> {
+    scenarios::bounded_retry_timeout_and_sibling_progress(&mut Durare::new(
+        "bounded-retry-timeout",
+    )?)
+}
+
+#[test]
+fn effect_before_record_repeats() -> Result<()> {
+    scenarios::effect_before_record_repeats(&mut Durare::new("effect-before-record")?)
+}
+
+/// Reproducer of an intrinsic Durare 0.5 gap: replay matches a child-workflow start by
+/// workflow name and position only, so reordered handoffs re-attach to the wrong children,
+/// handoffs 3 and 4 are never started and the Intake still succeeds. `verify_replay`, the
+/// documented pre-deploy check, reports no divergence.
+#[test]
+fn unversioned_change_silently_drops_handoffs() -> Result<()> {
+    let mut engine = Durare::new("unversioned-change")?;
+    let intake = scenarios::intake("unversioned-change");
+    let (peer, observed) =
+        scenarios::unversioned_change(&mut engine, &intake, Duration::from_secs(15))?;
+    let verified = engine.verify(
+        &intake,
+        WorkerSpec {
+            variant: "v2",
+            ..spec(&peer)
+        },
+    )?;
+    harness::evidence(&engine, format_args!("verify_replay v2: {verified}"));
+
+    assert_eq!(
+        observed.progress.intake,
+        RunState::Succeeded,
+        "engine: v2 replay finished the Intake"
+    );
+    let positions: Vec<u16> = observed
+        .progress
+        .handoffs
+        .iter()
+        .map(|h| h.position)
+        .collect();
+    assert_eq!(
+        positions,
+        [0, 1, 2],
+        "engine: handoffs 3 and 4 were never started"
+    );
+    assert_eq!(
+        observed.completions,
+        [1, 1, 1, 0, 0],
+        "engine: consumers 3 and 4 never ran"
+    );
+    assert_eq!(
+        observed.v2_handoffs.len(),
+        5,
+        "engine: v2 believed it handed off all five"
+    );
+    assert!(
+        verified.starts_with("divergence=None"),
+        "engine: verify_replay flagged the change: {verified}"
+    );
+    Ok(())
+}
+
+/// Safe handling: the same change behind `ctx.patch` finishes old history on the old path
+/// and runs new Intakes on the new one.
+#[test]
+fn patched_change_finishes_old_history_on_old_path() -> Result<()> {
+    let mut engine = Durare::new("patched-change")?;
+    let peer = Peer::start(Reply::Hold)?;
+    let old = scenarios::intake("patched-change-old");
+    scenarios::crash_after_three(&mut engine, &peer, &old)?;
+    peer.set_default(Reply::Ok);
+    engine.start(WorkerSpec {
+        variant: "v2-versioned",
+        ..spec(&peer)
+    })?;
+    scenarios::assert_all_succeeded(&scenarios::settled(&engine, &old)?);
+    assert_eq!(
+        announced(engine.worker(), &old),
+        [0, 1, 2, 3, 4],
+        "engine: old run must keep v1 order"
+    );
+
+    let new = scenarios::intake("patched-change-new");
+    assert_eq!(engine.accept(&new)?, Acceptance::Accepted);
+    scenarios::assert_all_succeeded(&scenarios::settled(&engine, &new)?);
+    assert_eq!(
+        announced(engine.worker(), &new),
+        [4, 3, 2, 1, 0],
+        "engine: new run takes the v2 order"
+    );
+    std::thread::sleep(Duration::from_secs(2));
+    scenarios::assert_each_completed_once(&engine, &peer, &[&old, &new]);
+    Ok(())
+}
+
+/// Version limit: recovery only resumes runs stamped with the executor's application
+/// version. A worker of another version leaves old history untouched until a worker of the
+/// old version returns.
+#[test]
+fn other_app_version_leaves_old_history_unrecovered() -> Result<()> {
+    let mut engine = Durare::new("app-version")?;
+    let peer = Peer::start(Reply::Hold)?;
+    let intake = scenarios::intake("app-version");
+    scenarios::crash_after_three(&mut engine, &peer, &intake)?;
+    peer.set_default(Reply::Ok);
+
+    engine.set_app_version("spike-81-next");
+    engine.start(spec(&peer))?;
+    let ready = engine.worker().wait_line("READY", Duration::from_secs(1))?;
+    std::thread::sleep(Duration::from_secs(5));
+    let progress = scenarios::snapshot(&engine, &intake, "under another app version")?;
+    assert_eq!(
+        ready, "READY recovered=0",
+        "engine: other version recovered old runs"
+    );
+    assert_eq!(
+        progress.intake,
+        RunState::Unfinished,
+        "engine: old Intake stays unfinished"
+    );
+    assert_eq!(
+        progress.handoffs.len(),
+        3,
+        "engine: no new handoff under another version"
+    );
+
+    engine.kill();
+    engine.set_app_version("spike-81");
+    engine.start(spec(&peer))?;
+    scenarios::assert_all_succeeded(&scenarios::settled(&engine, &intake)?);
+    scenarios::assert_each_completed_once(&engine, &peer, &[&intake]);
+    Ok(())
+}
