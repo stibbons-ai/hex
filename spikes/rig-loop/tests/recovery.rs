@@ -340,7 +340,7 @@ fn edit_first_turn(dir: &Path, edit: impl FnOnce(&mut Value)) {
 #[test]
 fn continuation_disagreeing_with_neutral_fields_is_refused_before_any_effect() {
     type Tamper = fn(&mut Value);
-    let tampers: [(&str, Tamper); 3] = [
+    let tampers: [(&str, Tamper); 6] = [
         // A different valid tool: the loop would run it, the replay name the other.
         ("name", |turn| {
             turn["tool_calls"][0]["name"] = json!("record_note")
@@ -349,6 +349,23 @@ fn continuation_disagreeing_with_neutral_fields_is_refused_before_any_effect() {
             turn["tool_calls"][0]["arguments"] = json!({"key": "beta"})
         }),
         ("text", |turn| turn["text"] = json!("Checked already.")),
+        // Swapped ids would replay each result under the other call.
+        ("id", |turn| {
+            let calls = turn["tool_calls"].as_array_mut().unwrap();
+            let first = calls[0]["id"].take();
+            calls[0]["id"] = calls[1]["id"].take();
+            calls[1]["id"] = first;
+        }),
+        ("count", |turn| {
+            turn["tool_calls"].as_array_mut().unwrap().pop();
+        }),
+        // A valid Rig user message: the variant check refuses it, not decoding.
+        ("not_assistant", |turn| {
+            turn["continuation"]["data"] = json!({
+                "role": "user",
+                "content": [{"type": "text", "text": "Checking."}]
+            })
+        }),
     ];
     for (field, tamper) in tampers {
         let peer = Peer::start(scripted);
@@ -365,6 +382,28 @@ fn continuation_disagreeing_with_neutral_fields_is_refused_before_any_effect() {
         assert_eq!(peer.requests().len(), 1, "{field}: never sent");
         assert_eq!(state(dir.path()), before, "{field}: nothing appended");
     }
+}
+
+#[test]
+fn tampered_final_answer_is_refused_on_restart() {
+    let peer = Peer::start(scripted);
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    assert!(run(&peer, dir, None, &[]).status.success());
+    let mut tampered = state(dir);
+    let last = tampered.as_array_mut().unwrap().last_mut().unwrap();
+    assert_eq!(last["text"], "Final: alpha=1, missing has no record.");
+    last["text"] = json!("Final: alpha=2.");
+    fs::write(dir.join("state.json"), tampered.to_string()).unwrap();
+    let requests = peer.requests().len();
+    let before_effects = effects(dir);
+
+    let output = run(&peer, dir, None, &[]);
+    assert_eq!(stderr(&output), "permanent model failure: InvalidState");
+    assert!(output.stdout.is_empty());
+    assert_eq!(peer.requests().len(), requests, "no new request");
+    assert_eq!(state(dir), tampered, "nothing appended");
+    assert_eq!(effects(dir), before_effects, "no tool ran");
 }
 
 #[test]
