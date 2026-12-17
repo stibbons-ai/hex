@@ -32,13 +32,14 @@ fn effect_before_record_repeats() -> Result<()> {
 /// Reproducer of an intrinsic Durare 0.5 gap: replay matches a child-workflow start by
 /// workflow name and position only, so reordered handoffs re-attach to the wrong children,
 /// handoffs 3 and 4 are never started and the Intake still succeeds. `verify_replay`, the
-/// documented pre-deploy check, reports no divergence.
+/// documented pre-deploy check, run on the unfinished v1 history before any v2 worker,
+/// reports no divergence.
 #[test]
 fn unversioned_change_silently_drops_handoffs() -> Result<()> {
     let mut engine = Durare::new("unversioned-change")?;
     let intake = scenarios::intake("unversioned-change");
-    let (peer, observed) =
-        scenarios::unversioned_change(&mut engine, &intake, Duration::from_secs(15))?;
+    let peer = Peer::start(Reply::Hold)?;
+    scenarios::crash_after_three(&mut engine, &peer, &intake, false)?;
     let verified = engine.verify(
         &intake,
         WorkerSpec {
@@ -46,7 +47,16 @@ fn unversioned_change_silently_drops_handoffs() -> Result<()> {
             ..spec(&peer)
         },
     )?;
-    harness::evidence(&engine, format_args!("verify_replay v2: {verified}"));
+    harness::evidence(
+        &engine,
+        format_args!("verify_replay v2 before deploy: {verified}"),
+    );
+    assert_eq!(
+        verified, "divergence=None matched=3 recorded=3",
+        "engine: verify_replay of v2 over the unfinished v1 history"
+    );
+    let observed =
+        scenarios::unversioned_change(&mut engine, &peer, &intake, Duration::from_secs(15))?;
 
     assert_eq!(
         observed.progress.intake,
@@ -74,10 +84,6 @@ fn unversioned_change_silently_drops_handoffs() -> Result<()> {
         5,
         "engine: v2 believed it handed off all five"
     );
-    assert!(
-        verified.starts_with("divergence=None"),
-        "engine: verify_replay flagged the change: {verified}"
-    );
     Ok(())
 }
 
@@ -88,7 +94,7 @@ fn patched_change_finishes_old_history_on_old_path() -> Result<()> {
     let mut engine = Durare::new("patched-change")?;
     let peer = Peer::start(Reply::Hold)?;
     let old = scenarios::intake("patched-change-old");
-    scenarios::crash_after_three(&mut engine, &peer, &old)?;
+    scenarios::crash_after_three(&mut engine, &peer, &old, false)?;
     peer.set_default(Reply::Ok);
     engine.start(WorkerSpec {
         variant: "v2-versioned",
@@ -122,7 +128,7 @@ fn other_app_version_leaves_old_history_unrecovered() -> Result<()> {
     let mut engine = Durare::new("app-version")?;
     let peer = Peer::start(Reply::Hold)?;
     let intake = scenarios::intake("app-version");
-    scenarios::crash_after_three(&mut engine, &peer, &intake)?;
+    scenarios::crash_after_three(&mut engine, &peer, &intake, false)?;
     peer.set_default(Reply::Ok);
 
     engine.set_app_version("spike-81-next");

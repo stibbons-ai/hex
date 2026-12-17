@@ -577,7 +577,8 @@ impl Restate {
             .args(["--listen", &format!("127.0.0.1:{port}")]);
         spec.args(&mut command);
         let mut worker = Process::spawn(name, &mut command, &self.dir)?;
-        worker.wait_line("READY", Duration::from_secs(30))?;
+        let ready = worker.wait_line("READY", Duration::from_secs(30))?;
+        evidence(self, format_args!("{name} {} ({})", ready, spec.variant));
         Ok(worker)
     }
 
@@ -587,7 +588,9 @@ impl Restate {
             .arg("register")
             .args(["--admin", &self.admin_url()])
             .args(["--endpoint", &format!("http://127.0.0.1:{port}")]);
-        one_shot(&mut command).map(drop)
+        let registered = one_shot(&mut command)?;
+        evidence(self, format_args!("port {port} {registered}"));
+        Ok(())
     }
 }
 

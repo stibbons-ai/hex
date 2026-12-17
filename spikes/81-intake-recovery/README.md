@@ -24,7 +24,8 @@ replay check); Restate adds `register` (a deployment) and `diagnose` (raw invoca
 ## Run
 
 Requires Rust 1.100.1, macOS on Apple silicon (the pinned `restate-server` build) and
-`sqlite3` on `PATH` (evidence only). Everything binds `127.0.0.1`; state and logs go to
+`sqlite3` on `PATH`: the Durare tests read engine rows with it for `evidence.log`, and
+three of them fail without it. Everything binds `127.0.0.1`; state and logs go to
 `target/spike-81/<engine>-<test>/` (wiped when that test starts again; `cargo clean`
 removes it).
 

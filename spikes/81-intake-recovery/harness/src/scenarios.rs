@@ -133,9 +133,19 @@ pub fn assert_each_completed_once(engine: &impl Engine, peer: &Peer, intakes: &[
 }
 
 /// Starts v1 with the halt, accepts, waits for the third handoff, SIGKILLs everything and
-/// checks the durable boundary from a restarted engine without any worker.
-pub fn crash_after_three(engine: &mut impl Engine, peer: &Peer, intake: &Intake) -> Result<()> {
+/// checks the durable boundary from a restarted engine without any worker. The peer holds
+/// every consumer, except that with `first_succeeds` consumer 0 is answered and recorded as
+/// succeeded before the kill.
+pub fn crash_after_three(
+    engine: &mut impl Engine,
+    peer: &Peer,
+    intake: &Intake,
+    first_succeeds: bool,
+) -> Result<()> {
     peer.set_default(Reply::Hold);
+    if first_succeeds {
+        peer.script(events(intake)[0].id, &[Reply::Ok]);
+    }
     engine.start(WorkerSpec {
         halt_after: Some(3),
         ..spec(peer)
@@ -149,9 +159,22 @@ pub fn crash_after_three(engine: &mut impl Engine, peer: &Peer, intake: &Intake)
         .worker()
         .wait_line("HALT 3", Duration::from_secs(60))?;
     // Let the three accepted consumers reach the peer, so the kill lands mid-effect.
-    eventually("three held consumer attempts", SETTLE, || {
+    eventually("three consumer attempts", SETTLE, || {
         Ok((peer.deliveries().len() >= 3).then_some(()))
     })?;
+    if first_succeeds {
+        progress_until(
+            engine,
+            intake,
+            "handoff 0 succeeded before the kill",
+            SETTLE,
+            |p| {
+                p.handoffs
+                    .iter()
+                    .any(|h| h.position == 0 && h.state == RunState::Succeeded)
+            },
+        )?;
+    }
     engine.kill();
     engine.restart_infrastructure()?;
     let progress = snapshot(engine, intake, "after kill at 3/5")?;
@@ -166,33 +189,47 @@ pub fn crash_after_three(engine: &mut impl Engine, peer: &Peer, intake: &Intake)
         [0, 1, 2],
         "engine: exactly the first three handoffs are durable"
     );
+    let expected = |position: u16| match position {
+        0 if first_succeeds => RunState::Succeeded,
+        _ => RunState::Unfinished,
+    };
     assert!(
         progress
             .handoffs
             .iter()
-            .all(|h| h.state == RunState::Unfinished),
-        "engine: no consumer can have finished against a holding peer"
+            .all(|h| h.state == expected(h.position)),
+        "engine: only an answered consumer can have finished: {progress:?}"
     );
     let completed = peer.deliveries().iter().filter(|d| d.completed).count();
-    assert_eq!(completed, 0, "engine: no peer completion before the crash");
+    assert_eq!(
+        completed,
+        usize::from(first_succeeds),
+        "engine: peer completions before the crash"
+    );
     evidence(
         engine,
-        format_args!("held attempts before crash: {}", peer.deliveries().len()),
+        format_args!("peer attempts before crash: {}", peer.deliveries().len()),
     );
     Ok(())
 }
 
-/// Acceptance 1: kill at 3/5, restart, 5/5 once each; a further restart replays nothing.
+/// Acceptance 1: kill at 3/5 with consumer 0 already succeeded, restart, 5/5 once each and
+/// consumer 0 not attempted again; a further restart replays nothing.
 pub fn recovers_partial_fan_out(engine: &mut impl Engine) -> Result<()> {
     let peer = Peer::start(Reply::Hold)?;
     let intake = intake("recovers-partial-fan-out");
-    crash_after_three(engine, &peer, &intake)?;
+    crash_after_three(engine, &peer, &intake, true)?;
 
     peer.set_default(Reply::Ok);
     engine.start(spec(&peer))?;
     let progress = settled(engine, &intake)?;
     assert_all_succeeded(&progress);
     assert_each_completed_once(engine, &peer, &[&intake]);
+    assert_eq!(
+        peer.attempts(events(&intake)[0].id),
+        1,
+        "engine: consumer 0, recorded before the kill, was attempted again"
+    );
     evidence(
         engine,
         format_args!("diagnose: {}", engine.diagnose(&intake)?),
@@ -344,19 +381,19 @@ pub struct ChangeObservation {
     pub v2_handoffs: Vec<String>,
 }
 
-/// Kills v1 at 3/5, restarts with v2 (handoffs in reverse order, no versioning) and watches
-/// for `window` (or until settled). Asserts nothing: callers pin each engine's behaviour.
+/// After [`crash_after_three`], restarts with v2 (handoffs in reverse order, no versioning)
+/// and watches for `window` (or until settled). Asserts nothing: callers pin each engine's
+/// behaviour.
 pub fn unversioned_change(
     engine: &mut impl Engine,
+    peer: &Peer,
     intake: &Intake,
     window: Duration,
-) -> Result<(Peer, ChangeObservation)> {
-    let peer = Peer::start(Reply::Hold)?;
-    crash_after_three(engine, &peer, intake)?;
+) -> Result<ChangeObservation> {
     peer.set_default(Reply::Ok);
     engine.start(WorkerSpec {
         variant: "v2",
-        ..spec(&peer)
+        ..spec(peer)
     })?;
     let progress = match settled_within(engine, intake, window)? {
         Some(p) => p,
@@ -384,7 +421,7 @@ pub fn unversioned_change(
         v2_handoffs,
     };
     evidence(engine, format_args!("observation: {observation:?}"));
-    Ok((peer, observation))
+    Ok(observation)
 }
 
 fn settled_within(

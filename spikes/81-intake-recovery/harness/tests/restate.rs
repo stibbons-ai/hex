@@ -37,8 +37,10 @@ fn effect_before_record_repeats() -> Result<()> {
 fn unversioned_change_is_rejected_until_old_code_returns() -> Result<()> {
     let mut engine = Restate::new("unversioned-change")?;
     let intake = scenarios::intake("unversioned-change");
-    let (peer, observed) =
-        scenarios::unversioned_change(&mut engine, &intake, Duration::from_secs(15))?;
+    let peer = Peer::start(Reply::Hold)?;
+    scenarios::crash_after_three(&mut engine, &peer, &intake, false)?;
+    let observed =
+        scenarios::unversioned_change(&mut engine, &peer, &intake, Duration::from_secs(15))?;
     assert_eq!(
         observed.progress.intake,
         RunState::Unfinished,
@@ -73,15 +75,17 @@ fn unversioned_change_is_rejected_until_old_code_returns() -> Result<()> {
 }
 
 /// Safe handling: register v2 as a new deployment and keep the v1 endpoint. Old history
-/// finishes on v1 (its pinned deployment); new Intakes run on v2.
+/// finishes on v1 (its pinned deployment); new Intakes run on v2. v2 is registered while
+/// the v1 worker is down, so the server's retries of the old run could only reach v1 by
+/// pinning, not by timing.
 #[test]
 fn new_deployment_finishes_old_history_on_old_code() -> Result<()> {
     let mut engine = Restate::new("new-deployment")?;
     let peer = Peer::start(Reply::Hold)?;
     let old = scenarios::intake("new-deployment-old");
-    scenarios::crash_after_three(&mut engine, &peer, &old)?;
+    // Leaves the server up without any worker.
+    scenarios::crash_after_three(&mut engine, &peer, &old, false)?;
     peer.set_default(Reply::Ok);
-    engine.start(spec(&peer))?;
     let mut v2 = engine.start_deployment(
         "worker-v2",
         WorkerSpec {
@@ -89,7 +93,14 @@ fn new_deployment_finishes_old_history_on_old_code() -> Result<()> {
             ..spec(&peer)
         },
     )?;
+    scenarios::snapshot(&engine, &old, "v2 registered, v1 worker down")?;
+    // Restarts v1 on its registered endpoint; it is not registered again.
+    engine.start(spec(&peer))?;
     scenarios::assert_all_succeeded(&scenarios::settled(&engine, &old)?);
+    harness::evidence(
+        &engine,
+        format_args!("old diagnose: {}", engine.diagnose(&old)?),
+    );
     assert_eq!(
         announced(engine.worker(), &old),
         [0, 1, 2, 3, 4],
