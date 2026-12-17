@@ -499,6 +499,11 @@ mod tests {
         );
         let forged = json.replace("\"position\":2", "\"position\":3");
         assert!(serde_json::from_str::<DocumentReceived>(&forged).is_err());
+        // Correct document, another valid event's id: the id is the engine's workflow key.
+        let sibling = intake.document_received().nth(3).unwrap();
+        let forged = json.replace(&event.id.to_string(), &sibling.id.to_string());
+        assert_ne!(forged, json);
+        assert!(serde_json::from_str::<DocumentReceived>(&forged).is_err());
         let other = Intake::new(MessageId::parse("<other@example.test>").unwrap(), 5).unwrap();
         let forged = serde_json::to_string(&intake)
             .unwrap()

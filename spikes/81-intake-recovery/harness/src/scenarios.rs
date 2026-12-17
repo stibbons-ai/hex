@@ -1,11 +1,12 @@
-//! Scenarios every candidate runs unchanged. Engine behaviour failures panic with `engine:`.
+//! Scenarios every candidate runs unchanged. Observed property violations panic with
+//! `engine:`; waits that time out are inconclusive (see the crate docs).
 
 use std::time::Duration;
 
 use application::{Acceptance, DocumentReceived, Intake, MessageId, Progress, RunState};
 use peer::{Peer, Reply};
 
-use crate::{Engine, Result, WorkerSpec, eventually, evidence};
+use crate::{Engine, HarnessError, Result, WorkerSpec, eventually, evidence};
 
 pub fn intake(name: &str) -> Intake {
     Intake::new(
@@ -41,12 +42,42 @@ pub fn snapshot(engine: &impl Engine, intake: &Intake, label: &str) -> Result<Pr
     Ok(progress)
 }
 
+/// Polls progress until `done` holds. A timeout cannot tell a lost or stalled handoff from a
+/// slow harness, so it stays a [`HarnessError::Timeout`] and carries the last snapshot.
+pub fn progress_until(
+    engine: &impl Engine,
+    intake: &Intake,
+    what: &str,
+    timeout: Duration,
+    done: impl Fn(&Progress) -> bool,
+) -> Result<Progress> {
+    let mut last = None;
+    eventually(what, timeout, || {
+        let p = engine.progress(intake)?;
+        if done(&p) {
+            return Ok(Some(p));
+        }
+        last = Some(p);
+        Ok(None)
+    })
+    .map_err(|e| match e {
+        HarnessError::Timeout(m) => HarnessError::Timeout(format!(
+            "{m}; last snapshot: {}",
+            serde_json::to_string(&last).unwrap()
+        )),
+        e => e,
+    })
+}
+
 /// Waits until the Intake and every handoff reached a terminal state.
 pub fn settled(engine: &impl Engine, intake: &Intake) -> Result<Progress> {
-    let progress = eventually("intake and five handoffs terminal", SETTLE, || {
-        let p = engine.progress(intake)?;
-        Ok((p.handoffs.len() == 5 && terminal(&p)).then_some(p))
-    })?;
+    let progress = progress_until(
+        engine,
+        intake,
+        "intake and five handoffs terminal",
+        SETTLE,
+        |p| p.handoffs.len() == 5 && terminal(p),
+    )?;
     evidence(
         engine,
         format_args!("settled: {}", serde_json::to_string(&progress).unwrap()),
@@ -237,15 +268,20 @@ pub fn bounded_retry_timeout_and_sibling_progress(engine: &mut impl Engine) -> R
     assert_eq!(engine.accept(&intake)?, Acceptance::Accepted);
 
     // Siblings 3 and 4 and the parent finish while consumer 0 is still stuck on the peer.
-    let early = eventually("parent and siblings 3 and 4 succeeded", SETTLE, || {
-        let p = engine.progress(&intake)?;
-        let ok = |pos: u16| {
-            p.handoffs
-                .iter()
-                .any(|h| h.position == pos && h.state == RunState::Succeeded)
-        };
-        Ok((p.intake == RunState::Succeeded && ok(3) && ok(4)).then_some(p))
-    })?;
+    let early = progress_until(
+        engine,
+        &intake,
+        "parent and siblings 3 and 4 succeeded",
+        SETTLE,
+        |p| {
+            let ok = |pos: u16| {
+                p.handoffs
+                    .iter()
+                    .any(|h| h.position == pos && h.state == RunState::Succeeded)
+            };
+            p.intake == RunState::Succeeded && ok(3) && ok(4)
+        },
+    )?;
     evidence(
         engine,
         format_args!("siblings done: {}", serde_json::to_string(&early).unwrap()),
@@ -356,12 +392,9 @@ fn settled_within(
     intake: &Intake,
     window: Duration,
 ) -> Result<Option<Progress>> {
-    match eventually("settle", window, || {
-        let p = engine.progress(intake)?;
-        Ok(terminal(&p).then_some(p))
-    }) {
+    match progress_until(engine, intake, "settle", window, terminal) {
         Ok(p) => Ok(Some(p)),
-        Err(crate::HarnessError::Timeout(_)) => Ok(None),
+        Err(HarnessError::Timeout(_)) => Ok(None),
         Err(e) => Err(e),
     }
 }

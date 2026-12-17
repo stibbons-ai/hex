@@ -1,9 +1,12 @@
 //! Spike #81 harness: runs the real engine binaries (and, for Restate, a real restate-server)
 //! as separate processes, kills them with SIGKILL and restarts them against the same state.
 //!
-//! Harness failures (a binary missing, a process not starting, a timeout waiting for a marker)
-//! return [`HarnessError`]. Engine behaviour is asserted in the tests with messages starting
-//! `engine:`, so the two never read alike.
+//! An `engine:` panic is an observed property violation: a snapshot the engine returned
+//! contradicted an assertion. [`HarnessError::Setup`] and [`HarnessError::Process`] are
+//! harness or environment failures. [`HarnessError::Timeout`] is inconclusive: a deadline
+//! passed before a marker or state appeared, which an engine that lost or stalled work and a
+//! slow or broken harness both produce. Its message carries the last progress snapshot where
+//! there is one; the test's `evidence.log` and process logs tell the two apart.
 
 use std::fmt;
 use std::fs::{self, File};
@@ -413,6 +416,9 @@ impl Engine for Durare {
 
 pub const RESTATE_VERSION: &str = "1.8.2";
 
+/// `RESTATE_DEFAULT_NUM_PARTITIONS` for every test server.
+const PARTITIONS: usize = 4;
+
 /// restate-server from `RESTATE_SERVER_BIN`, else where `scripts/fetch-restate-server.sh` puts it.
 pub fn restate_server_binary() -> Result<PathBuf> {
     let path = match std::env::var_os("RESTATE_SERVER_BIN") {
@@ -510,7 +516,7 @@ impl Restate {
             .env("RESTATE_DISABLE_TELEMETRY", "true")
             .env("RESTATE_ADMIN__DISABLE_WEB_UI", "true")
             .env("RESTATE_DISABLE_PROMETHEUS", "true")
-            .env("RESTATE_DEFAULT_NUM_PARTITIONS", "4")
+            .env("RESTATE_DEFAULT_NUM_PARTITIONS", PARTITIONS.to_string())
             .env("RESTATE_LOG_FORMAT", "compact")
             .env("RESTATE_LOG_DISABLE_ANSI_CODES", "true")
             // Keep the endpoint retry backoff short so recovery is observable within the test.
@@ -523,7 +529,30 @@ impl Restate {
                 Ok(http_ok(port, path).then_some(()))
             })?;
         }
-        // Health precedes partition leadership; state queries work only after it.
+        // Health precedes partition leadership, and a state query fails while any partition it
+        // touches has no leader. Wait until this start's log shows a leader for every partition.
+        let server = self.server.as_mut().expect("server just started");
+        eventually(
+            "restate-server leaders for every partition",
+            Duration::from_secs(60),
+            || {
+                let lines = server.lines();
+                Ok((0..PARTITIONS)
+                    .all(|n| {
+                        let tail = format!(" partition_id={n}");
+                        lines.iter().any(|l| {
+                            l.contains("Processor became leader of epoch") && l.ends_with(&tail)
+                        })
+                    })
+                    .then_some(()))
+            },
+        )?;
+        evidence(
+            self,
+            format_args!(
+                "{name}: leader logged for all {PARTITIONS} partitions; state queries next"
+            ),
+        );
         let probe = scenarios::intake("readiness-probe");
         eventually(
             "restate-server state queries",

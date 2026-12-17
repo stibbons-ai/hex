@@ -114,7 +114,9 @@ fn new_deployment_finishes_old_history_on_old_code() -> Result<()> {
 }
 
 /// Retention limit: once a completed workflow's retention expires, the same key starts a
-/// new run, so a duplicate submission repeats every consumer. Default retention is one day.
+/// new run. Consumers are workflows under their own keys with their own retention, so the
+/// duplicate is sent only once the parent and all five consumer keys are purged; then it
+/// repeats every consumer. Default retention is one day.
 #[test]
 fn duplicate_after_workflow_retention_runs_again() -> Result<()> {
     let mut engine = Restate::new("retention")?
@@ -128,9 +130,17 @@ fn duplicate_after_workflow_retention_runs_again() -> Result<()> {
     scenarios::assert_all_succeeded(&scenarios::settled(&engine, &intake)?);
     scenarios::assert_each_completed_once(&engine, &peer, &[&intake]);
 
-    harness::eventually("retention purge", Duration::from_secs(60), || {
-        Ok((engine.progress(&intake)?.intake == RunState::Absent).then_some(()))
-    })?;
+    let purged = scenarios::progress_until(
+        &engine,
+        &intake,
+        "parent and every consumer purged",
+        Duration::from_secs(60),
+        |p| p.intake == RunState::Absent && p.handoffs.is_empty(),
+    )?;
+    harness::evidence(
+        &engine,
+        format_args!("purged: {}", serde_json::to_string(&purged).unwrap()),
+    );
     assert_eq!(
         engine.accept(&intake)?,
         Acceptance::Accepted,
