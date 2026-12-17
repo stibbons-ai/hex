@@ -22,13 +22,15 @@ temporary loopback port and `target/` is used.
 ## What is compared
 
 Both alternatives implement the same synchronous [`Boundary`](src/lib.rs): `submit(request,
-deadline)` returns a `Call` or refuses with `Busy`; the caller blocks in `Call::wait`, can
+deadline)` returns a `Call` or refuses, before admission and without connecting, with
+`Refused::Busy` at capacity or `Refused::Deadline` for a zero deadline or one past what
+`Instant` can represent; the caller blocks in `Call::wait`, can
 cancel from another handle, and `shutdown` consumes the boundary.
 
 | | A: [`SyncWorkers`](src/sync_workers.rs) | B: [`IsolatedRuntime`](src/isolated_runtime.rs) |
 | --- | --- | --- |
 | Threads | exactly `capacity` OS threads, started once | one OS thread running a current-thread Tokio runtime |
-| Admission | registry of admitted calls, `len < capacity` else `Busy`; never queues more than idle workers can take | `Semaphore::try_acquire_owned` else `Busy` |
+| Admission | registry of admitted calls, `len < capacity` else `Refused::Busy`; never queues more than idle workers can take | `Semaphore::try_acquire_owned` else `Refused::Busy` |
 | Deadline | socket connect/read/write timeouts, recomputed before every blocking step | `tokio::time::timeout_at` around the exchange |
 | Cancel | `shutdown(2)` on a clone of the call's socket wakes the blocked `read` | `Notify` races the exchange in `select!`; the losing future and its socket are dropped |
 | Shutdown | stop every admitted call as above, close the job queue, join every worker | drop the runtime on its own thread (every task dropped at its `.await`), join that thread |
@@ -46,18 +48,31 @@ closes the connection. Tests synchronize on those peer events, never on sleeps.
 
 1. **Progress, backpressure, shutdown** (capacity 2): `stall a` is held; `ok b` completes
    while the peer still holds `a` open (no `Closed(a)` yet). `stall c` fills capacity; the next
-   submit is refused immediately with `Busy`. `shutdown` returns only after every worker
-   thread (A) or the runtime thread (B) has been joined; both calls then report `Shutdown`, and
-   the peer observes both connections closed.
+   submit is refused immediately with `Refused::Busy`. `shutdown` ends both held calls: they
+   report `Shutdown` and the peer observes both connections closed. That the threads were
+   joined is pinned by unit tests below.
 2. **Deadline** (capacity 1): `stall t` with a 300 ms budget ends with `Timeout`, never before
    300 ms; the peer observes the close and the single slot serves `ok u`.
 3. **Cancellation** (capacity 1): `stall x` with a 60 s budget; while held the slot is full
-   (`Busy`); `cancel` ends it with `Cancelled`, the peer observes the close, and `ok y` succeeds
+   (`Refused::Busy`); `cancel` ends it with `Cancelled`, the peer observes the close, and `ok y` succeeds
    on the freed slot.
 4. **Immediate stop** (capacity 1): `stall z` cancelled right after `submit`, without waiting
    for `Stalled`, ends with `Cancelled` and `ok v` succeeds on the freed slot; `stall w` shut
    down right after `submit` ends with `Shutdown`. Where the stop lands (queued, before connect,
    while held) is up to the scheduler, so this probe only proves the outcome and the release.
+5. **Invalid deadline** (capacity 1, a listener that accepts into its backlog and never
+   answers): `Duration::ZERO` and `Duration::MAX` are both refused with `Refused::Deadline`; the
+   single slot then admits `stall f`, whose connection is the first and only one the listener
+   has. Before this check, A panicked on `MAX` after taking the slot (capacity lost for good)
+   and B, given `ZERO`, could still send the request.
+
+Two unit tests pin `shutdown` joins without sleeps, each with calls held by a silent listener:
+`sync_workers::tests::shutdown_joins_every_worker` checks that the workers' clones of the
+admission registry, captured by each worker thread's closure, are gone once `shutdown`
+returns (a `Weak` no longer upgrades); `isolated_runtime::tests::shutdown_joins_the_runtime_thread`
+plants a thread-local exit witness on the runtime thread and checks it has already reported.
+Both read the state without blocking, so a worker or runtime thread still finishing after
+`shutdown` returns fails them.
 
 Two unit tests pin the stop-before-start branches deterministically:
 `sync_workers::tests::stopped_before_attach_closes_without_sending` runs A's exchange with a
@@ -79,6 +94,10 @@ Checked on a disposable copy with temporary mutations (times as reported by the 
 | A: `shutdown` skips `slot.stop` | `sync_workers::progress_backpressure_and_shutdown`, `sync_workers::immediate_stop_releases_the_slot` | watchdog, 10.00 s |
 | A: `attach` ignores a prior stop | `stopped_before_attach_closes_without_sending` | `Timeout` instead of `Cancelled`, 5.00 s |
 | B: `notify_waiters` instead of `notify_one` | `cancel_before_the_task_runs_counts` | `Timeout` instead of `Cancelled`, 5.00 s |
+| A: `shutdown` drops each worker handle instead of joining | `shutdown_joins_every_worker` | "a worker still runs after shutdown", 5 of 5 runs |
+| B: `shutdown` drops the runtime thread handle instead of joining | `shutdown_joins_the_runtime_thread` | "runtime thread still runs", 5 of 5 runs |
+| both: zero deadline accepted | `sync_workers::invalid_deadline_is_refused`, `isolated_runtime::invalid_deadline_is_refused` | `None` instead of `Some(Deadline)` for `ZERO`, 5 of 5 runs |
+| both: deadline as `Instant::now() + budget` | same two probes | "overflow when adding duration to instant", 5 of 5 runs |
 
 ## Evidence
 
@@ -87,32 +106,36 @@ Observed on 2026-12-17, debug build, `cargo test --locked -- --nocapture --test-
 macOS 27.2.1 (Darwin 27.2.0, arm64, Apple M4 Max, 16 cores), rustc 1.100.1:
 
 ```text
-test result: ok. 2 passed; 0 failed (unit tests)
-isolated_runtime  cancel       stall x, 60 s budget                   52.792µs
-isolated_runtime  deadline     stall t, 300 ms budget                301.885ms
-isolated_runtime  cancel-now   stall z, cancel right after submit    199.333µs
-isolated_runtime  shutdown-now stall w, shutdown right after submit   45.792µs
-isolated_runtime  progress     ok b while a stalled                  441.125µs
-isolated_runtime  backpressure submit at capacity 2/2 refused        417.000ns
-isolated_runtime  shutdown     2 stalled calls, workers joined       152.792µs
-sync_workers      cancel       stall x, 60 s budget                   77.125µs
-sync_workers      deadline     stall t, 300 ms budget                301.087ms
-sync_workers      cancel-now   stall z, cancel right after submit    241.709µs
-sync_workers      shutdown-now stall w, shutdown right after submit  140.250µs
-sync_workers      progress     ok b while a stalled                  233.458µs
-sync_workers      backpressure submit at capacity 2/2 refused          1.000µs
-sync_workers      shutdown     2 stalled calls, workers joined        89.042µs
-test result: ok. 8 passed; 0 failed
+test result: ok. 4 passed; 0 failed (unit tests)
+isolated_runtime  cancel       stall x, 60 s budget                   38.666µs
+isolated_runtime  deadline     stall t, 300 ms budget                302.604ms
+isolated_runtime  cancel-now   stall z, cancel right after submit    150.042µs
+isolated_runtime  shutdown-now stall w, shutdown right after submit   64.584µs
+isolated_runtime  bad-deadline Duration::ZERO refused                291.000ns
+isolated_runtime  bad-deadline Duration::MAX refused                  83.000ns
+isolated_runtime  progress     ok b while a stalled                  415.833µs
+isolated_runtime  backpressure submit at capacity 2/2 refused        333.000ns
+isolated_runtime  shutdown     2 stalled calls, workers joined       107.792µs
+sync_workers      cancel       stall x, 60 s budget                  107.792µs
+sync_workers      deadline     stall t, 300 ms budget                300.878ms
+sync_workers      cancel-now   stall z, cancel right after submit      1.317ms
+sync_workers      shutdown-now stall w, shutdown right after submit  700.584µs
+sync_workers      bad-deadline Duration::ZERO refused                375.000ns
+sync_workers      bad-deadline Duration::MAX refused                  83.000ns
+sync_workers      progress     ok b while a stalled                  228.000µs
+sync_workers      backpressure submit at capacity 2/2 refused          1.292µs
+sync_workers      shutdown     2 stalled calls, workers joined       214.750µs
+test result: ok. 10 passed; 0 failed
 ```
 
-20 consecutive parallel runs (`cargo test --locked -q`): 20 × (`2 passed`, `8 passed`).
+20 consecutive parallel runs (`cargo test --locked -q`): 20 × (`4 passed`, `10 passed`).
 
 Linux 7.2.12 (OrbStack, `rust:1.100.1-bookworm` image, x86_64 emulated), rustc 1.100.1, from
-a copy of the sources with `target/` removed: 5 parallel runs, each `2 passed` and `8 passed`;
-with `--test-threads=1` cancel 0.7 ms (A) / 3.1 ms (B), deadline 304 ms / 306 ms, cancel-now
-0.2 ms / 0.3 ms, shutdown-now 0.2 ms / 1.4 ms, progress 0.5 ms / 1.2 ms, shutdown 0.5 ms /
-0.4 ms. This confirms `shutdown(2)` wakes a
-blocked `recv` on Linux as on macOS.
+a copy of the sources with `target/` removed: 5 parallel runs, each `4 passed` and `10 passed`;
+with `--test-threads=1` cancel 0.7 ms (A) / 4.3 ms (B), deadline 307 ms / 304 ms, cancel-now
+0.2 ms / 0.4 ms, shutdown-now 0.2 ms / 0.8 ms, bad deadline ≤ 11 µs / ≤ 13 µs, progress
+0.2 ms / 1.0 ms, shutdown 0.4 ms / 0.4 ms. This confirms `shutdown(2)` wakes a blocked `recv`
+on Linux as on macOS, and the join tests' thread-exit witnesses hold there too.
 
 The first run of A failed the progress probe: `while let Ok(job) = queue.lock().unwrap().recv()`
 keeps the queue lock for the whole loop body, so the second worker never received `ok b`, which
@@ -136,11 +159,12 @@ named, the crate source.
 | Slack Socket Mode | slack-morphism 2.35.0 | Tokio | the Socket Mode client lives in `src/hyper_tokio/socket_mode`, gated by feature `hyper-base`, which enables Tokio (`rt-multi-thread`, `signal`) and tokio-tungstenite |
 | HTTP | ureq 3.6.0 | none | blocking; `timeout_global` bounds a whole request; owns its sockets |
 | HTTP | reqwest 0.13.5 | Tokio | Tokio is a non-optional dependency. `reqwest::blocking` spawns its own thread running a current-thread Tokio runtime (`src/blocking/client.rs`, `thread::Builder` and `block_on`) |
-| Model client | rig-core 0.47.2 | Tokio via its transport | async API (`futures`); its HTTP transport `rig-reqwest` 0.47.2 depends on reqwest and `rig-http` with the `tokio` feature |
+| Model client | rig-core 0.47.2 | an executor; Tokio only with the optional `reqwest` feature | async API (`futures`); Tokio is only a dev-dependency. The transport is pluggable (`rig_http::http_client::HttpClientExt`); the bundled one, `rig-reqwest` 0.47.2, is behind feature `reqwest` (not default: `default = ["derive", "rustls"]`, and `rustls = ["rig-reqwest?/rustls", …]` is weak) and depends on reqwest and on `rig-http` with its `tokio` feature |
 | Workflow engine | restate-sdk 0.14.0 | Tokio | non-optional `tokio` (`sync`, `time`); default `http_server` adds hyper and Tokio `net`, `signal`, `macros` |
 | Workflow engine | durare 0.5.0 | Tokio | non-optional `tokio` (`full`) and `sqlx` with `runtime-tokio` |
 
-So a runtime is forced only by the async-only candidates: the model client (Rig) and either
+So a runtime is forced only by the async-only candidates: the model client (Rig: an executor,
+Tokio with its bundled reqwest transport) and either
 workflow engine candidate. Mail, SMTP, SQLite, Socket Mode and plain HTTP all have synchronous
 options. Engine choice stays with its own spike; if it picks Restate or Durare, that engine's
 runtime is its adapter's concern, not Application's.
@@ -156,9 +180,14 @@ runtime is its adapter's concern, not Application's.
    or a socket it owns.
 3. Only where the chosen library is async-only (a Rig model client, a Tokio-based engine SDK),
    put one isolated runtime inside that adapter (alternative B): a current-thread runtime on a
-   dedicated thread, semaphore admission, a synchronous `submit`/`wait` facade, no
-   `spawn_blocking`. `reqwest::blocking` is not a shortcut: it hides one more runtime thread per
-   client behind a sync call that the caller can bound only through reqwest's own timeouts.
+   dedicated thread, semaphore admission, a synchronous `submit`/`wait` facade. B's bounds and
+   joined shutdown hold only while nothing in the runtime blocks: the spike's own code uses no
+   `spawn_blocking`, but a library may. Rig over reqwest does (see Limitations), so give it a
+   client with a non-blocking resolver (reqwest feature `hickory-dns`, or
+   `ClientBuilder::dns_resolver`) wrapped with `ReqwestClient::from(client)`, and make every Rig
+   call from a task on B's runtime so `rig-http` does not start its fallback runtime.
+   `reqwest::blocking` is not a shortcut: it hides one more runtime thread per client behind a
+   sync call that the caller can bound only through reqwest's own timeouts.
 
 Both alternatives met every probe. A needs no dependency; B costs `tokio` plus 13 more locked
 packages (10 built on macOS/Linux; the rest are Windows/WASI-only). B is justified only where a
@@ -177,6 +206,24 @@ dependency forces a runtime, not as a general concurrency model.
   remote effect: bytes already written may have reached the peer, and an SMTP server may have
   accepted a message whose reply was lost. That is an uncertain outcome, per #76, not a
   cancellation.
+- **Rig over reqwest blocks in DNS and may start a hidden runtime.** Verified in the published
+  sources, not run: `rig-reqwest` 0.47.2 builds its shared client with
+  `reqwest::Client::builder()` and no resolver (`src/lib.rs`, `shared_builder`), and depends on
+  reqwest without `hickory-dns`; reqwest 0.13.5 then uses `GaiResolver`
+  (`src/async_impl/client.rs`, `false => Arc::new(GaiResolver::new())`), whose lookup is
+  `tokio::task::spawn_blocking` around `getaddrinfo` (hyper-util 0.1.22,
+  `src/client/legacy/connect/dns.rs`). Dropping a timed-out or cancelled call aborts only the
+  join handle (`impl Drop for GaiFuture`); Tokio documents that a started `spawn_blocking` task
+  is not stopped by abort (tokio 1.54.2 `src/task/blocking.rs`). So B's permit is freed while
+  `getaddrinfo` still runs: blocking threads can outnumber admitted calls, up to Tokio's
+  default `max_blocking_threads` of 512 (`src/runtime/builder.rs`), and dropping the runtime
+  waits for each of them without limit (`BlockingPool::drop` calls `shutdown(None)`,
+  `src/runtime/blocking/pool.rs`). `Builder::max_blocking_threads` caps the threads but not
+  the queued lookups behind them, and `Runtime::shutdown_timeout` only stops waiting: the
+  threads stay detached. Neither makes it equivalent to a non-blocking resolver. Separately,
+  `rig-http` 0.47.2 polls every request with the current Tokio handle or, outside a runtime, a
+  process-wide fallback multi-thread runtime (`worker_threads(1)`, never shut down;
+  `src/runtime.rs`), the same hidden runtime as `reqwest::blocking`.
 - **B cancels at `.await` points only.** Blocking code inside a task (or `spawn_blocking`,
   `tokio::fs`, DNS through `ToSocketAddrs`) is not interrupted, and dropping a runtime waits for
   its blocking-pool work. The spike uses none of these and connects to a resolved `SocketAddr`.

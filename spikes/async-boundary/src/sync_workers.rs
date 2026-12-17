@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::{Boundary, Busy, Call, Failure, MAX_RESPONSE, Outcome, parse_response};
+use crate::{
+    Boundary, Call, Failure, MAX_RESPONSE, Outcome, Refused, deadline_after, parse_response,
+};
 
 pub struct SyncWorkers {
     /// Admitted, unfinished calls; never more than there are workers.
@@ -142,12 +144,13 @@ fn io_failure(e: io::Error) -> Failure {
 }
 
 impl Boundary for SyncWorkers {
-    fn submit(&self, request: &str, deadline: Duration) -> Result<Call, Busy> {
+    fn submit(&self, request: &str, deadline: Duration) -> Result<Call, Refused> {
+        let deadline = deadline_after(deadline)?;
         let slot = Arc::new(Slot::default());
         {
             let mut admitted = self.admitted.lock().unwrap();
             if admitted.len() >= self.workers.len() {
-                return Err(Busy);
+                return Err(Refused::Busy);
             }
             admitted.push(Arc::clone(&slot));
         }
@@ -155,7 +158,7 @@ impl Boundary for SyncWorkers {
         let job = Job {
             slot: Arc::clone(&slot),
             request: format!("{request}\n"),
-            deadline: Instant::now() + deadline,
+            deadline,
             reply,
         };
         // Workers outlive `self`, so the queue is open; admission keeps it at most `capacity` long.
@@ -201,6 +204,28 @@ mod tests {
             let mut sent = Vec::new();
             conn.read_to_end(&mut sent).unwrap();
             assert!(sent.is_empty(), "sent {sent:?}");
+        }
+    }
+
+    /// `shutdown` returns only after every worker ended, though each held a call on a silent
+    /// peer: the workers' references to the registry are already dropped by then.
+    #[test]
+    fn shutdown_joins_every_worker() {
+        // Accepts into its backlog and never answers, like a stalled peer.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let boundary = SyncWorkers::new(listener.local_addr().unwrap(), 2).unwrap();
+        let calls =
+            ["stall r", "stall s"].map(|r| boundary.submit(r, Duration::from_secs(5)).unwrap());
+        // Both workers connected; the open connections keep them blocked in `read`.
+        let _held: Vec<_> = calls.iter().map(|_| listener.accept().unwrap()).collect();
+        let workers_alive = Arc::downgrade(&boundary.admitted);
+        boundary.shutdown();
+        assert!(
+            workers_alive.upgrade().is_none(),
+            "a worker still runs after shutdown"
+        );
+        for call in calls {
+            assert_eq!(call.wait(), Err(Failure::Shutdown));
         }
     }
 }

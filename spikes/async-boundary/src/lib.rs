@@ -2,14 +2,15 @@
 //!
 //! Both alternatives expose the same synchronous [`Boundary`]: a caller submits one
 //! request-line exchange with a loopback TCP peer and blocks on [`Call::wait`]. Admission is
-//! bounded by a fixed capacity; a full boundary refuses with [`Busy`] instead of queueing.
+//! bounded by a fixed capacity; a full boundary refuses with [`Refused::Busy`] instead of
+//! queueing.
 
 pub mod isolated_runtime;
 pub mod sync_workers;
 
 use std::io;
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Longest response line either alternative accepts, newline included.
 pub const MAX_RESPONSE: usize = 1024;
@@ -29,13 +30,26 @@ pub enum Failure {
 
 pub type Outcome = Result<String, Failure>;
 
-/// Admission refused: every slot is taken.
+/// Why `submit` refused a call. Nothing was admitted and nothing was sent.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Busy;
+pub enum Refused {
+    /// Every slot is taken.
+    Busy,
+    /// The deadline is zero or later than [`Instant`] can represent.
+    Deadline,
+}
+
+/// The instant `budget` from now; checked before admission so both alternatives refuse alike.
+fn deadline_after(budget: Duration) -> Result<Instant, Refused> {
+    if budget.is_zero() {
+        return Err(Refused::Deadline);
+    }
+    Instant::now().checked_add(budget).ok_or(Refused::Deadline)
+}
 
 pub trait Boundary {
-    /// Starts one exchange of `request` (one line, no newline) or refuses at capacity.
-    fn submit(&self, request: &str, deadline: Duration) -> Result<Call, Busy>;
+    /// Starts one exchange of `request` (one line, no newline), or refuses it.
+    fn submit(&self, request: &str, deadline: Duration) -> Result<Call, Refused>;
     /// Stops in-flight calls, releases their sockets and returns once every worker ended.
     fn shutdown(self);
 }

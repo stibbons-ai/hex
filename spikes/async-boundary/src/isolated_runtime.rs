@@ -19,7 +19,9 @@ use tokio::runtime;
 use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio::time::{Instant, timeout_at};
 
-use crate::{Boundary, Busy, Call, Failure, MAX_RESPONSE, Outcome, parse_response};
+use crate::{
+    Boundary, Call, Failure, MAX_RESPONSE, Outcome, Refused, deadline_after, parse_response,
+};
 
 pub struct IsolatedRuntime {
     peer: SocketAddr,
@@ -65,11 +67,11 @@ async fn exchange(peer: SocketAddr, request: &str) -> Outcome {
 }
 
 impl Boundary for IsolatedRuntime {
-    fn submit(&self, request: &str, deadline: Duration) -> Result<Call, Busy> {
+    fn submit(&self, request: &str, deadline: Duration) -> Result<Call, Refused> {
+        let deadline = Instant::from_std(deadline_after(deadline)?);
         let permit = Arc::clone(&self.permits)
             .try_acquire_owned()
-            .map_err(|_| Busy)?;
-        let deadline = Instant::now() + deadline;
+            .map_err(|_| Refused::Busy)?;
         let request = format!("{request}\n");
         let peer = self.peer;
         let cancel = Arc::new(Notify::new());
@@ -124,5 +126,39 @@ mod tests {
         release.send(()).unwrap();
         assert_eq!(call.wait(), Err(Failure::Cancelled));
         boundary.shutdown();
+    }
+
+    /// Sends on the runtime thread's exit, when thread-local destructors run.
+    struct ExitWitness(mpsc::Sender<()>);
+
+    impl Drop for ExitWitness {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    thread_local! {
+        static EXIT: std::cell::OnceCell<ExitWitness> = const { std::cell::OnceCell::new() };
+    }
+
+    /// `shutdown` returns only after the runtime thread ended, though a call was held by a silent
+    /// peer: the thread's exit witness has already reported.
+    #[test]
+    fn shutdown_joins_the_runtime_thread() {
+        // Accepts into its backlog and never answers, like a stalled peer.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let boundary = IsolatedRuntime::new(listener.local_addr().unwrap(), 1).unwrap();
+        let (witness, exited) = mpsc::channel();
+        let (entered, ready) = mpsc::channel();
+        boundary.handle.spawn(async move {
+            EXIT.with(|exit| exit.set(ExitWitness(witness)).ok().unwrap());
+            entered.send(()).unwrap();
+        });
+        ready.recv().unwrap();
+        let call = boundary.submit("stall q", Duration::from_secs(5)).unwrap();
+        let _held = listener.accept().unwrap();
+        boundary.shutdown();
+        assert_eq!(exited.try_recv(), Ok(()), "runtime thread still runs");
+        assert_eq!(call.wait(), Err(Failure::Shutdown));
     }
 }

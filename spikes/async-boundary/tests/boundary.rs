@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use async_boundary::isolated_runtime::IsolatedRuntime;
 use async_boundary::sync_workers::SyncWorkers;
-use async_boundary::{Boundary, Busy, Failure};
+use async_boundary::{Boundary, Failure, Refused};
 
 /// Upper bound for anything that should be prompt; only reached when a probe fails.
 const PROMPT: Duration = Duration::from_secs(5);
@@ -144,7 +144,7 @@ fn progress_backpressure_shutdown<B: Boundary>(
     let c = boundary.submit("stall c", LONG).unwrap();
     peer.expect(vec![stalled("c")]);
     let (refused, elapsed) = timed(|| boundary.submit("ok d", PROMPT).err());
-    assert_eq!(refused, Some(Busy));
+    assert_eq!(refused, Some(Refused::Busy));
     report(
         kind,
         "backpressure",
@@ -186,7 +186,7 @@ fn cancellation<B: Boundary>(kind: &str, new: fn(SocketAddr, usize) -> io::Resul
     let call = boundary.submit("stall x", LONG).unwrap();
     peer.expect(vec![stalled("x")]);
     peer.expect_quiet();
-    assert_eq!(boundary.submit("ok y", PROMPT).err(), Some(Busy));
+    assert_eq!(boundary.submit("ok y", PROMPT).err(), Some(Refused::Busy));
     let canceller = call.canceller();
     let (outcome, elapsed) = timed(|| {
         canceller.cancel();
@@ -238,6 +238,36 @@ fn immediate_stop<B: Boundary>(kind: &str, new: fn(SocketAddr, usize) -> io::Res
     assert_eq!(call.wait(), Err(Failure::Shutdown));
 }
 
+/// Capacity 1: a zero or unrepresentable deadline is refused before admission, so it neither
+/// connects nor takes the slot.
+fn invalid_deadline<B: Boundary>(kind: &str, new: fn(SocketAddr, usize) -> io::Result<B>) {
+    // Accepts into its backlog and never answers, so every connection stays countable.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let boundary = new(listener.local_addr().unwrap(), 1).unwrap();
+
+    for (name, budget) in [("ZERO", Duration::ZERO), ("MAX", Duration::MAX)] {
+        let (refused, elapsed) = timed(|| boundary.submit("stall e", budget).err());
+        assert_eq!(refused, Some(Refused::Deadline), "{name}");
+        let what = format!("Duration::{name} refused");
+        report(kind, "bad-deadline", &what, elapsed);
+    }
+    // The single slot is still free, and its call makes the only connection.
+    let call = boundary.submit("stall f", LONG).unwrap();
+    let (conn, _) = listener.accept().unwrap();
+    conn.set_read_timeout(Some(PROMPT)).unwrap();
+    let mut line = String::new();
+    BufReader::new(&conn).read_line(&mut line).unwrap();
+    assert_eq!(line, "stall f\n");
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().err().map(|e| e.kind()),
+        Some(io::ErrorKind::WouldBlock)
+    );
+    call.canceller().cancel();
+    assert_eq!(call.wait(), Err(Failure::Cancelled));
+    boundary.shutdown();
+}
+
 macro_rules! probes {
     ($module:ident, $new:expr) => {
         mod $module {
@@ -262,6 +292,11 @@ macro_rules! probes {
             #[test]
             fn immediate_stop_releases_the_slot() {
                 watchdog(|| immediate_stop(KIND, $new));
+            }
+
+            #[test]
+            fn invalid_deadline_is_refused() {
+                watchdog(|| invalid_deadline(KIND, $new));
             }
         }
     };
