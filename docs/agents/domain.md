@@ -1,51 +1,33 @@
 # Domain Docs
 
-How the engineering skills should consume this repo's domain documentation when exploring the codebase.
+How engineering agents read this repo's domain documentation. Single-context repo: one root glossary and one ADR folder.
 
-## Before exploring, read these
+## Before designing, read these
 
-- **`GLOSSARY.md`** at the repo root, or
-- **`GLOSSARY-MAP.md`** at the repo root if it exists: it points at one `GLOSSARY.md` per context. Read each one relevant to the topic.
-- **`docs/adr/`**: read ADRs that touch the area you're about to work in. In multi-context repos, also check `src/<context>/docs/adr/` for context-scoped decisions.
-
-If any of these files don't exist, **proceed silently**. Don't flag their absence; don't suggest creating them upfront. The `/domain-modeling` skill (reached via `/grill-with-docs` and `/improve-codebase-architecture`) creates them lazily when terms or decisions actually get resolved.
-
-## File structure
-
-Single-context repo (most repos):
-
-```
-/
-├── GLOSSARY.md
-├── docs/adr/
-│   ├── 0001-event-sourced-orders.md
-│   └── 0002-postgres-for-write-model.md
-└── src/
-```
-
-Multi-context repo (presence of `GLOSSARY-MAP.md` at the root):
-
-```
-/
-├── GLOSSARY-MAP.md
-├── docs/adr/                          ← system-wide decisions
-└── src/
-    ├── ordering/
-    │   ├── GLOSSARY.md
-    │   └── docs/adr/                  ← context-specific decisions
-    └── billing/
-        ├── GLOSSARY.md
-        └── docs/adr/
-```
+1. [`GLOSSARY.md`](../../GLOSSARY.md): the vocabulary.
+2. [`docs/adr/`](../adr/): the records that touch your area (below).
+3. [`README.md#development`](../../README.md#development): design and testing rules.
 
 ## Use the glossary's vocabulary
 
-When your output names a domain concept (in an issue title, a refactor proposal, a hypothesis, a test name), use the term as defined in `GLOSSARY.md`. Don't drift to synonyms the glossary explicitly avoids.
+Name domain concepts as `GLOSSARY.md` defines them (issue titles, proposals, hypotheses, test names). Don't drift to a synonym under `_Avoid_`. A concept the glossary lacks is either invented language (reconsider) or a gap (note it for `/domain-modeling`).
 
-If the concept you need isn't in the glossary yet, that's a signal: either you're inventing language the project doesn't use (reconsider) or there's a real gap (note it for `/domain-modeling`).
+## Which decisions bind
+
+The ADRs predate the V1 Rust plan ([#76](https://github.com/stibbons-ai/hex/issues/76)). This guide does not supersede any decision.
+
+| ADR | Reading |
+| --- | --- |
+| [0001](../adr/0001-sync-moves-documents-out-of-the-server.md) | Binding. hex-sync is local and additive: remove a source only after a byte-identical Archive copy exists; never overwrite or delete in the Archive. Its 0007 amendment is withdrawn. |
+| [0002](../adr/0002-mastra-on-bun-effect-inside-steps.md), [0003](../adr/0003-dependency-versions-only-in-the-root-catalog.md), [0004](../adr/0004-orpc-api-instead-of-mastra-routes.md) | Records of the retired TypeScript workspace's runtime, Bun catalog and API. ADR 0004 supersedes ADR 0002 in part by replacing Mastra's routes with oRPC. None are Rust requirements. |
+| [0005](../adr/0005-container-binds-all-interfaces-publish-on-loopback.md), [0008](../adr/0008-production-runs-under-compose-on-the-mac.md) | Evaluate their isolation and deployment constraints before replacing Compose; do not silently grant full user privileges. Not instructions to run a stack today. |
+| [0006](../adr/0006-production-in-a-proxmox-lxc-tofu-and-one-deploy-script.md), [0007](../adr/0007-hex-sync-pulls-the-outbox-over-ssh.md) | Superseded by 0008. |
+| [0009](../adr/0009-hex-reaches-herdr-core-over-ssh-through-a-gate.md) | Preserve the Herdr gate's fixed command set. |
 
 ## Flag ADR conflicts
 
-If your output contradicts an existing ADR, surface it explicitly rather than silently overriding:
+If your output contradicts an ADR, say so by number instead of silently overriding:
 
-> _Contradicts ADR-0007 (event-sourced orders), but worth reopening because…_
+> _Contradicts ADR-0001 (additive sync), but worth reopening because…_
+
+Record a consequential change in a new numbered ADR: rationale, trade-offs, consequences, links. Edit an existing ADR only to update its status line and link ADRs that supersede or amend it.
