@@ -68,7 +68,7 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
 - Drive public behaviour against controlled peers and isolated state; for recovery, really terminate and restart.
 - Use narrower contract tests for mixed IDs, stable vectors, validation and error mapping. No wiring assertions.
 - Multi-cause public errors: a source test per cause, plus tests over the real transport proving the same redacted public result and exactly one correct private attribution per failure.
-- From `crates/hex-sync`, run the [development check chain](crates/hex-sync/README.md#development). [CI](.github/workflows/hex-sync.yml) runs the full chain on stable Rust on macOS and Linux, plus `cargo test --locked` on Linux with the minimum supported Rust version ([`rust-version`](crates/hex-sync/Cargo.toml)).
+- From `crates/hex-sync`, run the [development check chain](crates/hex-sync/README.md#development). [CI](.github/workflows/hex-sync.yml) runs the full chain on stable Rust on macOS and Linux, plus `cargo test --locked` on Linux with the minimum supported Rust version ([`rust-version`](crates/hex-sync/Cargo.toml)). Trusted work also runs Linux checks on a self-hosted runner ([N5 Linux CI](.github/n5/README.md)).
 
 ### Licences
 
