@@ -77,6 +77,7 @@ hex is MIT ([LICENSE](LICENSE)); dependency licences are in [THIRD_PARTY_NOTICES
 ## More
 
 - [eval/README.md](eval/README.md): the public synthetic eval fixtures (data only, no runnable eval).
+- [spikes/81-intake-recovery](spikes/81-intake-recovery/FINDINGS.md): spike #81, recovering a partial Intake fan-out with Durare and Restate (an experiment, not part of V1).
 - [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES): dependency licences.
 - The retired TypeScript workspace (server, Intake, chat channels, evals) is kept in the signed
   tag [`archive/typescript-v1`](https://github.com/stibbons-ai/hex/tree/archive/typescript-v1)

@@ -1,0 +1,11 @@
+[package]
+name = "peer"
+description = "Controlled consumer peer and its client adapter for spike #81"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+application = { path = "../application" }

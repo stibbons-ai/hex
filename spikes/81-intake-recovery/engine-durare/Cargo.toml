@@ -1,0 +1,19 @@
+[package]
+name = "engine-durare"
+description = "Spike #81 adapter: the Intake fan-out on embedded Durare with SQLite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "intake-durare"
+path = "src/main.rs"
+
+[dependencies]
+application = { path = "../application" }
+peer = { path = "../peer" }
+durare = { version = "0.5.0", default-features = false, features = ["sqlite"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.2", features = ["rt-multi-thread"] }

@@ -3,7 +3,9 @@ hex third-party notices
 
 hex is MIT licensed (see LICENSE). Its only runnable production code is the
 Rust crate crates/hex-sync; spikes/composition is a non-production experiment
-(#79). Dependencies keep their own licences.
+(#79). Dependencies keep their own licences. The experiment in
+spikes/81-intake-recovery (#81) has its own lockfile and its own notices in
+spikes/81-intake-recovery/THIRD_PARTY_NOTICES.
 
 The first list below holds every external package in crates/hex-sync/Cargo.lock
 as resolved by
