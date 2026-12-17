@@ -193,6 +193,10 @@ fn deadline<B: Boundary>(kind: &str, new: fn(SocketAddr, usize) -> io::Result<B>
     });
     assert_eq!(outcome, Err(Failure::Timeout));
     assert!(elapsed >= budget, "timed out early: {elapsed:?}");
+    assert!(
+        elapsed < budget + DEADLINE_MARGIN,
+        "deadline overrun: {elapsed:?}"
+    );
     report(kind, "deadline", "stall t, 300 ms budget", elapsed);
     peer.expect(vec![stalled("t"), closed("t")]);
     drop(held);
@@ -220,7 +224,7 @@ fn trickle_deadline<B: Boundary>(kind: &str, new: fn(SocketAddr, usize) -> io::R
     assert_eq!(outcome, Err(Failure::Timeout));
     assert!(elapsed >= budget, "timed out early: {elapsed:?}");
     assert!(
-        elapsed < budget + TRICKLE_MARGIN,
+        elapsed < budget + DEADLINE_MARGIN,
         "deadline overrun: {elapsed:?}"
     );
     report(kind, "trickle", "trickle k, 300 ms budget", elapsed);
@@ -243,8 +247,9 @@ fn trickle_deadline<B: Boundary>(kind: &str, new: fn(SocketAddr, usize) -> io::R
     boundary.shutdown();
 }
 
-/// Slack over the budget for scheduling and timer granularity; a per-read timeout overruns it.
-const TRICKLE_MARGIN: Duration = Duration::from_millis(500);
+/// Slack over the budget for scheduling and timer granularity; a late or per-read timeout
+/// overruns it.
+const DEADLINE_MARGIN: Duration = Duration::from_millis(500);
 
 /// Capacity 1: cancelling a stalled call ends it well before its deadline, closes its socket
 /// and frees the slot.

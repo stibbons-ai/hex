@@ -51,8 +51,8 @@ closes the connection. Tests synchronize on those peer events, never on sleeps.
    submit is refused immediately with `Refused::Busy`. `shutdown` ends both held calls: they
    report `Shutdown` and the peer observes both connections closed. That the threads were
    joined is pinned by unit tests below.
-2. **Deadline** (capacity 1): `stall t` with a 300 ms budget ends with `Timeout`, never before
-   300 ms; the peer observes the close while the caller still holds a `Canceller` (so the close
+2. **Deadline** (capacity 1): `stall t` with a 300 ms budget ends with `Timeout` in
+   [300 ms, 800 ms); the peer observes the close while the caller still holds a `Canceller` (so the close
    comes from the boundary, not from dropping the call's last handle), and the single slot
    serves `ok u`.
 3. **Cancellation** (capacity 1): `stall x` with a 60 s budget; while held the slot is full
@@ -121,6 +121,7 @@ harness):
 | B: `std::mem::forget(runtime)` after `block_on` | `shutdown_joins_the_runtime_thread` | watchdog, 10.01 s |
 | A: `finish` keeps `state.socket` | `sync_workers::deadline_releases_the_slot` | "peer event" (no close while a `Canceller` is held), 5.31 s |
 | A: read timeout set once before the read loop, not recomputed per read | `sync_workers::trickle_times_out_at_the_deadline` | `Ok("....................")` instead of `Timeout`, 2.04 s |
+| A: socket read timeout `remaining()? + 2 s` | `sync_workers::deadline_releases_the_slot` | "deadline overrun: 2.301746875s" (`tests/boundary.rs:196`), 2.30 s |
 
 Not pinned:
 
