@@ -284,7 +284,8 @@ test("workflows read one enable variable and keep the stale guard", () => {
   const stale = workflow("self-hosted-linux.yml").match(/^  stale:\n((?:    .*\n|\n)*)/m)?.[1];
   assert.ok(stale, "stale job missing");
   assert.match(stale, /^    needs: \[gate, linux\]$/m);
-  assert.match(stale, /^    if: .*needs\.gate\.outputs\.attempt != github\.run_attempt/m);
+  // always() is load-bearing: linux is skipped on a stale partial re-run, which would otherwise skip stale too.
+  assert.match(stale, /^    if: always\(\) && needs\.gate\.outputs\.run == 'true' && needs\.gate\.outputs\.attempt != github\.run_attempt$/m);
 });
 
 test("a malformed commit id fails closed", async () => {
