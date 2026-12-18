@@ -68,7 +68,7 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
 - Drive public behaviour against controlled peers and isolated state; for recovery, really terminate and restart.
 - Use narrower contract tests for mixed IDs, stable vectors, validation and error mapping. No wiring assertions.
 - Multi-cause public errors: a source test per cause, plus tests over the real transport proving the same redacted public result and exactly one correct private attribution per failure.
-- From `crates/hex-sync`, run the [development check chain](crates/hex-sync/README.md#development). [CI](.github/workflows/hex-sync.yml) runs the full chain on stable Rust on macOS and Linux, plus `cargo test --locked` on Linux with the minimum supported Rust version ([`rust-version`](crates/hex-sync/Cargo.toml)).
+- From `crates/hex-sync`, run the [development check chain](crates/hex-sync/README.md#development). [CI](.github/workflows/hex-sync.yml) runs the full chain on stable Rust on macOS and Linux, plus `cargo test --locked` on Linux with the minimum supported Rust version ([`rust-version`](crates/hex-sync/Cargo.toml)). With `SELF_HOSTED_LINUX_ENABLED` on, main pushes run the Linux and MSRV checks on a self-hosted runner instead; trusted PRs run them there in addition ([Self-hosted Linux CI](.github/self-hosted-linux/README.md)).
 
 ### Licences
 
@@ -77,6 +77,8 @@ hex is MIT ([LICENSE](LICENSE)); dependency licences are in [THIRD_PARTY_NOTICES
 ## More
 
 - [eval/README.md](eval/README.md): the public synthetic eval fixtures (data only, no runnable eval).
+- [spikes/async-boundary](spikes/async-boundary/README.md): the #80 spike on isolating async I/O
+  from synchronous Rust (experiment and findings, not part of V1).
 - [spikes/81-intake-recovery](spikes/81-intake-recovery/FINDINGS.md): spike #81, recovering a partial Intake fan-out with Durare and Restate (an experiment, not part of V1).
 - [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES): dependency licences.
 - The retired TypeScript workspace (server, Intake, chat channels, evals) is kept in the signed
