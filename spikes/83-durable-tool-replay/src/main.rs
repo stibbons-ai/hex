@@ -52,6 +52,15 @@ fn run() -> Result<(), String> {
         let value = args.next().ok_or(format!("{flag} needs a value"))?;
         flags.insert(flag, value);
     }
+    // Checked before any side effect: a mistyped flag (`--hlat`) must not run without it.
+    let known: &[&str] = match command.as_str() {
+        "seed" => &["--db", "--run", "--work"],
+        "worker" => &["--listen", "--db", "--model-url", "--halt"],
+        other => return Err(format!("unknown command {other}")),
+    };
+    if let Some(unknown) = flags.keys().find(|f| !known.contains(&f.as_str())) {
+        return Err(format!("unknown flag {unknown} for {command}"));
+    }
     let flag = |name: &str| {
         flags
             .get(name)
@@ -88,7 +97,7 @@ fn run() -> Result<(), String> {
                 .map_err(|e| e.to_string())?
                 .block_on(serve(&listen, deps))
         }
-        other => Err(format!("unknown command {other}")),
+        _ => unreachable!("command checked above"),
     }
 }
 

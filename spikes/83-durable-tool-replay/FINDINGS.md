@@ -35,9 +35,9 @@ no timing is guessed.
 
 ## Results
 
-Three passing runs of the suite in a row at commit `e6c146db` (`--test-threads=1`, about 14 s
-each); after the round-1 fixes the crash suite, now with the workflow-key refusal, passed in
-16.4 s. The model peer and the SQLite file sit outside the killed processes and are read directly.
+Three passing runs in a row of `tests/crash.rs` (`--test-threads=1`; three crash cuts, the
+workflow-key refusal and the reused call id; 19 to 21 s each). The model peer and the SQLite
+file sit outside the killed processes and are read directly.
 
 | Cut (test) | At the kill | After restart |
 | --- | --- | --- |
@@ -99,12 +99,21 @@ not run again at all.
 Scope and limits of the property:
 
 - One explicit request means one provider call id in one recorded assistant turn. A model
-  that asks twice in different turns creates two operation identities and two retries, by design.
+  that asks twice in different turns, with distinct call ids, creates two operation identities
+  and two retries, by design. A later turn that reuses a recorded call id gets no retry (next
+  point).
 - The identity assumes provider call ids are unique within a Conversation. Anthropic's are;
-  OpenAI-compatible or local providers may emit per-turn ids such as `call_0`. The owner
-  refuses an identity reused for another Run (tool fails with "already retried", nothing
-  created, call logged) instead of reporting a retry it did not make, but a reused id still
-  loses that second request (`tests/owner.rs`).
+  OpenAI-compatible or local providers may emit per-turn ids such as `call_0`. #82's model
+  adapter refuses a turn whose `tool_use` reuses a call id from an earlier turn as
+  `Permanent(InvalidOutput)`, before the turn is recorded or any tool runs; this adapter makes
+  that a terminal failure of the whole Conversation. No second turn is accepted and the owner
+  gets no second call (`a_call_id_reused_in_the_next_turn_fails_the_conversation`). With such a
+  provider, every Conversation that makes a second tool call fails, so V1 needs a call identity
+  that does not rely on provider ids, or must restrict providers. The owner's own refusal of an
+  identity reused for another Run (tool fails with "already retried", nothing created, call
+  logged; `tests/owner.rs`) is an independent second guard for an adapter without that check;
+  through this adapter it is unreachable. Ids empty or repeated within one turn are #82's
+  refusal (Rig gives them a local id), not tested here.
 - The owner must be hex's own transactional store. An effect without dedup by operation
   identity (SMTP, a remote API without idempotency keys) repeats across the gap.
 - The model turn is safe only once it is journaled. A crash after the provider answered and
@@ -123,10 +132,10 @@ mutating effect, deduplicating by operation identity.
 
 | Layer | Runs on | Async? |
 | --- | --- | --- |
-| Application: loop, `retry_workflow`, IDs | one OS thread per running Conversation invocation | no |
+| Application: loop, IDs | one OS thread per running Conversation invocation | no |
 | Restate handler, endpoint | the worker's multi-threaded Tokio runtime | yes, only in `src/main.rs` |
 | Rig model call | one OS thread per call, running Rig's own current-thread runtime | inside the adapter only |
-| SQLite control store | Tokio's blocking pool (`spawn_blocking`) | no |
+| `retry_workflow` tool and its SQLite control store | Tokio's blocking pool (`spawn_blocking`) | no |
 
 No engine context, macro or Tokio type reaches `src/application.rs`; its only engine-facing
 contract is the two #82 ports. The bridge between the synchronous loop and the async handler is
@@ -136,16 +145,15 @@ crate boundary: the single crate also links Restate, Rig and SQLite. V1 would sp
 
 ### Costs
 
-Measured here at commit `e6c146db` (one sample each, release build, Darwin arm64; the round-1
-fixes since add only a guard branch and tests):
+Measured on 2026-12-18 with the versions above (one sample each, release build, Darwin arm64):
 
 | | Value |
 | --- | --- |
-| `conversation-restate` release binary | 12,963,952 bytes |
-| Idle worker RSS, 10 s after `READY`, no Conversation | 14,336 KiB |
+| `conversation-restate` release binary | 12,964,128 bytes |
+| Idle worker RSS, 10 s after `READY`, no Conversation | 14,304 KiB |
 | Locked external packages | 303 (137 are the same versions as `spikes/rig-loop`) |
 | Journal per Conversation with one tool call | 8 entries; the model entries hold the full Rig turn, thinking signature included |
-| One crash test (server start, kill, restart, answer) | about 4.7 s wall time |
+| One crash test (server start, kill, restart, answer) | about 4 to 5 s wall time (suite of 5 above: 19 to 21 s) |
 
 From #81 (not remeasured): `restate-server` 241,739,040 bytes and 168,720 KiB idle RSS, a
 second supervised stateful service with three unauthenticated loopback APIs, telemetry on by
@@ -193,18 +201,28 @@ conditions below.
   silently replays thinking as plain text, so the model must stay fixed for an in-flight Conversation.
 - **Threads**: one loop thread per running invocation, plus one per model call. Concurrency is
   bounded by Restate's concurrent invocations, not by an adapter pool as #80 recommends.
-- **Retries**: `ctx.run` retries a retryable model or tool failure up to 5 times (100 ms to 1 s),
+- **Retries**: `ctx.run` stops retrying a retryable model or tool failure after 5 attempts, the
+  first included (backoff 100 ms to 1 s; the SDK notes actual attempts may exceed the limit),
   then the workflow fails terminally. The tuning is arbitrary.
+- **Store errors**: every rusqlite error becomes the unit `ControlUnavailable` and its cause is
+  dropped. A permanent fault (schema, corrupt file) is retried like an outage, then fails with
+  only "tool infrastructure failure in retry_workflow". V1 needs typed store errors (#76).
+- **IDs for V1** (input to #85; unchanged here): this spike's `prefixed_id!` differs from #81's
+  `uuid_id!` (a unit `InvalidId` where #81 has the typed `IdError`, and `uuid(&self)` where #81
+  takes `self`), and the workflow key is the formatted `cnv_…` ID where #81 keys by the bare
+  UUID.
 - **Not covered**: power loss or OS crash; concurrent workers; a crash inside the model call
   before its ack; Restate pausing after its retry budget; workflow versioning with in-flight
   Conversations; real providers; authorization; several tools or turns. One machine, three
   passes plus development runs.
 - **Untested branches**: the loop finishing with an error (`Finished(Err)`) or without an
-  answer; a permanent or retryable model error, or a dead model or tool thread; an
-  unreachable control store (`ControlUnavailable`); an unknown tool name or invalid `run_id`;
-  an invalid `--run` or `--halt` value. Tested guards: unknown, non-failed and reused-operation
-  targets (`tests/owner.rs`), a Conversation ID other than the workflow key (`tests/crash.rs`),
-  a flag without value (`tests/cli.rs`).
+  answer; a retryable model error, or a dead model or tool thread; the engine's handling of an
+  unreachable control store (retried, then terminal); an invalid `--run` or `--halt` value.
+  Tested guards: unknown, non-failed and reused-operation targets, an unknown tool name, an
+  absent or malformed `run_id`, and an unopenable store as an infrastructure failure
+  (`tests/owner.rs`); a Conversation ID other than the workflow key and a call id reused in a
+  later turn, a permanent model error (`tests/crash.rs`); a flag without value, an unknown or
+  other command's flag (`tests/cli.rs`).
 
 No ADR is contradicted by this spike. Adopting Restate would need the decisions #81 lists
 against ADRs 0005 and 0008.

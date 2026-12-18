@@ -37,7 +37,8 @@ pub struct SqliteRuns {
 
 fn open(path: &Path) -> rusqlite::Result<Connection> {
     let db = Connection::open(path)?;
-    // FULL: a commit survives a process kill and power loss once `retry` returns.
+    // FULL: a commit survives a process kill once `retry` returns. Not power loss: without
+    // `PRAGMA fullfsync`, macOS `fsync` leaves the drive cache unflushed.
     db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
     db.execute_batch(SCHEMA)?;
     Ok(db)

@@ -288,6 +288,52 @@ fn a_conversation_id_other_than_the_workflow_key_is_refused() {
     );
 }
 
+/// A provider that reuses a recorded call id in a later turn (per-turn ids such as `call_0`):
+/// #82's model adapter refuses the turn as `Permanent(InvalidOutput)` before it is recorded,
+/// so the Conversation fails terminally and the owner sees no second call.
+#[test]
+fn a_call_id_reused_in_the_next_turn_fails_the_conversation() {
+    let dir = scratch("reused-call-id");
+    let db = dir.join("control.db");
+    seed(&db);
+    let peer = ModelPeer::start(|_: &Value| {
+        json!({
+            "content": [
+                {"type": "tool_use", "id": CALL_ID, "name": "retry_workflow", "input": {"run_id": FAILED}}
+            ],
+            "stop_reason": "tool_use"
+        })
+    });
+    let mut server = Server::new(&dir);
+    server.start();
+    let port = free_port();
+    let _worker = worker(&dir, 1, port, &db, &peer, None);
+    server.register(port);
+    server.start_conversation(
+        CONVERSATION,
+        &json!({"id": CONVERSATION, "prompt": format!("Please retry {FAILED}.")}),
+    );
+    let outcome = eventually("Conversation outcome", Duration::from_secs(60), || {
+        server.output(CONVERSATION)
+    });
+    let seen = observe(&peer, &db);
+    record(&dir, "reused call id", &seen);
+    assert_eq!(
+        outcome,
+        Err("permanent model failure: InvalidOutput".into()),
+        "engine: terminal invalid output"
+    );
+    let turns: Vec<usize> = seen.requests.iter().map(assistant_turns).collect();
+    assert_eq!(turns, [0, 1], "engine: the refused turn was re-asked");
+    assert_eq!(
+        (seen.calls.len(), seen.runs.len()),
+        (1, 2),
+        "engine: a second owner call or retry Run: {:?} {:?}",
+        seen.calls,
+        seen.runs
+    );
+}
+
 #[test]
 fn kill_before_the_effect_runs_the_tool_once() {
     let (at_kill, recovered, answer) = crash_at(Halt::BeforeEffect);

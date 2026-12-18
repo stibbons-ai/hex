@@ -7,9 +7,9 @@ use durable_tool_replay::application::{
     ConversationId, OperationId, RetryRun, RetryWorkflowTool, RunId,
 };
 use durable_tool_replay::run_store::{CallRow, SqliteRuns, snapshot};
-use rig_loop::agent::ToolRunner;
+use rig_loop::agent::{ToolInfraError, ToolRunner};
 use rig_loop::transcript::{ToolCall, ToolOutcome};
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 fn conversation() -> ConversationId {
@@ -43,6 +43,7 @@ fn call(store: &SqliteRuns, call_id: &str, run: RunId) -> ToolOutcome {
     .expect("owner reachable")
 }
 
+/// Model output the tool cannot act on fails back to the model without reaching the owner.
 #[test]
 fn an_operation_reused_for_another_run_is_refused() {
     let (path, store) = fresh_store("reuse");
