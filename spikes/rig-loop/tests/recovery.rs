@@ -3,6 +3,7 @@
 
 mod support;
 
+use rig_core::message::{AssistantContent, Reasoning};
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::process::ExitStatusExt;
@@ -420,6 +421,13 @@ fn after_first_turn(peer: &Peer) -> tempfile::TempDir {
     dir
 }
 
+fn insert_opaque(turn: &mut Value, item: Value) {
+    turn["continuation"]["data"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, json!({"type": "opaque", "replay": true, "item": item}));
+}
+
 fn edit_first_turn(dir: &Path, edit: impl FnOnce(&mut Value)) {
     let mut state = state(dir);
     edit(&mut state[1]);
@@ -429,7 +437,7 @@ fn edit_first_turn(dir: &Path, edit: impl FnOnce(&mut Value)) {
 #[test]
 fn continuation_disagreeing_with_neutral_fields_is_refused_before_any_effect() {
     type Tamper = fn(&mut Value);
-    let tampers: [(&str, Tamper); 15] = [
+    let tampers: [(&str, Tamper); 20] = [
         // A different valid tool: the loop would run it, the replay name the other.
         ("name", |turn| {
             turn["tool_calls"][0]["name"] = json!("record_note")
@@ -490,6 +498,24 @@ fn continuation_disagreeing_with_neutral_fields_is_refused_before_any_effect() {
         ("reasoning_text_edited", |turn| {
             turn["continuation"]["data"]["content"][0]["text"] = json!("INJECTED")
         }),
+        // Rig sends either item kind as stored, so each must match the flag.
+        ("reasoning_as_redacted", |turn| {
+            turn["continuation"]["data"]["content"][0]["native"]["item"] =
+                json!({"type": "redacted_thinking", "data": "X"})
+        }),
+        // A current fingerprint keeps Rig sending the signed item, so only the
+        // kind check can refuse it.
+        ("redacted_as_reasoning", |turn| {
+            let redacted = Reasoning {
+                redacted: true,
+                ..Reasoning::default()
+            };
+            let reasoning = &mut turn["continuation"]["data"]["content"][0];
+            reasoning["redacted"] = json!(true);
+            reasoning["text"] = json!("");
+            reasoning["native"]["fingerprint"] =
+                json!(AssistantContent::Reasoning(redacted).fingerprint());
+        }),
         ("reasoning_native_removed", |turn| {
             turn["continuation"]["data"]["content"][0]
                 .as_object_mut()
@@ -497,13 +523,25 @@ fn continuation_disagreeing_with_neutral_fields_is_refused_before_any_effect() {
                 .remove("native");
         }),
         ("opaque_text", |turn| {
-            turn["continuation"]["data"]["content"]
-                .as_array_mut()
-                .unwrap()
-                .insert(
-                    1,
-                    json!({"type": "opaque", "replay": true, "item": {"type": "text", "text": "INJECTED"}}),
-                )
+            insert_opaque(turn, json!({"type": "text", "text": "INJECTED"}))
+        }),
+        ("opaque_tool_use", |turn| {
+            insert_opaque(
+                turn,
+                json!({"type": "tool_use", "id": "toolu_9", "name": "lookup", "input": {"key": "beta"}}),
+            )
+        }),
+        ("opaque_thinking", |turn| {
+            insert_opaque(
+                turn,
+                json!({"type": "thinking", "thinking": "INJECTED", "signature": "sig-forged"}),
+            )
+        }),
+        ("opaque_redacted_thinking", |turn| {
+            insert_opaque(
+                turn,
+                json!({"type": "redacted_thinking", "data": "INJECTED"}),
+            )
         }),
     ];
     for (field, tamper) in tampers {
