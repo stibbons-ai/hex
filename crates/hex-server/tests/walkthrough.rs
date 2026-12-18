@@ -47,7 +47,7 @@ impl Home {
         fs::create_dir(dir.path().join("run")).unwrap();
         fs::set_permissions(dir.path().join("run"), fs::Permissions::from_mode(0o700)).unwrap();
         let home = Self { dir };
-        home.write_config(&format!("socket = \"{}\"\n", home.socket().display()));
+        home.write_config(format!("socket = \"{}\"\n", home.socket().display()));
         home
     }
 
@@ -63,7 +63,7 @@ impl Home {
         self.dir.path().join("hex.toml")
     }
 
-    fn write_config(&self, text: &str) {
+    fn write_config(&self, text: impl AsRef<[u8]>) {
         fs::write(self.config(), text).unwrap();
     }
 
@@ -213,6 +213,69 @@ fn status_round_trip_shutdown_and_restart() {
     server.signal(libc::SIGINT);
     assert!(server.wait().status.success());
     assert!(!home.socket().exists() && !home.marker().exists());
+}
+
+/// Peer bytes never reach the service's diagnostics, and the 2 s request deadline is total,
+/// not per read: a client trickling a byte every 0.5 s is dropped and cannot delay shutdown.
+#[test]
+fn peer_content_is_never_logged_and_tricklers_are_bounded() {
+    let home = Home::new();
+    let server = home.start();
+
+    let trickler = UnixStream::connect(home.socket()).unwrap();
+    let connected = Instant::now();
+    let mut writer = trickler.try_clone().unwrap();
+    let writing = thread::spawn(move || {
+        // Never a newline; keeps going well past every bound unless the service hangs up.
+        for &byte in SECRET.as_bytes().iter().cycle().take(30) {
+            if writer.write_all(&[byte]).is_err() {
+                return;
+            }
+            sleep(Duration::from_millis(500));
+        }
+    });
+
+    // Connections are accepted in order, so these replies prove the trickler was accepted.
+    assert_eq!(
+        exchange(&home.socket(), format!("{SECRET}\n").as_bytes()),
+        "error unknown-request\n"
+    );
+    let too_long = format!("{SECRET}{}\n", "x".repeat(100));
+    assert_eq!(
+        exchange(&home.socket(), too_long.as_bytes()),
+        "error request-too-long\n"
+    );
+
+    // Shut down while the trickler is mid-request.
+    sleep(Duration::from_millis(600));
+    let signalled = Instant::now();
+    server.signal(libc::SIGTERM);
+
+    let mut reader = trickler;
+    reader
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut rest = Vec::new();
+    reader
+        .read_to_end(&mut rest)
+        .expect("service kept the trickling connection open");
+    assert!(rest.is_empty(), "{rest:?}");
+    let closed = connected.elapsed();
+    assert!(closed < Duration::from_secs(3), "closed after {closed:?}");
+
+    let out = server.wait();
+    let stopped = signalled.elapsed();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stopped < Duration::from_secs(5),
+        "stopped after {stopped:?}"
+    );
+    writing.join().unwrap();
+
+    let log = text(&out.stderr);
+    assert!(log.contains("no complete request within"), "{log}");
+    assert!(!log.contains(SECRET), "leaked: {log}");
+    assert!(!text(&out.stdout).contains(SECRET), "{out:?}");
 }
 
 #[test]
@@ -398,6 +461,32 @@ fn invalid_configuration_fails_before_serving_without_leaking_it() {
         assert!(!socket.exists());
     }
 
+    // Size is checked before UTF-8: a valid `é` cut at the 65537-byte read limit is too large.
+    let mut header = format!("socket = \"{}\"\n# {SECRET} ", socket.display());
+    let max = 64 * 1024;
+    if header.len() % 2 == 1 {
+        header.push(' ');
+    }
+    let split = format!("{header}{}\n", "é".repeat(max / 2));
+    assert!(!split.is_char_boundary(max + 1));
+    for (config, cause) in [
+        (split.into_bytes(), "larger than 65536 bytes"),
+        ([header.as_bytes(), b"\xff\n"].concat(), "not valid UTF-8"),
+    ] {
+        home.write_config(&config);
+        let err = home.run_failing();
+        assert!(err.contains(cause), "{err}");
+        assert!(!err.contains(SECRET), "leaked: {err}");
+        assert!(!socket.exists());
+    }
+
+    let full = format!("{header}{}\n", "x".repeat(max - header.len() - 1));
+    assert_eq!(full.len(), max);
+    home.write_config(&full);
+    let server = home.start();
+    server.signal(libc::SIGTERM);
+    assert!(server.wait().status.success());
+
     fs::remove_file(home.config()).unwrap();
     let err = home.run_failing();
     assert!(err.contains("cannot read: entity not found"), "{err}");
@@ -449,7 +538,7 @@ fn another_account_is_denied() {
         .unwrap();
     assert!(made.success());
     assert_eq!(fs::metadata(&foreign).unwrap().uid(), 0);
-    home.write_config(&format!(
+    home.write_config(format!(
         "socket = \"{}\"\n",
         foreign.join("hex.sock").display()
     ));
@@ -457,7 +546,7 @@ fn another_account_is_denied() {
     assert!(err.contains("owned by the service's user"), "{err}");
     // The test's own directory, so it can remove the empty root-owned one.
     fs::remove_dir(&foreign).unwrap();
-    home.write_config(&format!("socket = \"{}\"\n", home.socket().display()));
+    home.write_config(format!("socket = \"{}\"\n", home.socket().display()));
 
     let server = home.start();
 

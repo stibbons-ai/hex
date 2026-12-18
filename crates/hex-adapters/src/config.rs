@@ -50,14 +50,22 @@ impl std::error::Error for ConfigError {}
 
 /// Reads and validates the settings file at `path`.
 pub fn load(path: &Path) -> Result<Settings, ConfigError> {
-    let mut text = String::new();
-    File::open(path)
-        .and_then(|file| file.take(MAX_LEN + 1).read_to_string(&mut text))
+    let file = File::open(path).map_err(|e| ConfigError::Read(e.kind()))?;
+    parse(&read_limited(file)?)
+}
+
+/// Reads at most [`MAX_LEN`] + 1 bytes; size is checked before UTF-8, so a cut inside a
+/// multibyte character still reports [`ConfigError::TooLarge`].
+fn read_limited(reader: impl Read) -> Result<String, ConfigError> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_LEN + 1)
+        .read_to_end(&mut bytes)
         .map_err(|e| ConfigError::Read(e.kind()))?;
-    if text.len() as u64 > MAX_LEN {
+    if bytes.len() as u64 > MAX_LEN {
         return Err(ConfigError::TooLarge);
     }
-    parse(&text)
+    String::from_utf8(bytes).map_err(|_| ConfigError::Read(io::ErrorKind::InvalidData))
 }
 
 /// Validates settings text.
@@ -87,6 +95,27 @@ mod tests {
 
     fn err(text: &str) -> ConfigError {
         parse(text).unwrap_err()
+    }
+
+    #[test]
+    fn reads_are_capped_and_size_is_checked_before_utf8() {
+        let max = MAX_LEN as usize;
+        assert_eq!(read_limited(&vec![b'#'; max][..]).unwrap().len(), max);
+
+        let big = vec![b'#'; 4 * max];
+        let mut unread = &big[..];
+        assert_eq!(read_limited(&mut unread), Err(ConfigError::TooLarge));
+        assert_eq!(big.len() - unread.len(), max + 1, "bytes read");
+
+        // Valid UTF-8 whose two-byte `é` straddles the cut after MAX_LEN + 1 bytes.
+        let split = format!("##{}\n", "é".repeat(max / 2));
+        assert!(!split.is_char_boundary(max + 1));
+        assert_eq!(read_limited(split.as_bytes()), Err(ConfigError::TooLarge));
+
+        let invalid = read_limited(&b"# \xff\n"[..]).unwrap_err();
+        assert_eq!(invalid, ConfigError::Read(io::ErrorKind::InvalidData));
+        assert_eq!(invalid.to_string(), "not valid UTF-8");
+        assert_eq!(ConfigError::TooLarge.to_string(), "larger than 65536 bytes");
     }
 
     #[test]
