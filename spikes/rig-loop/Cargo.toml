@@ -1,0 +1,17 @@
+[package]
+name = "rig-loop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+description = "Spike #82: Rig as a model client inside an application-owned, checkpointed agent loop"
+publish = false
+
+[dependencies]
+base64 = "0.23.1"
+rig-core = { version = "=0.47.2", default-features = false, features = ["reqwest"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.2", features = ["rt", "time"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

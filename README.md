@@ -46,7 +46,7 @@ Scheduling, the log format, exit codes and limits: [crates/hex-sync/README.md](c
 
 ## Development
 
-Design and testing rules for humans and agents. [#76](https://github.com/stibbons-ai/hex/issues/76) is the authority for V1 (planned, not a runnable workspace); only `crates/hex-sync` exists today. It uses Rust edition 2024. [`spikes/`](spikes/composition/README.md) holds non-production experiments. Before designing, read the list in [docs/agents/domain.md](docs/agents/domain.md#before-designing-read-these).
+Design and testing rules for humans and agents. [#76](https://github.com/stibbons-ai/hex/issues/76) is the authority for V1 (planned, not a runnable workspace); `crates/hex-sync` is the only production crate. It uses Rust edition 2024. [`spikes/`](spikes/composition/README.md) holds non-production experiments, including the standalone Rust 2024 binary [`spikes/rig-loop`](spikes/rig-loop/README.md) for [#82](https://github.com/stibbons-ai/hex/issues/82). Before designing, read the list in [docs/agents/domain.md](docs/agents/domain.md#before-designing-read-these).
 
 ### Design
 
@@ -80,6 +80,7 @@ hex is MIT ([LICENSE](LICENSE)); dependency licences are in [THIRD_PARTY_NOTICES
 - [spikes/async-boundary](spikes/async-boundary/README.md): the #80 spike on isolating async I/O
   from synchronous Rust (experiment and findings, not part of V1).
 - [spikes/81-intake-recovery](spikes/81-intake-recovery/FINDINGS.md): spike #81, recovering a partial Intake fan-out with Durare and Restate (an experiment, not part of V1).
+- [spikes/rig-loop/README.md](spikes/rig-loop/README.md): the Rig model-client spike (#82): commands, observations, fit and limits.
 - [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES): dependency licences.
 - The retired TypeScript workspace (server, Intake, chat channels, evals) is kept in the signed
   tag [`archive/typescript-v1`](https://github.com/stibbons-ai/hex/tree/archive/typescript-v1)
