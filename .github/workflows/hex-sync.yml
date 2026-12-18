@@ -8,18 +8,20 @@ on:
 permissions:
   contents: read
 
+# With a SELF_HOSTED_*_ENABLED switch on, self-hosted.yml checks that platform instead for main
+# pushes and same-repository pull requests into main; forks stay hosted
+# (.github/self-hosted/README.md). Skipped jobs still report their required check names.
 jobs:
-  check:
-    strategy:
-      fail-fast: false
-      matrix:
-        # With self-hosted Linux on (.github/self-hosted-linux/README.md), main pushes check Linux in self-hosted-linux.yml instead.
-        os: ${{ fromJSON(github.event_name == 'push' && vars.SELF_HOSTED_LINUX_ENABLED == 'true' && '["macos-latest"]' || '["ubuntu-latest","macos-latest"]') }}
-    runs-on: ${{ matrix.os }}
+  check-linux:
+    name: check (ubuntu-latest)
+    if: >-
+      vars.SELF_HOSTED_LINUX_ENABLED != 'true' || github.event_name == 'pull_request' &&
+      (github.event.pull_request.head.repo.full_name != github.repository || github.base_ref != 'main')
+    runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: crates/hex-sync
-    steps:
+    steps: &check
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -28,27 +30,40 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
 
+  check-macos:
+    name: check (macos-latest)
+    if: >-
+      vars.SELF_HOSTED_MACOS_ENABLED != 'true' || github.event_name == 'pull_request' &&
+      (github.event.pull_request.head.repo.full_name != github.repository || github.base_ref != 'main')
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: crates/hex-sync
+    steps: *check
+
   msrv:
-    if: github.event_name != 'push' || vars.SELF_HOSTED_LINUX_ENABLED != 'true'
+    if: >-
+      vars.SELF_HOSTED_LINUX_ENABLED != 'true' || github.event_name == 'pull_request' &&
+      (github.event.pull_request.head.repo.full_name != github.repository || github.base_ref != 'main')
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: crates/hex-sync
     steps:
       - uses: actions/checkout@v4
-      # Keep in step with `rust-version` in Cargo.toml and the "Check hex-sync" step in self-hosted-linux.yml.
+      # Keep in step with `rust-version` in Cargo.toml and the "Check hex-sync" step in self-hosted.yml.
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
       - run: cargo test --locked
 
-  self-hosted-linux-gate:
+  self-hosted-gate:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           sparse-checkout: |
-            .github/self-hosted-linux
+            .github/self-hosted
             .github/workflows
-      - run: node --test .github/self-hosted-linux/gate.test.mjs
+      - run: node --test .github/self-hosted/gate.test.mjs
