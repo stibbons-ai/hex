@@ -64,13 +64,18 @@ rely on TLS and rustup manifest hashes, not an independent signature check.
 ## Operator rollout
 
 1. Merge with both switches unset: `gate` is skipped and every hosted check runs.
-2. Point the runner group's allowed workflows at
+2. GitHub's default event policy blocks `pull_request_target` in public repositories: every
+   PR run of this workflow then ends in `startup_failure` with no jobs. Allow the event for
+   `stibbons-ai/hex` only. Point the runner group's allowed workflows at
    `stibbons-ai/hex/.github/workflows/self-hosted.yml@refs/heads/main`, allow public
    repositories and public jobs, and make each runner controller provision for this workflow's
    `push` and `pull_request_target` runs of its job (`linux` or `macos`).
 3. Add `gate`, `linux`, `macos` and `stale` to the `main` ruleset's required checks, keeping
-   `check (ubuntu-latest)`, `check (macos-latest)` and `msrv`. Confirm on a PR with both
-   switches off that all seven report success.
+   `check (ubuntu-latest)`, `check (macos-latest)` and `msrv`, and require branches to be up
+   to date before merging: self-hosted jobs build the PR head, not GitHub's merge commit.
+   Confirm on a PR with both switches off that all seven report success. Never set a switch
+   before both: with only the hosted checks required, a self-hosted run that never starts
+   leaves every required check green.
 4. Verify the group restriction and disposable VM policy before setting one switch to `true`.
    Open a writer PR with a harmless comment change in `gate.mjs` and exercise each allowlisted
    App as PR author and updater. Save the run links. Confirm the platform's hosted checks are
@@ -114,6 +119,8 @@ controller alone leaves its jobs queued and PRs without a result for that platfo
   event is processed can leave that commit without a result for its platform, and both
   workflows then pass. Toggle only with no open trusted PR runs in flight, and re-run both
   workflows on open PRs afterwards.
+- A PR retargeted to `main` gets no new run (`edited` is not handled); its self-hosted checks
+  stay missing and block merging until a push or close and reopen.
 - `stable` is whatever rustup resolves at run time, as on hosted runners.
 
 ## Tests
