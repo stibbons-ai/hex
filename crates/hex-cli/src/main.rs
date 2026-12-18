@@ -68,11 +68,19 @@ fn io_error(e: io::Error) -> StatusError {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => StatusError::NotRunning,
         io::ErrorKind::PermissionDenied => StatusError::Denied,
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => StatusError::TimedOut,
-        // macOS fails setting a timeout (EINVAL) on a socket the service already closed.
+        kind => StatusError::Io(kind),
+    }
+}
+
+/// Maps errors on an established connection. Once the service closed it, macOS fails setting
+/// a timeout (EINVAL) and writing (ENOTCONN). Not for `connect`: its EINVAL is a bad path.
+fn closed_error(e: io::Error) -> StatusError {
+    match e.kind() {
         io::ErrorKind::ConnectionReset
         | io::ErrorKind::BrokenPipe
-        | io::ErrorKind::InvalidInput => StatusError::NoReply,
-        kind => StatusError::Io(kind),
+        | io::ErrorKind::InvalidInput
+        | io::ErrorKind::NotConnected => StatusError::NoReply,
+        _ => io_error(e),
     }
 }
 
@@ -98,18 +106,18 @@ fn status(socket: &Path) -> Result<u64, StatusError> {
     stream
         .set_write_timeout(Some(remaining(deadline)?))
         .and_then(|()| stream.write_all(b"status\n"))
-        .map_err(io_error)?;
+        .map_err(closed_error)?;
     let mut buf = [0u8; MAX_REPLY];
     let mut len = 0;
     let line = loop {
         stream
             .set_read_timeout(Some(remaining(deadline)?))
-            .map_err(io_error)?;
+            .map_err(closed_error)?;
         match stream.read(&mut buf[len..]) {
             Ok(0) => return Err(StatusError::NoReply),
             Ok(n) => len += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(io_error(e)),
+            Err(e) => return Err(closed_error(e)),
         }
         if let Some(end) = buf[..len].iter().position(|&b| b == b'\n') {
             break &buf[..end];
