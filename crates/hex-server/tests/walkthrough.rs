@@ -4,11 +4,12 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::thread::sleep;
+use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
@@ -26,6 +27,15 @@ fn cli_binary() -> PathBuf {
     path
 }
 
+/// A temporary directory under `/tmp`, which every account can traverse, unlike macOS's
+/// per-user `$TMPDIR`; the distinct-user test needs that.
+fn temp_dir(prefix: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
 /// An isolated service home: a private socket directory and a settings file.
 struct Home {
     dir: TempDir,
@@ -33,7 +43,7 @@ struct Home {
 
 impl Home {
     fn new() -> Self {
-        let dir = tempfile::Builder::new().prefix("hex").tempdir().unwrap();
+        let dir = temp_dir("hex");
         fs::create_dir(dir.path().join("run")).unwrap();
         fs::set_permissions(dir.path().join("run"), fs::Permissions::from_mode(0o700)).unwrap();
         let home = Self { dir };
@@ -43,6 +53,10 @@ impl Home {
 
     fn socket(&self) -> PathBuf {
         self.dir.path().join("run/hex.sock")
+    }
+
+    fn marker(&self) -> PathBuf {
+        self.dir.path().join("run/hex.sock.bound")
     }
 
     fn config(&self) -> PathBuf {
@@ -198,6 +212,40 @@ fn status_round_trip_shutdown_and_restart() {
     let server = home.start();
     server.signal(libc::SIGINT);
     assert!(server.wait().status.success());
+    assert!(!home.socket().exists() && !home.marker().exists());
+}
+
+#[test]
+fn at_most_eight_connections_at_once() {
+    let home = Home::new();
+    let server = home.start();
+
+    // Eight silent clients occupy every slot until the service drops them after 2 s.
+    let stalled: Vec<UnixStream> = (0..8)
+        .map(|_| UnixStream::connect(home.socket()).unwrap())
+        .collect();
+    let refused = home.status();
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(
+        text(&refused.stderr).contains("without answering"),
+        "{refused:?}"
+    );
+
+    // Slots free up again once the stalled requests time out.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !home.status().status.success() {
+        assert!(Instant::now() < deadline, "service did not recover");
+        sleep(Duration::from_millis(100));
+    }
+    drop(stalled);
+
+    server.signal(libc::SIGTERM);
+    let out = server.wait();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        text(&out.stderr).contains("control connection refused: 8 busy"),
+        "{out:?}"
+    );
 }
 
 #[test]
@@ -215,14 +263,18 @@ fn one_service_per_socket_and_crash_recovery() {
         "competing start broke the live service"
     );
 
-    // A crash leaves the socket behind; the next start replaces it.
+    // A crash leaves the socket and its `.bound` link behind; the next start replaces them.
     first.signal(libc::SIGKILL);
     first.wait();
-    assert!(home.socket().exists());
+    assert!(home.socket().exists() && home.marker().exists());
     assert_eq!(home.status().status.code(), Some(1));
     let second = home.start();
     second.signal(libc::SIGTERM);
     assert!(second.wait().status.success());
+}
+
+fn inode(path: &Path) -> u64 {
+    fs::symlink_metadata(path).unwrap().ino()
 }
 
 #[test]
@@ -231,16 +283,77 @@ fn never_replaces_what_is_not_its_socket() {
     fs::write(home.socket(), SECRET).unwrap();
     let err = home.run_failing();
     assert!(err.contains("refusing to replace it"), "{err}");
+    assert!(!err.contains(SECRET), "{err}");
     assert_eq!(fs::read_to_string(home.socket()).unwrap(), SECRET);
-
     fs::remove_file(home.socket()).unwrap();
+
+    // A foreign listener whose backlog is full: startup neither hangs nor takes the path.
     let foreign = UnixListener::bind(home.socket()).unwrap();
+    // SAFETY: re-listens on a valid listening socket with a backlog of 1 (macOS reads 0 as 128).
+    assert_eq!(unsafe { libc::listen(foreign.as_raw_fd(), 1) }, 0);
+    // Never accepted. Once the backlog is full, further connects block (Linux) or are refused
+    // (macOS); blocked ones end when the listener closes.
+    let fillers: Vec<_> = (0..4)
+        .map(|_| {
+            let socket = home.socket();
+            thread::spawn(move || UnixStream::connect(socket))
+        })
+        .collect();
+    sleep(Duration::from_millis(200));
+    assert!(
+        fillers.iter().any(|f| !f.is_finished()) || UnixStream::connect(home.socket()).is_err(),
+        "backlog not full"
+    );
+    let ino = inode(&home.socket());
     let err = home.run_failing();
     assert!(err.contains("refusing to replace it"), "{err}");
-    assert!(
-        UnixStream::connect(home.socket()).is_ok(),
-        "foreign listener disturbed"
+    assert_eq!(inode(&home.socket()), ino, "foreign socket replaced");
+    foreign.set_nonblocking(true).unwrap();
+    assert!(foreign.accept().is_ok(), "foreign listener disturbed");
+    drop(foreign);
+    drop(fillers);
+
+    // A socket nobody listens on is not proof it was ours: without a matching `.bound`, it stays.
+    let err = home.run_failing();
+    assert!(err.contains("refusing to replace it"), "{err}");
+    assert_eq!(inode(&home.socket()), ino);
+    fs::hard_link(home.socket(), home.dir.path().join("other")).unwrap();
+    fs::remove_file(home.socket()).unwrap();
+    fs::write(home.socket(), SECRET).unwrap();
+    fs::hard_link(home.dir.path().join("other"), home.marker()).unwrap();
+    let err = home.run_failing();
+    assert!(err.contains("refusing to replace it"), "{err}");
+    assert_eq!(fs::read_to_string(home.socket()).unwrap(), SECRET);
+
+    // A `.bound` link without its socket is not removed either.
+    fs::remove_file(home.socket()).unwrap();
+    let err = home.run_failing();
+    assert!(err.contains("exists without the socket it marks"), "{err}");
+    assert!(home.marker().exists());
+    fs::remove_file(home.marker()).unwrap();
+    home.start();
+}
+
+#[test]
+fn shutdown_leaves_a_socket_that_replaced_its_own() {
+    let home = Home::new();
+    let server = home.start();
+    fs::remove_file(home.socket()).unwrap();
+    let foreign = UnixListener::bind(home.socket()).unwrap();
+    let ino = inode(&home.socket());
+
+    server.signal(libc::SIGTERM);
+    assert!(server.wait().status.success());
+    assert_eq!(
+        inode(&home.socket()),
+        ino,
+        "shutdown removed the foreign socket"
     );
+    assert!(UnixStream::connect(home.socket()).is_ok());
+    assert!(!home.marker().exists(), "its own `.bound` left behind");
+
+    let err = home.run_failing();
+    assert!(err.contains("refusing to replace it"), "{err}");
     drop(foreign);
 }
 
@@ -308,19 +421,36 @@ fn refuses_an_unsafe_or_missing_socket_directory() {
 }
 
 /// Another account is denied by the OS (private directory, 0600 socket) and, once those are
-/// opened up, by the peer check in code. Needs passwordless `sudo` to run the CLI as `nobody`;
-/// CI runs it on Linux with `-- --ignored`.
+/// opened up, by the peer check in code; a socket directory owned by another account is
+/// refused. Needs passwordless `sudo` to run the CLI as `nobody` and `mkdir` as root; CI runs
+/// it on Linux and macOS with `-- --ignored`.
 #[test]
 #[ignore = "needs passwordless sudo; run with -- --ignored"]
 fn another_account_is_denied() {
     let home = Home::new();
+
+    let foreign = home.dir.path().join("root-owned");
+    let made = Command::new("sudo")
+        .args(["-n", "mkdir", "-m", "700"])
+        .arg(&foreign)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    assert_eq!(fs::metadata(&foreign).unwrap().uid(), 0);
+    home.write_config(&format!(
+        "socket = \"{}\"\n",
+        foreign.join("hex.sock").display()
+    ));
+    let err = home.run_failing();
+    assert!(err.contains("owned by the service's user"), "{err}");
+    // The test's own directory, so it can remove the empty root-owned one.
+    fs::remove_dir(&foreign).unwrap();
+    home.write_config(&format!("socket = \"{}\"\n", home.socket().display()));
+
     let server = home.start();
 
     // `nobody` cannot reach into the test's private temporary directory, so copy the CLI out.
-    let bin = tempfile::Builder::new()
-        .prefix("hex-cli")
-        .tempdir()
-        .unwrap();
+    let bin = temp_dir("hex-cli");
     fs::set_permissions(bin.path(), fs::Permissions::from_mode(0o755)).unwrap();
     let cli = bin.path().join("hex-cli");
     fs::copy(cli_binary(), &cli).unwrap();

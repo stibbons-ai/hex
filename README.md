@@ -71,8 +71,13 @@ socket.
   0600, and the service rejects connections from any other account. This keeps out other
   users, not root or other processes of the same account.
 - One service per socket: a second start on the same path fails while the first runs
-  (`<socket>.lock`). A socket left by a crash is replaced; a file, or a socket another program
-  listens on, never is.
+  (`<socket>.lock`). While serving, the service keeps `<socket>.bound`, a hard link to its
+  socket; it never checks a socket by connecting to it. A socket left by a crash, still
+  matching its `<socket>.bound`, is replaced. Anything else at the path is never replaced or
+  removed, even on shutdown: a file, another program's socket, or a socket without its
+  `<socket>.bound` (a crash right after binding leaves one). Startup then fails and names the
+  path; remove the leftover yourself once nothing uses it. The same holds for a
+  `<socket>.bound` without its socket.
 - At most 8 requests are handled at once; a request must arrive within 2 seconds and fit in
   64 bytes.
 
@@ -108,7 +113,7 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
   cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked
   ```
 
-  `cargo test --workspace` builds both binaries for the service walkthrough (`crates/hex-server/tests/walkthrough.rs`). Its distinct-user test needs passwordless `sudo`: `cargo test --locked -p hex-server --test walkthrough -- --ignored`. [CI](.github/workflows/hex-sync.yml) runs the full chain on stable Rust on macOS and Linux, the distinct-user test on hosted Linux, `cargo test --workspace --locked` on Linux with the minimum supported Rust version ([`rust-version`](Cargo.toml)), and the licence gate. With `SELF_HOSTED_LINUX_ENABLED` on, main pushes run the Linux and MSRV checks on a self-hosted runner instead; trusted PRs run them there in addition ([Self-hosted Linux CI](.github/self-hosted-linux/README.md)).
+  `cargo test --workspace` builds both binaries for the service walkthrough (`crates/hex-server/tests/walkthrough.rs`). Its distinct-user test needs passwordless `sudo`: `cargo test --locked -p hex-server --test walkthrough -- --ignored`. [CI](.github/workflows/hex-sync.yml) runs the full chain, the licence gate and the distinct-user test on stable Rust on hosted macOS and Linux, and `cargo test --workspace --locked` on Linux with the minimum supported Rust version ([`rust-version`](Cargo.toml)). With `SELF_HOSTED_LINUX_ENABLED` on, main pushes run the Linux and MSRV checks on a self-hosted runner instead; trusted PRs run them there in addition ([Self-hosted Linux CI](.github/self-hosted-linux/README.md)).
 
 ### Licences
 

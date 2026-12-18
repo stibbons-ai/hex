@@ -11,11 +11,12 @@ the required `check (ubuntu-latest)`, `check (macos-latest)` and `msrv`; macOS s
 | --- | --- | --- |
 | Pull request into `main` | all checks, unchanged | additionally, if trusted |
 | Push to `main`, `SELF_HOSTED_LINUX_ENABLED` off | all checks | none |
-| Push to `main`, `SELF_HOSTED_LINUX_ENABLED` on | `check (macos-latest)`, `licences`, `self-hosted-linux-gate` | stable checks and MSRV |
+| Push to `main`, `SELF_HOSTED_LINUX_ENABLED` on | `check (macos-latest)` (with the licence gate), `self-hosted-linux-gate` | stable checks and MSRV |
 
 `linux` runs `cargo fmt --all --check`, clippy and tests on stable, then `cargo test --workspace
---locked` on Rust 1.100.1, for the whole Rust workspace. The hosted Linux check alone also runs
-the walkthrough's distinct-user test (`-- --ignored`), which needs passwordless `sudo`.
+--locked` on Rust 1.100.1, for the whole Rust workspace. The hosted checks alone also run the
+walkthrough's distinct-user test (`-- --ignored`), which needs passwordless `sudo`, and the
+licence gate.
 
 ## Trust rule
 
