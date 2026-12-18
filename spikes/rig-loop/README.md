@@ -77,11 +77,17 @@ assistant turns a request holds, so any regenerated turn would show as a duplica
   any of its tools or returning its answer; the adapter compares the continuation's text and
   ordered `(id, name, arguments)` with the neutral fields. Guarantee: a tool runs, and an answer
   returns, only from a turn whose stored continuation agrees with the neutral fields on those
-  values at that step. Replay sends text and `tool_use` blocks in their checked canonical form,
+  values at that step. Ids compare as provider ids: a Rig-local continuation call id disagrees even
+  when the neutral id equals its uuid, since Rig would send it as its own `tool-N` and drop the
+  stored result. Replay sends text and `tool_use` blocks in their checked canonical form,
   never the stored provider item: Rig would send an edited `native.item` (other input, name or
   text) as written, since its fingerprint covers only the canonical fields. Observed: such edits
   replay as the neutral values. Only the thinking block replays its stored item (with its
-  signature) and is not cross-checked (nothing neutral duplicates it). Not checked: whether an
+  signature) and is not cross-checked (nothing neutral duplicates it); a stored reasoning item
+  whose `type` is not `thinking` (`redacted_thinking` when redacted), or an opaque item of type
+  `text`, `tool_use`, `thinking` or `redacted_thinking` (Rig never decodes those as opaque) →
+  `Permanent(InvalidState)` before any effect or request, while hosted `server_tool_use` and
+  `web_search_tool_result` blocks replay as stored. Not checked: whether an
   Anthropic text item carries data beyond Rig's canonical text and citations; it would not
   replay. A turn
   whose stored `origin` model differs from the adapter's (a changed model id between restarts)

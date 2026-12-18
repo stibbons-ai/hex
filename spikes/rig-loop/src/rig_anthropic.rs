@@ -135,7 +135,8 @@ fn assistant_message(turn: &AssistantTurn) -> Result<Message, ModelError> {
                 .tool_calls()
                 .map(|c| {
                     (
-                        c.id.wire(),
+                        // A local id goes out as Rig's own `tool-N`, never the stored one.
+                        c.id.provider().map(|p| p.as_str()),
                         c.function.name.as_str(),
                         c.function.arguments_value(),
                     )
@@ -143,18 +144,40 @@ fn assistant_message(turn: &AssistantTurn) -> Result<Message, ModelError> {
                 .eq(turn
                     .tool_calls
                     .iter()
-                    .map(|c| (c.id.as_str().into(), c.name.as_str(), c.arguments.clone())));
+                    .map(|c| (Some(c.id.as_str()), c.name.as_str(), c.arguments.clone())));
         if !agrees {
             return Err(invalid);
         }
         // A stored item replays whenever its fingerprint matches the canonical
         // fields, which an edited item keeps, so it must not reach the wire.
+        // Other items replay as stored, so they must not pose as a checked kind.
         for part in &mut assistant.content {
-            if matches!(
-                part,
-                AssistantContent::Text(_) | AssistantContent::ToolCall(_)
-            ) {
-                *part = part.canonical();
+            match part {
+                AssistantContent::Text(_) | AssistantContent::ToolCall(_) => {
+                    *part = part.canonical();
+                }
+                AssistantContent::Reasoning(reasoning) => {
+                    let expected = if reasoning.redacted {
+                        "redacted_thinking"
+                    } else {
+                        "thinking"
+                    };
+                    if reasoning.native.as_ref().is_some_and(|n| {
+                        n.item.get("type").and_then(|t| t.as_str()) != Some(expected)
+                    }) {
+                        return Err(invalid);
+                    }
+                }
+                // Rig's decoder never makes these kinds opaque.
+                AssistantContent::Opaque(opaque)
+                    if matches!(
+                        opaque.kind(),
+                        Some("text" | "tool_use" | "thinking" | "redacted_thinking")
+                    ) =>
+                {
+                    return Err(invalid);
+                }
+                _ => {}
             }
         }
         return Ok(Message::Assistant(assistant));
