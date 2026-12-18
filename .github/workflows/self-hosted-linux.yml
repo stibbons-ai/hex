@@ -79,16 +79,16 @@ jobs:
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           rustup toolchain install stable --no-self-update --profile minimal --component rustfmt,clippy
-          # Keep in step with `rust-version` in crates/hex-sync/Cargo.toml and the msrv job + check steps in hex-sync.yml.
+          # Keep in step with `rust-version` in Cargo.toml and the msrv job + check steps in hex-sync.yml.
           rustup toolchain install 1.100.1 --no-self-update --profile minimal
 
-      - name: Check hex-sync
-        working-directory: hex/crates/hex-sync
+      - name: Check workspace
+        working-directory: hex
         run: |
-          cargo +stable fmt --check
-          cargo +stable clippy --all-targets --locked -- -D warnings
-          cargo +stable test --locked
-          cargo +1.100.1 test --locked
+          cargo +stable fmt --all --check
+          cargo +stable clippy --workspace --all-targets --locked -- -D warnings
+          cargo +stable test --workspace --locked
+          cargo +1.100.1 test --workspace --locked
 
   stale:
     needs: [gate, linux]

@@ -1,0 +1,6 @@
+# hex service settings (README "Run the service"). Copy to config/hex.toml, which git ignores,
+# or anywhere outside the repository, and replace the path. No secrets belong in this file yet.
+
+# Control socket for the local CLI. Absolute path; its directory must already exist, belong to
+# the user running hex-server and have mode 700 (`mkdir -m 700 ~/.local/state/hex`).
+socket = "/Users/you/.local/state/hex/hex.sock"

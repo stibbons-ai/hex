@@ -16,31 +16,36 @@ jobs:
         # With self-hosted Linux on (.github/self-hosted-linux/README.md), main pushes check Linux in self-hosted-linux.yml instead.
         os: ${{ fromJSON(github.event_name == 'push' && vars.SELF_HOSTED_LINUX_ENABLED == 'true' && '["macos-latest"]' || '["ubuntu-latest","macos-latest"]') }}
     runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        working-directory: crates/hex-sync
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      # Runs hex-cli as `nobody` through passwordless sudo, which hosted Linux runners have.
+      - if: runner.os == 'Linux'
+        run: cargo test --locked -p hex-server --test walkthrough -- --ignored
 
   msrv:
     if: github.event_name != 'push' || vars.SELF_HOSTED_LINUX_ENABLED != 'true'
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: crates/hex-sync
     steps:
       - uses: actions/checkout@v4
-      # Keep in step with `rust-version` in Cargo.toml and the "Check hex-sync" step in self-hosted-linux.yml.
+      # Keep in step with `rust-version` in Cargo.toml and the "Check workspace" step in self-hosted-linux.yml.
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
-      - run: cargo test --locked
+      - run: cargo test --workspace --locked
+
+  licences:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: node --test tools/licences/gate.test.mjs
+      - run: node tools/licences/gate.mjs
 
   self-hosted-linux-gate:
     runs-on: ubuntu-latest
