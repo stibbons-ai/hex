@@ -1,4 +1,4 @@
-// Decides whether one event may run on the self-hosted N5 Linux runner (README.md here).
+// Decides whether one event may run on the self-hosted Linux runner (README.md here).
 // Runs on a GitHub-hosted runner from trusted main (the PR base for pull_request_target, the pushed commit for push); never reads PR code.
 // Anything unexpected throws, so the workflow fails closed.
 import { appendFileSync, readFileSync } from "node:fs";
@@ -17,14 +17,14 @@ const SHA = /^[0-9a-f]{40}$/;
 const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/;
 
 const reject = (reason) => ({ run: false, reason });
-const enabled = (env) => env.N5_ENABLED?.toLowerCase() === "true";
+const enabled = (env) => env.SELF_HOSTED_LINUX_ENABLED?.toLowerCase() === "true";
 
 // `api(path)` resolves to parsed JSON for a 2xx response and throws otherwise.
 export async function decide({ env, event, api }) {
   if (env.GITHUB_REPOSITORY !== REPO || event.repository?.full_name !== REPO) {
     return reject("not stibbons-ai/hex");
   }
-  if (!enabled(env)) return reject("N5_ENABLED is not 'true'");
+  if (!enabled(env)) return reject("SELF_HOSTED_LINUX_ENABLED is not 'true'");
   if (env.GITHUB_REF !== MAIN) return reject("ref is not main");
 
   let sha;
@@ -110,16 +110,16 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   if (decision.run) {
     const attempt = env.GITHUB_RUN_ATTEMPT;
     if (!/^[1-9][0-9]*$/.test(attempt ?? "")) {
-      console.log("::error::N5 skipped: invalid run attempt");
+      console.log("::error::self-hosted Linux skipped: invalid run attempt");
       process.exit(1);
     }
     appendFileSync(env.GITHUB_OUTPUT, `run=true\nsha=${decision.sha}\nattempt=${attempt}\n`);
-    console.log(`N5 run approved for ${decision.sha}`);
+    console.log(`self-hosted Linux run approved for ${decision.sha}`);
   } else {
     // Fixed strings only: no payload text reaches the log (workflow-command injection).
     // Hosted Linux and MSRV are already off for enabled main pushes.
     const failed = enabled(env) && env.GITHUB_EVENT_NAME === "push" && env.GITHUB_REF === MAIN;
-    console.log(`::${failed ? "error" : "notice"}::N5 skipped: ${decision.reason}`);
+    console.log(`::${failed ? "error" : "notice"}::self-hosted Linux skipped: ${decision.reason}`);
     if (failed) process.exitCode = 1;
   }
 }

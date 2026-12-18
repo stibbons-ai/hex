@@ -1,4 +1,4 @@
-// Offline fixtures for gate.mjs: `node --test .github/n5/gate.test.mjs`.
+// Offline fixtures for gate.mjs: `node --test .github/self-hosted-linux/gate.test.mjs`.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -64,7 +64,7 @@ function baseEnv(GITHUB_EVENT_NAME, actor, triggering, env) {
     GITHUB_ACTOR: actor.login,
     GITHUB_ACTOR_ID: String(actor.id),
     GITHUB_TRIGGERING_ACTOR: triggering.login,
-    N5_ENABLED: "true",
+    SELF_HOSTED_LINUX_ENABLED: "true",
     ...env,
   };
 }
@@ -113,22 +113,22 @@ test("trusted push to main runs the pushed commit", async () => {
   assert.deepEqual(await run(pushEvent({ actor: igor })), { run: true, sha: MAIN_SHA });
 });
 
-test("disabled or missing N5_ENABLED skips everything", async () => {
-  for (const N5_ENABLED of ["false", "1", " true ", undefined]) {
-    assert.equal((await run(prEvent({ env: { N5_ENABLED } }))).run, false);
-    assert.equal((await run(pushEvent({ env: { N5_ENABLED } }))).run, false);
+test("disabled or missing SELF_HOSTED_LINUX_ENABLED skips everything", async () => {
+  for (const SELF_HOSTED_LINUX_ENABLED of ["false", "1", " true ", undefined]) {
+    assert.equal((await run(prEvent({ env: { SELF_HOSTED_LINUX_ENABLED } }))).run, false);
+    assert.equal((await run(pushEvent({ env: { SELF_HOSTED_LINUX_ENABLED } }))).run, false);
   }
 });
 
 test("activation matches Actions' case-insensitive comparison", async () => {
-  for (const N5_ENABLED of ["TRUE", "True"]) {
-    assert.equal((await run(prEvent({ env: { N5_ENABLED } }))).run, true);
-    assert.equal((await run(pushEvent({ env: { N5_ENABLED } }))).run, true);
+  for (const SELF_HOSTED_LINUX_ENABLED of ["TRUE", "True"]) {
+    assert.equal((await run(prEvent({ env: { SELF_HOSTED_LINUX_ENABLED } }))).run, true);
+    assert.equal((await run(pushEvent({ env: { SELF_HOSTED_LINUX_ENABLED } }))).run, true);
   }
 });
 
 test("CLI publishes only approvals, fails refused main pushes and skips fork PRs", (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "n5-gate-"));
+  const dir = mkdtempSync(join(tmpdir(), "self-hosted-linux-gate-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const GITHUB_EVENT_PATH = join(dir, "event.json");
   const GITHUB_OUTPUT = join(dir, "output");
@@ -148,8 +148,8 @@ test("CLI publishes only approvals, fails refused main pushes and skips fork PRs
   cli(pushEvent({ actor: igor, env: { GITHUB_RUN_ATTEMPT: "2" } }), 0, /approved/, `run=true\nsha=${MAIN_SHA}\nattempt=2\n`);
   cli(pushEvent({ actor: igor }), 1, /::error::.*attempt/);
   cli(pushEvent({ actor: igor, env: { GITHUB_RUN_ATTEMPT: "" } }), 1, /::error::.*attempt/);
-  cli(pushEvent({ actor: otherBot, env: { N5_ENABLED: "TRUE" } }), 1, /::error::.*not trusted/);
-  cli(pushEvent({ env: { N5_ENABLED: "false" } }), 0, /::notice::/);
+  cli(pushEvent({ actor: otherBot, env: { SELF_HOSTED_LINUX_ENABLED: "TRUE" } }), 1, /::error::.*not trusted/);
+  cli(pushEvent({ env: { SELF_HOSTED_LINUX_ENABLED: "false" } }), 0, /::notice::/);
   cli(prEvent({ pull: pr({ head: { sha: HEAD, repo: fork } }) }), 0, /::notice::/);
 });
 
@@ -268,6 +268,36 @@ test("API failures and unknown users fail closed by throwing", async () => {
   await assert.rejects(run(prEvent(), { fail: ["/pulls/5"] }));
   await assert.rejects(run(prEvent(), { fail: ["/permission"] }));
   await assert.rejects(run(pushEvent({ triggering: { login: "ghost" } })));
+});
+
+// Property 2 (main pushes always get Linux + MSRV) holds only while every reader agrees on the variable name.
+test("workflows read one enable variable and keep the linux and stale guards", () => {
+  const workflow = (name) => readFileSync(new URL(`../workflows/${name}`, import.meta.url), "utf8");
+  for (const [name, min] of [["hex-sync.yml", 2], ["self-hosted-linux.yml", 2]]) {
+    // Every vars read, so a typo that drops the _ENABLED suffix still fails.
+    const vars = [...workflow(name).matchAll(/vars\.(\w+)/g)].map((m) => m[1]);
+    assert.ok(vars.length >= min, `${name}: ${vars.length} enable reads`);
+    for (const v of vars) assert.equal(v, "SELF_HOSTED_LINUX_ENABLED", name);
+  }
+  // gate.mjs reads process.env.SELF_HOSTED_LINUX_ENABLED; a renamed env key would skip every run.
+  assert.match(workflow("self-hosted-linux.yml"), /^ +SELF_HOSTED_LINUX_ENABLED: \$\{\{ vars\.SELF_HOSTED_LINUX_ENABLED \}\}$/m);
+  // Property 1: linux runs only when enabled, for the run attempt the gate approved.
+  const linux = workflow("self-hosted-linux.yml").match(/^  linux:\n((?:    .*\n|\n)*)/m)?.[1];
+  assert.ok(linux, "linux job missing");
+  assert.ok(
+    linux.includes(
+      "    if: >-\n" +
+        "      vars.SELF_HOSTED_LINUX_ENABLED == 'true' && needs.gate.outputs.run == 'true' &&\n" +
+        "      needs.gate.outputs.attempt != '' && needs.gate.outputs.attempt == github.run_attempt\n" +
+        "    concurrency:\n",
+    ),
+    "linux if: guard changed",
+  );
+  const stale = workflow("self-hosted-linux.yml").match(/^  stale:\n((?:    .*\n|\n)*)/m)?.[1];
+  assert.ok(stale, "stale job missing");
+  assert.match(stale, /^    needs: \[gate, linux\]$/m);
+  // always() is load-bearing: linux is skipped on a stale partial re-run, which would otherwise skip stale too.
+  assert.match(stale, /^    if: always\(\) && needs\.gate\.outputs\.run == 'true' && needs\.gate\.outputs\.attempt != github\.run_attempt$/m);
 });
 
 test("a malformed commit id fails closed", async () => {

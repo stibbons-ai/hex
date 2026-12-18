@@ -13,8 +13,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # With N5 on (.github/n5/README.md), main pushes check Linux in n5-hex.yml instead.
-        os: ${{ fromJSON(github.event_name == 'push' && vars.N5_ENABLED == 'true' && '["macos-latest"]' || '["ubuntu-latest","macos-latest"]') }}
+        # With self-hosted Linux on (.github/self-hosted-linux/README.md), main pushes check Linux in self-hosted-linux.yml instead.
+        os: ${{ fromJSON(github.event_name == 'push' && vars.SELF_HOSTED_LINUX_ENABLED == 'true' && '["macos-latest"]' || '["ubuntu-latest","macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -29,24 +29,26 @@ jobs:
       - run: cargo test --locked
 
   msrv:
-    if: github.event_name != 'push' || vars.N5_ENABLED != 'true'
+    if: github.event_name != 'push' || vars.SELF_HOSTED_LINUX_ENABLED != 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: crates/hex-sync
     steps:
       - uses: actions/checkout@v4
-      # Keep in step with `rust-version` in Cargo.toml and the N5 "Check hex-sync" step in n5-hex.yml.
+      # Keep in step with `rust-version` in Cargo.toml and the "Check hex-sync" step in self-hosted-linux.yml.
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
       - run: cargo test --locked
 
-  n5-gate:
+  self-hosted-linux-gate:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: .github/n5
-      - run: node --test .github/n5/gate.test.mjs
+          sparse-checkout: |
+            .github/self-hosted-linux
+            .github/workflows
+      - run: node --test .github/self-hosted-linux/gate.test.mjs
