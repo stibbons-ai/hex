@@ -261,7 +261,9 @@ impl Endpoint {
                     Err(e) => return Err(e),
                 };
                 if active.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
-                    eprintln!("hex-server: control connection refused: {MAX_CONNECTIONS} busy");
+                    crate::diagnose!(
+                        "hex-server: control connection refused: {MAX_CONNECTIONS} busy"
+                    );
                     continue;
                 }
                 let slot = Slot::take(&active);
@@ -342,7 +344,9 @@ fn handle(mut stream: UnixStream, status: &dyn StatusQuery) {
             return;
         }
         Err(e) => {
-            eprintln!("hex-server: control connection rejected: cannot read peer account: {e}");
+            crate::diagnose!(
+                "hex-server: control connection rejected: cannot read peer account: {e}"
+            );
             return;
         }
     }

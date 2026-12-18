@@ -8,6 +8,7 @@ use std::process::ExitCode;
 
 use hex_adapters::control::Endpoint;
 use hex_adapters::signal::ShutdownSignal;
+use hex_adapters::{config, diagnose};
 use hex_application::ReportStatus;
 
 const USAGE: &str = "usage: hex-server --config <file>";
