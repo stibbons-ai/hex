@@ -15,6 +15,7 @@ use support::{Peer, message};
 
 const PDF: &[u8] = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj <<>> endobj\n\x00\xff\x80 Rechnungsdatum 03.11.2026\n%%EOF\n";
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89";
+const JPEG: &[u8] = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9";
 const SECRET: &str = "sk-ant-LEAKED-SECRET Rechnung an Daniel, IBAN DE00";
 
 fn extractor(url: &str, timeout: Duration) -> RigAnthropic {
@@ -70,14 +71,19 @@ fn pdf_travels_as_a_native_document_block_and_yields_its_date() {
 }
 
 #[test]
-fn image_travels_as_a_native_image_block_and_null_means_absent() {
-    let (outcome, requests) =
-        extract_with(reply_text(r#"{"document_date":null}"#), MediaKind::Png, PNG);
-    assert_eq!(outcome, Ok(DateOutcome::Absent));
-    let block = &requests[0]["messages"][0]["content"][0];
-    assert_eq!(block["type"], "image");
-    assert_eq!(block["source"]["media_type"], "image/png");
-    assert_eq!(decoded(block), PNG);
+fn images_travel_as_native_image_blocks_and_null_means_absent() {
+    for (kind, bytes, media_type) in [
+        (MediaKind::Png, PNG, "image/png"),
+        (MediaKind::Jpeg, JPEG, "image/jpeg"),
+    ] {
+        let (outcome, requests) =
+            extract_with(reply_text(r#"{"document_date":null}"#), kind, bytes);
+        assert_eq!(outcome, Ok(DateOutcome::Absent), "{media_type}");
+        let block = &requests[0]["messages"][0]["content"][0];
+        assert_eq!(block["type"], "image", "{media_type}");
+        assert_eq!(block["source"]["media_type"], media_type);
+        assert_eq!(decoded(block), bytes, "{media_type}");
+    }
 }
 
 /// Rig injects adaptive thinking for a catalogued context-binding Claude id;

@@ -267,6 +267,8 @@ impl LanguageModel for RigAnthropic {
         // Rig gives an empty or in-turn repeated provider id a local one, which
         // replay cannot pair with its result. An id from an earlier turn would
         // share that call's operation identity, and Rig renames it on the wire.
+        // Rig repairs malformed arguments to `{}` or a partial object and flags
+        // them; running that repair would be an effect the model never asked for.
         let recorded: HashSet<&str> = transcript
             .iter()
             .filter_map(|entry| match entry {
@@ -275,10 +277,11 @@ impl LanguageModel for RigAnthropic {
             })
             .flatten()
             .collect();
-        if response
-            .tool_calls()
-            .any(|call| call.id.is_local() || recorded.contains(call.id.wire().as_ref()))
-        {
+        if response.tool_calls().any(|call| {
+            call.id.is_local()
+                || recorded.contains(call.id.wire().as_ref())
+                || call.function.invalid_arguments.is_some()
+        }) {
             return Err(invalid);
         }
         let tool_calls: Vec<ToolCall> = response

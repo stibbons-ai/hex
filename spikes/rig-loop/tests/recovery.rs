@@ -361,6 +361,31 @@ fn empty_or_repeated_tool_call_ids_are_rejected_and_never_recorded() {
     }
 }
 
+/// Rig repairs these to `{}` or a partial object and flags them; running the
+/// repaired call would cause an effect the model never asked for.
+#[test]
+fn malformed_tool_arguments_are_rejected_before_any_effect() {
+    for input in [json!([1]), json!("{\"key\":\"x\"} trailing")] {
+        let content =
+            json!([{"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": input}]);
+        let peer = Peer::start(move |_| message(content.clone(), "tool_use"));
+        let dir = tempfile::tempdir().unwrap();
+        let output = run(&peer, dir.path(), None, &[]);
+        assert_eq!(
+            stderr(&output),
+            "permanent model failure: InvalidOutput",
+            "{input}"
+        );
+        assert!(effects(dir.path()).is_empty(), "no tool ran: {input}");
+        assert_eq!(
+            state(dir.path()).as_array().unwrap().len(),
+            1,
+            "only the prompt: {input}"
+        );
+        assert_eq!(peer.requests().len(), 1, "{input}");
+    }
+}
+
 #[test]
 fn provider_id_reused_from_an_earlier_turn_is_rejected_before_any_effect() {
     let call = |key: &str| json!([{"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"key": key}}]);
