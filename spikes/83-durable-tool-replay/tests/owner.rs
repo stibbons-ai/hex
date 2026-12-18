@@ -117,6 +117,26 @@ fn an_unopenable_store_is_an_infrastructure_failure() {
     );
 }
 
+/// Only `seed` creates a store: a worker pointed at a missing file reports an infrastructure
+/// failure instead of a fresh empty store's "not a failed Run", and creates nothing.
+#[test]
+fn a_missing_store_is_an_infrastructure_failure_and_stays_missing() {
+    let (path, store) = fresh_store("missing");
+    let run = RunId::from_uuid(Uuid::now_v7());
+    let error = run_tool(
+        &store,
+        "retry_workflow",
+        json!({ "run_id": run.to_string() }),
+    )
+    .expect_err("missing store");
+    assert_eq!(error.tool, "retry_workflow");
+    assert_eq!(snapshot(&path).unwrap(), (Vec::new(), Vec::new()));
+    for suffix in ["", "-wal", "-shm"] {
+        let file = format!("{}{suffix}", path.display());
+        assert!(!std::path::Path::new(&file).exists(), "{file} created");
+    }
+}
+
 #[test]
 fn an_operation_reused_for_another_run_is_refused() {
     let (path, store) = fresh_store("reuse");

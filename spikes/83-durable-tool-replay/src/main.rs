@@ -1,7 +1,8 @@
 //! `conversation-restate`: one assistant Conversation as a Restate workflow.
 //!
-//! - `worker --listen ADDR --db FILE --model-url URL [--halt CUT]`: serves the workflow on a
-//!   loopback HTTP/2 endpoint for a self-hosted restate-server.
+//! - `worker --listen IP:PORT --db FILE --model-url http://IP:PORT [--halt CUT]`: serves the
+//!   workflow on a loopback HTTP/2 endpoint for a self-hosted restate-server. Both addresses
+//!   must be loopback IP literals; only `seed` creates the store.
 //! - `seed --db FILE --run RUN_ID --work TEXT`: creates the control store with one failed Run.
 //!
 //! The Restate adapter. The agent loop is #82's synchronous `rig_loop::agent::run`, on its own
@@ -10,6 +11,7 @@
 //! prompt and answers every recorded step from the journal.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -28,6 +30,9 @@ use rig_loop::model::{Cause, ModelError};
 use rig_loop::rig_anthropic::RigAnthropic;
 use rig_loop::transcript::{AssistantTurn, Entry, ToolCall, ToolOutcome, TranscriptStore};
 use tokio::sync::{mpsc, oneshot};
+
+/// A proxy address nothing can listen on: connections to port 0 fail.
+const DEAD_PROXY: &str = "http://127.0.0.1:0";
 
 const LIMITS: Limits = Limits {
     max_model_calls: 4,
@@ -50,7 +55,9 @@ fn run() -> Result<(), String> {
     let mut flags = HashMap::new();
     while let Some(flag) = args.next() {
         let value = args.next().ok_or(format!("{flag} needs a value"))?;
-        flags.insert(flag, value);
+        if flags.insert(flag.clone(), value).is_some() {
+            return Err(format!("repeated flag {flag}"));
+        }
     }
     // Checked before any side effect: a mistyped flag (`--hlat`) must not run without it.
     let known: &[&str] = match command.as_str() {
@@ -80,9 +87,35 @@ fn run() -> Result<(), String> {
                 Some(name) => Some(Halt::parse(name).ok_or("invalid --halt")?),
                 None => None,
             };
+            let listen =
+                loopback(flag("--listen")?).ok_or("--listen must be a loopback IP:PORT")?;
+            let url = flag("--model-url")?;
+            let peer = url
+                .strip_prefix("http://")
+                .and_then(loopback)
+                .filter(|peer| format!("http://{peer}") == url)
+                .ok_or("--model-url must be http://IP:PORT with a loopback IP")?;
+            // Rig's shared reqwest client reads proxies from the environment on first use and
+            // follows cross-origin redirects. Every host but a loopback IP goes to a dead proxy,
+            // so neither a configured proxy nor a redirect takes model traffic off loopback.
+            // SAFETY: still single-threaded; no runtime or thread exists yet.
+            unsafe {
+                // CGI mode would turn every proxy rule off.
+                std::env::remove_var("REQUEST_METHOD");
+                std::env::set_var("NO_PROXY", "127.0.0.0/8,::1");
+                std::env::set_var("HTTP_PROXY", DEAD_PROXY);
+                std::env::set_var("HTTPS_PROXY", DEAD_PROXY);
+            }
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            let listener = runtime
+                .block_on(tokio::net::TcpListener::bind(listen))
+                .map_err(|e| format!("cannot listen on {listen}: {e}"))?;
             // Synthetic credential: the spike only talks to a loopback peer.
             let config =
-                AnthropicConfig::new("synthetic-not-a-key").with_base_url(flag("--model-url")?);
+                AnthropicConfig::new("synthetic-not-a-key").with_base_url(format!("http://{peer}"));
             let model = RigAnthropic::new(config, "spike-model", Duration::from_secs(5))
                 .map_err(|e| e.to_string())?;
             let deps = Arc::new(Deps {
@@ -90,22 +123,23 @@ fn run() -> Result<(), String> {
                 db,
                 halt,
             });
-            let listen = flag("--listen")?.to_owned();
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())?
-                .block_on(serve(&listen, deps))
+            // The last `deps` drops here, outside the runtime: Rig's own runtime inside it
+            // must not be dropped in an async context.
+            runtime.block_on(serve(listener, deps.clone()))
         }
         _ => unreachable!("command checked above"),
     }
 }
 
-async fn serve(listen: &str, deps: Arc<Deps>) -> Result<(), String> {
+/// A literal socket address on a loopback IP; no host names, no wildcard.
+fn loopback(addr: &str) -> Option<SocketAddr> {
+    addr.parse::<SocketAddr>()
+        .ok()
+        .filter(|addr| addr.ip().is_loopback())
+}
+
+async fn serve(listener: tokio::net::TcpListener, deps: Arc<Deps>) -> Result<(), String> {
     let endpoint = Endpoint::builder().bind(ConversationFlow(deps)).build();
-    let listener = tokio::net::TcpListener::bind(listen)
-        .await
-        .map_err(|e| e.to_string())?;
     println!(
         "READY {}",
         listener.local_addr().map_err(|e| e.to_string())?

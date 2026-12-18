@@ -101,9 +101,11 @@ fn worker(
     db: &Path,
     peer: &ModelPeer,
     halt: Option<Halt>,
+    env: &[(&str, &str)],
 ) -> Process {
     let mut command = Command::new(env!("CARGO_BIN_EXE_conversation-restate"));
     command
+        .envs(env.iter().copied())
         .arg("worker")
         .args(["--listen", &format!("127.0.0.1:{port}")])
         .args(["--db", db.to_str().unwrap()])
@@ -142,7 +144,7 @@ fn crash_at(halt: Halt) -> (Observed, Observed, String) {
     let mut server = Server::new(&dir);
     server.start();
     let port = free_port();
-    let mut first = worker(&dir, 1, port, &db, &peer, Some(halt));
+    let mut first = worker(&dir, 1, port, &db, &peer, Some(halt), &[]);
     server.register(port);
     server.start_conversation(
         CONVERSATION,
@@ -156,7 +158,7 @@ fn crash_at(halt: Halt) -> (Observed, Observed, String) {
     record(&dir, "at kill", &at_kill);
 
     server.start();
-    let mut second = worker(&dir, 2, port, &db, &peer, None);
+    let mut second = worker(&dir, 2, port, &db, &peer, None, &[]);
     let answer = eventually("Conversation answer", Duration::from_secs(60), || {
         server.output(CONVERSATION)
     })
@@ -265,7 +267,7 @@ fn a_conversation_id_other_than_the_workflow_key_is_refused() {
     let mut server = Server::new(&dir);
     server.start();
     let port = free_port();
-    let _worker = worker(&dir, 1, port, &db, &peer, None);
+    let _worker = worker(&dir, 1, port, &db, &peer, None, &[]);
     server.register(port);
     let other = "cnv_0190c6a2-5d1e-7c3a-9b0e-4f6a2d8c1e03";
     server.start_conversation(
@@ -307,7 +309,7 @@ fn a_call_id_reused_in_the_next_turn_fails_the_conversation() {
     let mut server = Server::new(&dir);
     server.start();
     let port = free_port();
-    let _worker = worker(&dir, 1, port, &db, &peer, None);
+    let _worker = worker(&dir, 1, port, &db, &peer, None, &[]);
     server.register(port);
     server.start_conversation(
         CONVERSATION,
@@ -331,6 +333,57 @@ fn a_call_id_reused_in_the_next_turn_fails_the_conversation() {
         "engine: a second owner call or retry Run: {:?} {:?}",
         seen.calls,
         seen.runs
+    );
+}
+
+/// Model traffic stays on the configured loopback peer. The worker's environment names
+/// `escape` as proxy and sets CGI mode (which turns proxy rules off); the peer answers every
+/// request with a redirect to `escape` under a host name. `escape` stands in for an external
+/// origin without external traffic: if it sees a request, a proxy or a redirect escaped.
+#[test]
+fn model_traffic_ignores_proxies_and_does_not_follow_redirects_off_loopback_ips() {
+    let dir = scratch("loopback-transport");
+    let db = dir.join("control.db");
+    seed(&db);
+    let escape = ModelPeer::start(script);
+    let elsewhere = escape.url.replace("127.0.0.1", "localhost") + "/v1/messages";
+    let peer = ModelPeer::start(move |_: &Value| json!({ "redirect": elsewhere }));
+    let mut server = Server::new(&dir);
+    server.start();
+    let port = free_port();
+    let hostile = [
+        ("HTTP_PROXY", escape.url.as_str()),
+        ("ALL_PROXY", escape.url.as_str()),
+        ("NO_PROXY", ""),
+        ("REQUEST_METHOD", "POST"),
+    ];
+    let _worker = worker(&dir, 1, port, &db, &peer, None, &hostile);
+    server.register(port);
+    server.start_conversation(
+        CONVERSATION,
+        &json!({"id": CONVERSATION, "prompt": format!("Please retry {FAILED}.")}),
+    );
+    let outcome = eventually("Conversation outcome", Duration::from_secs(60), || {
+        server.output(CONVERSATION)
+    });
+    let seen = observe(&peer, &db);
+    record(&dir, "redirected", &seen);
+    evidence(
+        &dir,
+        format_args!("escape: {} requests", escape.requests().len()),
+    );
+    assert!(outcome.is_err(), "engine: answered via {outcome:?}");
+    assert!(
+        !seen.requests.is_empty(),
+        "engine: the loopback peer was not reached directly"
+    );
+    assert!(
+        escape.requests().is_empty(),
+        "engine: model traffic escaped via proxy or redirect"
+    );
+    assert!(
+        seen.calls.is_empty() && seen.runs.len() == 1,
+        "engine: effect without a model turn"
     );
 }
 

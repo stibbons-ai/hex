@@ -382,13 +382,20 @@ fn serve(stream: TcpStream, seen: &Mutex<Vec<Value>>, respond: &Responder) {
     let body: Value = serde_json::from_slice(&body).unwrap();
     seen.lock().unwrap().push(body.clone());
     let turn = respond(&body);
+    let mut stream = stream;
+    if let Some(location) = turn["redirect"].as_str() {
+        let _ = write!(
+            stream,
+            "HTTP/1.1 307 Temporary Redirect\r\nlocation: {location}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        );
+        return;
+    }
     let reply = json!({
         "id": "msg_spike", "type": "message", "role": "assistant", "model": "spike-model",
         "content": turn["content"], "stop_reason": turn["stop_reason"],
         "stop_sequence": null, "usage": {"input_tokens": 1, "output_tokens": 1}
     })
     .to_string();
-    let mut stream = stream;
     let _ = write!(
         stream,
         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",

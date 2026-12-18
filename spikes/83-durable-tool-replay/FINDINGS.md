@@ -26,8 +26,9 @@ Run of the same work (attempt 2) through the `RunControl` port.
 - **Effect owner** (`src/run_store.rs`): SQLite (WAL, `synchronous=FULL`). One `BEGIN
   IMMEDIATE` transaction per call logs it in `retry_calls` and creates the retry Run in `runs`
   only if no Run carries its operation identity (`UNIQUE`). The operation identity is UUIDv5
-  of the Conversation's UUID bytes and the provider call id. The table keeps both every committed call (attempts at the
-  owner) and the Runs (effects), so a duplicate effect and a duplicate call are told apart.
+  of the Conversation's UUID bytes and the provider call id. Two tables keep every committed
+  call (`retry_calls`, attempts at the owner) and the Runs (`runs`, effects), so a duplicate
+  effect and a duplicate call are told apart.
 
 "Kill" is SIGKILL of the worker and `restate-server`. Both restart against the same state.
 The harness kills on the worker's `HALT <cut>` line; the worker stops at the cut for good, so
@@ -36,8 +37,8 @@ no timing is guessed.
 ## Results
 
 Three passing runs in a row of `tests/crash.rs` (`--test-threads=1`; three crash cuts, the
-workflow-key refusal and the reused call id; 19 to 21 s each). The model peer and the SQLite
-file sit outside the killed processes and are read directly.
+workflow-key refusal, the reused call id and the model transport; 23 to 24 s each). The model
+peer and the SQLite file sit outside the killed processes and are read directly.
 
 | Cut (test) | At the kill | After restart |
 | --- | --- | --- |
@@ -52,9 +53,9 @@ In every cut:
   `sig-turn-1`, the text, then `tool_use` `toolu_retry_1` with its input. It also carried a
   `tool_result` for `toolu_retry_1` whose text is the retry Run (`{"failed":…,"retry":…,"attempt":2}`).
 - The answer, read from Restate's workflow output after recovery, names that same retry Run.
-- The Restate journal (`sys_journal`) of the finished Conversation had 8 entries: input,
-  `model` run and its notification, `tool` run and its notification, `model` run and its
-  notification, output.
+- Observed in each `evidence.log`, not asserted by a test: the Restate journal (`sys_journal`)
+  of the finished Conversation had 8 entries: input, `model` run and its notification, `tool`
+  run and its notification, `model` run and its notification, output.
 
 What replayed per cut:
 
@@ -82,10 +83,10 @@ the result. With service protocol v7 or later, shared core 8.7.4 caches the resu
 completes the future when `ProposeRunCompletionAck` arrives
 (`restate-sdk-shared-core-8.7.4/src/vm/transitions/journal.rs:894-921`,
 `async_results_state.rs` `enqueue_run_completion_ack`). Before v7 it waits for the stored
-notification. The protocol says that ack or notification means "the result was stored"
-(`service_protocol/generated/dev.restate.service.protocol.rs:157-162`). Observed: killing the
-server right after `ctx.run` returned lost nothing. Which protocol version was negotiated was
-not logged.
+notification. The protocol says the ack is sent once "the proposal was correctly stored and
+replicated" (`restate-sdk-shared-core-8.7.4/service-protocol/dev/restate/service/protocol.proto:245`).
+Observed: killing the server right after `ctx.run` returned lost nothing. Which protocol version
+was negotiated was not logged.
 
 ## Property: one retry per explicit request
 
@@ -132,10 +133,12 @@ mutating effect, deduplicating by operation identity.
 
 | Layer | Runs on | Async? |
 | --- | --- | --- |
-| Application: loop, IDs | one OS thread per running Conversation invocation | no |
+| Application: loop | one OS thread per running Conversation invocation | no |
 | Restate handler, endpoint | the worker's multi-threaded Tokio runtime | yes, only in `src/main.rs` |
 | Rig model call | one OS thread per call, running Rig's own current-thread runtime | inside the adapter only |
-| `retry_workflow` tool and its SQLite control store | Tokio's blocking pool (`spawn_blocking`) | no |
+| `retry_workflow` tool (including the operation ID) and its SQLite control store | Tokio's blocking pool (`spawn_blocking`) | no |
+
+The Conversation ID is parsed and checked against the workflow key in the async handler.
 
 No engine context, macro or Tokio type reaches `src/application.rs`; its only engine-facing
 contract is the two #82 ports. The bridge between the synchronous loop and the async handler is
@@ -153,7 +156,7 @@ Measured on 2026-12-18 with the versions above (one sample each, release build, 
 | Idle worker RSS, 10 s after `READY`, no Conversation | 14,304 KiB |
 | Locked external packages | 303 (137 are the same versions as `spikes/rig-loop`) |
 | Journal per Conversation with one tool call | 8 entries; the model entries hold the full Rig turn, thinking signature included |
-| One crash test (server start, kill, restart, answer) | about 4 to 5 s wall time (suite of 5 above: 19 to 21 s) |
+| One crash test (server start, kill, restart, answer) | about 4 to 5 s wall time (suite of 6 above: 23 to 24 s) |
 
 From #81 (not remeasured): `restate-server` 241,739,040 bytes and 168,720 KiB idle RSS, a
 second supervised stateful service with three unauthenticated loopback APIs, telemetry on by
@@ -182,8 +185,9 @@ Durare was not run here (no bake-off, per the brief). What this experiment adds 
 - **Operational cost is #81's**: Restate is a second service and store against #76's "SQLite
   for V1 application state" and "no standalone broker", while Durare runs in-process.
 
-Neither is selected here; the #81 recommendation (Restate, conditionally) stands with the added
-conditions below.
+Restate is this experiment's stack, not a V1 adoption. No new V1 engine decision is made here;
+#81's conditional Restate recommendation stands, now also backed by Conversation evidence, with
+the added conditions below.
 
 ## Unresolved constraints
 
@@ -199,8 +203,20 @@ conditions below.
   Not tested with a Conversation.
 - **Model identity**: replay sends the stored continuation. #82 shows a changed model id
   silently replays thinking as plain text, so the model must stay fixed for an in-flight Conversation.
-- **Threads**: one loop thread per running invocation, plus one per model call. Concurrency is
-  bounded by Restate's concurrent invocations, not by an adapter pool as #80 recommends.
+- **Threads**: one loop thread per running invocation, plus one per model call, both unbounded
+  `std::thread::spawn`. The only cap is Restate's `concurrent-invocations-limit`, 24000 by
+  default in restate-server 1.8.2: no practical bound. This spike follows #80's isolation but
+  not its bounded pool; V1 needs #80's try-admission in the model and tool adapters.
+- **Model transport**: `--listen` and `--model-url` must be loopback IP literals
+  (`tests/cli.rs`). Rig's shared reqwest client (rig-reqwest 0.47.2) reads proxies from the
+  environment and follows up to 10 redirects across origins with the request body, and #82's
+  `RigAnthropic::new` takes no client of its own. The worker therefore overwrites the proxy
+  environment at startup (dead proxy `127.0.0.1:0` for every host but loopback IPs, CGI mode
+  off). Tested with a hostile proxy environment and a redirect to a host name
+  (`model_traffic_ignores_proxies_and_does_not_follow_redirects_off_loopback_ips`); removing
+  any of the three overrides fails it. Limits: a redirect to another loopback IP and port is
+  still followed; macOS system proxy settings are not compiled into this build
+  (no `client-proxy-system`); V1 should inject its own HTTP client with redirects off.
 - **Retries**: `ctx.run` stops retrying a retryable model or tool failure after 5 attempts, the
   first included (backoff 100 ms to 1 s; the SDK notes actual attempts may exceed the limit),
   then the workflow fails terminally. The tuning is arbitrary.
@@ -216,13 +232,17 @@ conditions below.
   Conversations; real providers; authorization; several tools or turns. One machine, three
   passes plus development runs.
 - **Untested branches**: the loop finishing with an error (`Finished(Err)`) or without an
-  answer; a retryable model error, or a dead model or tool thread; the engine's handling of an
-  unreachable control store (retried, then terminal); an invalid `--run` or `--halt` value.
+  answer; a dead model or tool thread; the engine's handling of an unreachable control store
+  (retried, then terminal); an invalid `--run` or `--halt` value, a missing command or flag;
+  `seed` ignoring an existing Run; a malformed Conversation input; a failed tool outcome on the
+  wire as `is_error`.
   Tested guards: unknown, non-failed and reused-operation targets, an unknown tool name, an
-  absent or malformed `run_id`, and an unopenable store as an infrastructure failure
-  (`tests/owner.rs`); a Conversation ID other than the workflow key and a call id reused in a
-  later turn, a permanent model error (`tests/crash.rs`); a flag without value, an unknown or
-  other command's flag (`tests/cli.rs`).
+  absent or malformed `run_id`, and an unopenable or missing store as an infrastructure failure,
+  the missing file left absent (`tests/owner.rs`); a Conversation ID other than the workflow
+  key and a call id reused in a later turn, a permanent model error, retryable transport errors
+  until terminal (`tests/crash.rs`); a flag without value, an unknown, other command's or
+  repeated flag, non-loopback addresses and an occupied listen port, each exit 2 before any
+  effect (`tests/cli.rs`).
 
 No ADR is contradicted by this spike. Adopting Restate would need the decisions #81 lists
 against ADRs 0005 and 0008.

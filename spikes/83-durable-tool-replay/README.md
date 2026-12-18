@@ -5,8 +5,10 @@ Combines [#80](../async-boundary/README.md)'s isolated async boundary,
 [#82](../rig-loop/README.md)'s Rig client and agent loop in one assistant Conversation that
 is killed around a mutating `retry_workflow` call. Findings for
 [#76](https://github.com/stibbons-ai/hex/issues/76) story 32 are in [FINDINGS.md](FINDINGS.md).
-An experiment: nothing here is part of V1, and no hex service uses it. Synthetic state, loopback
-only, no live model.
+An experiment: nothing here is part of V1, and no hex service uses it. Synthetic state, no live
+model, loopback only: the worker refuses a listen address or model URL that is not a loopback
+IP literal, and routes every other model destination (a configured proxy, a redirect) to a dead
+proxy.
 
 ## Layout
 
@@ -16,20 +18,24 @@ only, no live model.
 | `src/run_store.rs` | `RunControl` over SQLite: the effect owner. One `BEGIN IMMEDIATE` transaction logs the call in `retry_calls` and creates the retry Run in `runs` only if its operation identity (`UNIQUE`) has none. |
 | `src/main.rs` | `conversation-restate`: the Restate adapter (SDK 0.14.0 workflow `ConversationFlow`) and the composition root. |
 | `src/halt.rs` | Test-only crash cuts: print `HALT <cut>`, then stop for good. |
-| `tests/crash.rs`, `tests/support/` | The walkthrough: real restate-server and worker processes, SIGKILL and restart, a scripted model peer; also the workflow-key refusal and a call id reused in a later turn. |
-| `tests/owner.rs`, `tests/cli.rs` | The tool against the real SQLite owner (unknown, non-failed and reused-operation targets, unknown tool, bad `run_id`, unopenable store); CLI flag parsing (missing value, unknown or other command's flag). |
+| `tests/crash.rs`, `tests/support/` | The walkthrough: real restate-server and worker processes, SIGKILL and restart, a scripted model peer; also the workflow-key refusal, a call id reused in a later turn, and model traffic under a hostile proxy environment and a redirect. |
+| `tests/owner.rs`, `tests/cli.rs` | The tool against the real SQLite owner (unknown, non-failed and reused-operation targets, unknown tool, bad `run_id`, unopenable or missing store); the CLI (missing value, unknown, other command's or repeated flag, non-loopback addresses, occupied listen port). |
 
 `conversation-restate seed --db FILE --run RUN_ID --work TEXT` creates the control store with
-one failed Run. `conversation-restate worker --listen ADDR --db FILE --model-url URL [--halt CUT]`
-serves the workflow; `CUT` is `before-effect`, `after-effect` or `after-checkpoint`.
+one failed Run; it is the only command that creates the store.
+`conversation-restate worker --listen IP:PORT --db FILE --model-url http://IP:PORT [--halt CUT]`
+serves the workflow; both addresses are loopback IP literals (`127.0.0.1:…`, `[::1]:…`), and
+`CUT` is `before-effect`, `after-effect` or `after-checkpoint`. Every flag is given at most once.
 
 ## Run
 
 Requires Rust 1.100.1 and macOS on Apple silicon (the pinned `restate-server` build). The
 harness uses the server spike #81 downloads; `RESTATE_SERVER_BIN` overrides its path. State and
-logs go to `target/spike-83/<cut>/` (wiped when that test starts again): `evidence.log` holds the
-model requests, control-store rows, answer and the Restate journal of each run; `*.out`/`*.err`
-hold every process's output.
+logs go to `target/spike-83/<test>/` (wiped when that test starts again): one directory per cut
+(`before-effect/`, `after-effect/`, `after-checkpoint/`) plus `key-mismatch/`,
+`reused-call-id/` and `loopback-transport/`. `evidence.log` holds the model requests and
+control-store rows of each run, and for the cuts the answer and the Restate journal;
+`*.out`/`*.err` hold every process's output.
 
 ```sh
 cd spikes/83-durable-tool-replay

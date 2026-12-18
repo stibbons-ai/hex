@@ -1,11 +1,12 @@
 //! `RunControl` over a SQLite file: the effect owner. Each call is one `BEGIN IMMEDIATE`
 //! transaction that logs the call and creates the retry Run only if its operation identity
-//! has none yet (`UNIQUE`), so a repeated call returns the Run the first one created.
+//! has none yet (`UNIQUE`), so a repeated call for the same failed Run returns the Run the
+//! first one created.
 //! `retry_calls` keeps every committed call, `runs` only the effects.
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::application::{
@@ -35,13 +36,20 @@ pub struct SqliteRuns {
     halt: Option<Halt>,
 }
 
-fn open(path: &Path) -> rusqlite::Result<Connection> {
-    let db = Connection::open(path)?;
+fn open(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
+    let db = Connection::open_with_flags(path, flags)?;
     // FULL: a commit survives a process kill once `retry` returns. Not power loss: without
     // `PRAGMA fullfsync`, macOS `fsync` leaves the drive cache unflushed.
     db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
-    db.execute_batch(SCHEMA)?;
     Ok(db)
+}
+
+/// Only `seed_failed` creates a store; everything else fails on a missing file.
+fn open_existing(path: &Path) -> rusqlite::Result<Connection> {
+    open(
+        path,
+        OpenFlags::default().difference(OpenFlags::SQLITE_OPEN_CREATE),
+    )
 }
 
 impl SqliteRuns {
@@ -54,7 +62,9 @@ impl SqliteRuns {
 
     /// Creates the store with one failed first Run of `work`, unless it exists.
     pub fn seed_failed(&self, run: RunId, work: &str) -> rusqlite::Result<()> {
-        open(&self.path)?.execute(
+        let db = open(&self.path, OpenFlags::default())?;
+        db.execute_batch(SCHEMA)?;
+        db.execute(
             "INSERT OR IGNORE INTO runs (id, work, attempt, status) VALUES (?1, ?2, 1, 'failed')",
             params![run.uuid(), work],
         )?;
@@ -62,7 +72,7 @@ impl SqliteRuns {
     }
 
     fn retry_tx(&self, operation: OperationId, failed: RunId) -> rusqlite::Result<RetryOutcome> {
-        let mut db = open(&self.path)?;
+        let mut db = open_existing(&self.path)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = tx
             .query_row(
@@ -169,7 +179,7 @@ pub fn snapshot(path: &Path) -> rusqlite::Result<(Vec<RunRow>, Vec<CallRow>)> {
     if !path.exists() {
         return Ok((Vec::new(), Vec::new()));
     }
-    let db = open(path)?;
+    let db = open_existing(path)?;
     let runs = db
         .prepare("SELECT id, work, attempt, status, retry_of, operation FROM runs ORDER BY rowid")?
         .query_map([], |row| {
