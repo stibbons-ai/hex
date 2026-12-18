@@ -1,0 +1,13 @@
+[package]
+name = "hex-adapters"
+description = "hex Adapters: configuration, control socket and OS signals"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hex-application = { path = "../hex-application" }
+libc = "0.2.191"
+toml = "1.1.8"

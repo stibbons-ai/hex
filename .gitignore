@@ -29,3 +29,10 @@ expected.json
 **/fixtures/real/
 **/fixtures/private/
 eval-results/
+
+# Real service settings stay local; only the example is committed.
+/config/*
+!/config/hex.example.toml
+
+# Rust workspace build output
+/target/
