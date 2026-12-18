@@ -23,7 +23,9 @@ Run of the same work (attempt 2) through the `RunControl` port.
   from the prompt, and every recorded step comes back from the journal without running its closure.
 - **Model adapter**: #82's `RigAnthropic` (its own current-thread Tokio runtime, 5 s deadline),
   called on a separate thread per call so it never blocks inside Restate's runtime.
-- **Effect owner** (`src/run_store.rs`): SQLite (WAL, `synchronous=FULL`). One `BEGIN
+- **Effect owner** (`src/run_store.rs`): SQLite (WAL, `synchronous=FULL`). A committed
+  transaction survives process death in any synchronous mode; FULL adds a WAL sync per commit
+  for OS crash and power loss (limited on macOS, below). One `BEGIN
   IMMEDIATE` transaction per call logs it in `retry_calls` and creates the retry Run in `runs`
   only if no Run carries its operation identity (`UNIQUE`). The operation identity is UUIDv5
   of the Conversation's UUID bytes and the provider call id. Two tables keep every committed
@@ -37,7 +39,8 @@ no timing is guessed.
 ## Results
 
 Three passing runs in a row of `tests/crash.rs` (`--test-threads=1`; three crash cuts, the
-workflow-key refusal, the reused call id and the model transport; 23 to 24 s each). The model
+workflow-key refusal, the reused call id and the model transport over an http and an https
+redirect; 25 to 26 s each). The model
 peer and the SQLite file sit outside the killed processes and are read directly.
 
 | Cut (test) | At the kill | After restart |
@@ -156,16 +159,15 @@ Measured on 2026-12-18 with the versions above (one sample each, release build, 
 | Idle worker RSS, 10 s after `READY`, no Conversation | 14,304 KiB |
 | Locked external packages | 303 (137 are the same versions as `spikes/rig-loop`) |
 | Journal per Conversation with one tool call | 8 entries; the model entries hold the full Rig turn, thinking signature included |
-| One crash test (server start, kill, restart, answer) | about 4 to 5 s wall time (suite of 6 above: 23 to 24 s) |
+| One crash test (server start, kill, restart, answer) | about 4 to 5 s wall time (suite of 7 above: 25 to 26 s) |
 
 From #81 (not remeasured): `restate-server` 241,739,040 bytes and 168,720 KiB idle RSS, a
 second supervised stateful service with three unauthenticated loopback APIs, telemetry on by
 default, BSL 1.1.
 
 Evidenced in code here: the loop replays from the prompt on every recovery (CPU and
-`validate` per recorded step, no I/O), and the Conversation's history lives in the Restate
-journal. #76 also wants complete Conversations persisted in hex's SQLite, so a V1 design keeps
-two copies or treats the journal as a cache.
+`validate` per recorded step, no I/O). The journal holds the steps of this spike's single user
+message, not a Conversation's history: a workflow's `run` executes once per key (next section).
 
 ### Against Durare, with #81 plus this Conversation
 
@@ -201,6 +203,14 @@ the added conditions below.
   and tool results in Restate's RocksDB until purged.
 - **Deployment**: old deployments must stay reachable until their Conversations finish (#81).
   Not tested with a Conversation.
+- **One message per workflow run**: restate-sdk 0.14.0 runs a workflow's `run` handler
+  "exactly once per workflow instance" and accepts one submit per workflow ID (`lib.rs:176`,
+  `:513`). This spike keys the workflow by Conversation ID and handles one user message, but a
+  Conversation is a root and its replies (GLOSSARY) and #76 keys chat by incoming message. So
+  each user message needs its own invocation (a workflow keyed by message, or a Virtual Object
+  keyed by Conversation with one call per message); the journal holds only that message's
+  steps, and hex's SQLite owns the cross-message history from which the next model turn is
+  rebuilt. Untested here, and not a binding architecture decision.
 - **Model identity**: replay sends the stored continuation. #82 shows a changed model id
   silently replays thinking as plain text, so the model must stay fixed for an in-flight Conversation.
 - **Threads**: one loop thread per running invocation, plus one per model call, both unbounded
@@ -212,14 +222,18 @@ the added conditions below.
   environment and follows up to 10 redirects across origins with the request body, and #82's
   `RigAnthropic::new` takes no client of its own. The worker therefore overwrites the proxy
   environment at startup (dead proxy `127.0.0.1:0` for every host but loopback IPs, CGI mode
-  off). Tested with a hostile proxy environment and a redirect to a host name
-  (`model_traffic_ignores_proxies_and_does_not_follow_redirects_off_loopback_ips`); removing
-  any of the three overrides fails it. Limits: a redirect to another loopback IP and port is
+  off). Tested with a hostile proxy environment (`HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY`
+  naming a loopback stand-in, `NO_PROXY` empty, CGI mode on) and a redirect to a host name, once
+  as `http://localhost:<port>` and once as `https://localhost:<port>`
+  (`model_traffic_ignores_proxies_and_does_not_follow_{http,https}_redirects_off_loopback_ips`).
+  Removing any one override fails at least one of them: `HTTP_PROXY` and CGI off the http case,
+  `HTTPS_PROXY` the https case, `NO_PROXY` both. Limits: a redirect to another loopback IP and port is
   still followed; macOS system proxy settings are not compiled into this build
   (no `client-proxy-system`); V1 should inject its own HTTP client with redirects off.
 - **Retries**: `ctx.run` stops retrying a retryable model or tool failure after 5 attempts, the
   first included (backoff 100 ms to 1 s; the SDK notes actual attempts may exceed the limit),
-  then the workflow fails terminally. The tuning is arbitrary.
+  then the workflow fails terminally. The tuning is arbitrary. Each transport test observes
+  exactly 5 direct requests at the peer.
 - **Store errors**: every rusqlite error becomes the unit `ControlUnavailable` and its cause is
   dropped. A permanent fault (schema, corrupt file) is retried like an outage, then fails with
   only "tool infrastructure failure in retry_workflow". V1 needs typed store errors (#76).
@@ -239,8 +253,8 @@ the added conditions below.
   Tested guards: unknown, non-failed and reused-operation targets, an unknown tool name, an
   absent or malformed `run_id`, and an unopenable or missing store as an infrastructure failure,
   the missing file left absent (`tests/owner.rs`); a Conversation ID other than the workflow
-  key and a call id reused in a later turn, a permanent model error, retryable transport errors
-  until terminal (`tests/crash.rs`); a flag without value, an unknown, other command's or
+  key and a call id reused in a later turn, a permanent model error, a retryable transport
+  error retried to 5 attempts, then terminal (`tests/crash.rs`); a flag without value, an unknown, other command's or
   repeated flag, non-loopback addresses and an occupied listen port, each exit 2 before any
   effect (`tests/cli.rs`).
 

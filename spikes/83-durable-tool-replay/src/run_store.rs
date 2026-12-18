@@ -38,8 +38,9 @@ pub struct SqliteRuns {
 
 fn open(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
     let db = Connection::open_with_flags(path, flags)?;
-    // FULL: a commit survives a process kill once `retry` returns. Not power loss: without
-    // `PRAGMA fullfsync`, macOS `fsync` leaves the drive cache unflushed.
+    // WAL: a commit survives a process kill in any synchronous mode. FULL adds a WAL sync per
+    // commit for OS crash and power loss; on macOS only partly: without `PRAGMA fullfsync`,
+    // `fsync` leaves the drive cache unflushed.
     db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
     Ok(db)
 }
@@ -60,7 +61,8 @@ impl SqliteRuns {
         }
     }
 
-    /// Creates the store with one failed first Run of `work`, unless it exists.
+    /// Creates the store if missing and adds a failed first Run of `work`. A Run that already
+    /// has this ID is kept unchanged, even with a different `work`.
     pub fn seed_failed(&self, run: RunId, work: &str) -> rusqlite::Result<()> {
         let db = open(&self.path, OpenFlags::default())?;
         db.execute_batch(SCHEMA)?;
