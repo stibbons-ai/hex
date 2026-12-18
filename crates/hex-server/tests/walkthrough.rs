@@ -312,6 +312,30 @@ fn at_most_eight_connections_at_once() {
 }
 
 #[test]
+fn survives_a_closed_stderr() {
+    let home = Home::new();
+    let mut server = home.start();
+    // Nobody reads the log any more, e.g. `hex-server 2>&1 | tee log` after tee exited.
+    drop(server.0.as_mut().unwrap().stderr.take());
+
+    // Each closed connection is logged; more of them than there are slots.
+    for _ in 0..12 {
+        drop(UnixStream::connect(home.socket()).unwrap());
+    }
+    // Handlers may briefly fill every slot; once they finish, status answers again.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !home.status().status.success() {
+        assert!(Instant::now() < deadline, "service stopped answering");
+        sleep(Duration::from_millis(100));
+    }
+
+    server.signal(libc::SIGTERM);
+    let out = server.wait();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(!home.socket().exists());
+}
+
+#[test]
 fn one_service_per_socket_and_crash_recovery() {
     let home = Home::new();
     let first = home.start();
