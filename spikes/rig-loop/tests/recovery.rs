@@ -866,3 +866,29 @@ fn tool_infrastructure_failure_ends_the_run_and_retries_only_that_call() {
         assert_eq!(effects(dir).len(), attempt);
     }
 }
+
+#[test]
+fn bare_relative_state_filename_completes_and_persists_in_the_working_directory() {
+    let peer = Peer::start(|_| {
+        message(
+            json!([{"type": "text", "text": "Final: done."}]),
+            "end_turn",
+        )
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rig-loop"))
+        .current_dir(dir.path())
+        .args(["--state", "state.json", "--effects", "effects.log"])
+        .args(["--base-url", &peer.url, "--prompt", "Say done."])
+        .env_remove("RIG_LOOP_HALT")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(peer.requests().len(), 1);
+    let entries = state(dir.path());
+    assert_eq!(entries.as_array().unwrap().len(), 2);
+    assert_eq!(entries[0], json!({"kind": "user", "text": "Say done."}));
+    assert_eq!(entries[1]["kind"], "assistant");
+    assert_eq!(entries[1]["text"], "Final: done.");
+    assert_eq!(entries[1]["tool_calls"], json!([]));
+}
