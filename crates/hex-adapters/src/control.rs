@@ -264,19 +264,35 @@ impl Endpoint {
                     eprintln!("hex-server: control connection refused: {MAX_CONNECTIONS} busy");
                     continue;
                 }
-                active.fetch_add(1, Ordering::Relaxed);
-                let active = &active;
+                let slot = Slot::take(&active);
+                // The closure owns the slot, so it is released exactly once: when the handler
+                // returns or unwinds, or when a failed spawn drops the closure unrun.
                 let spawned = thread::Builder::new().spawn_scoped(scope, move || {
+                    let _slot = slot;
                     handle(stream, status);
-                    active.fetch_sub(1, Ordering::Relaxed);
                 });
                 if let Err(e) = spawned {
-                    active.fetch_sub(1, Ordering::Relaxed);
-                    eprintln!("hex-server: control connection dropped: {e}");
+                    crate::diagnose!("hex-server: control connection dropped: {e}");
                 }
             }
             Ok(())
         })
+    }
+}
+
+/// One of the [`MAX_CONNECTIONS`] connection slots, released on drop.
+struct Slot<'a>(&'a AtomicUsize);
+
+impl<'a> Slot<'a> {
+    fn take(active: &'a AtomicUsize) -> Self {
+        active.fetch_add(1, Ordering::Relaxed);
+        Self(active)
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -320,7 +336,7 @@ fn handle(mut stream: UnixStream, status: &dyn StatusQuery) {
     match peer_uid(&stream) {
         Ok(uid) if uid == euid() => {}
         Ok(uid) => {
-            eprintln!(
+            crate::diagnose!(
                 "hex-server: control connection rejected: peer uid {uid} is not the service's"
             );
             return;
@@ -338,7 +354,7 @@ fn handle(mut stream: UnixStream, status: &dyn StatusQuery) {
         Ok(_) => "error unknown-request\n".into(),
         Err(RequestError::TooLong) => "error request-too-long\n".into(),
         Err(e) => {
-            eprintln!("hex-server: control connection dropped: {e}");
+            crate::diagnose!("hex-server: control connection dropped: {e}");
             return;
         }
     };
@@ -346,7 +362,7 @@ fn handle(mut stream: UnixStream, status: &dyn StatusQuery) {
         .set_write_timeout(Some(REQUEST_DEADLINE))
         .and_then(|()| stream.write_all(reply.as_bytes()));
     if let Err(e) = sent {
-        eprintln!("hex-server: control reply not sent: {}", e.kind());
+        crate::diagnose!("hex-server: control reply not sent: {}", e.kind());
     }
 }
 
