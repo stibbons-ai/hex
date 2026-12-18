@@ -116,6 +116,9 @@ fn malformed_structured_output_is_a_failure_not_an_absent_date() {
     for text in [
         r#"{"document_date":"2026-02-30"}"#,
         r#"{"document_date":"03.11.2026"}"#,
+        r#"{"document_date":"2026/11/03"}"#,
+        r#"{"document_date":"2026/11-03"}"#,
+        r#"{"document_date":"2026-11/03"}"#,
         r#"{}"#,
         r#"{"document_date":null,"extra":1}"#,
         "The date is 2026-11-03.",
@@ -126,6 +129,14 @@ fn malformed_structured_output_is_a_failure_not_an_absent_date() {
             Err(ModelError::Permanent(Cause::InvalidOutput)),
             "{text}"
         );
+    }
+}
+
+#[test]
+fn date_parser_requires_hyphen_separators_in_both_positions() {
+    assert!(DocumentDate::parse("2026-11-03").is_some());
+    for text in ["2026/11/03", "2026/11-03", "2026-11/03", "2026.11.03"] {
+        assert_eq!(DocumentDate::parse(text), None, "{text}");
     }
 }
 

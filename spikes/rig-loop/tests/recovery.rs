@@ -818,6 +818,33 @@ fn unreadable_state_is_a_store_failure_before_any_traffic() {
 }
 
 #[test]
+fn existing_state_that_cannot_be_read_is_never_treated_as_missing() {
+    use rig_loop::transcript::{JsonFileStore, TranscriptStore};
+    use std::os::unix::fs::PermissionsExt;
+
+    // A directory fails to read even for privileged users.
+    let dir = tempfile::tempdir().unwrap();
+    assert!(JsonFileStore::new(dir.path()).load().is_err());
+
+    let peer = Peer::start(scripted);
+    let path = dir.path().join("state.json");
+    let saved = json!([{"kind": "user", "text": "Check alpha and note it."}]).to_string();
+    fs::write(&path, &saved).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    // Privileged readers bypass mode 000; the directory case above still ran.
+    let bypassed = fs::read(&path).is_ok();
+    let output = (!bypassed).then(|| run(&peer, dir.path(), None, &[]));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    if let Some(output) = output {
+        assert_eq!(stderr(&output), "store failure: permission denied");
+        assert!(output.stdout.is_empty());
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+    assert!(effects(dir.path()).is_empty());
+    assert!(peer.requests().is_empty());
+}
+
+#[test]
 fn tool_infrastructure_failure_ends_the_run_and_retries_only_that_call() {
     let peer = Peer::start(|request| match assistant_turns(request) {
         0 => message(
