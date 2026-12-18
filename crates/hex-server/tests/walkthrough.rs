@@ -1,0 +1,377 @@
+//! Operator walkthrough over real processes: the built `hex-server` and `hex-cli` binaries, a
+//! real Unix socket and isolated temporary directories. Needs both binaries, so run it with
+//! `cargo test --workspace` (which builds `hex-cli` too).
+
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use tempfile::TempDir;
+
+const SERVER: &str = env!("CARGO_BIN_EXE_hex-server");
+const SECRET: &str = "SENTINEL-9f3e-do-not-log";
+
+fn cli_binary() -> PathBuf {
+    let path = Path::new(SERVER).with_file_name("hex-cli");
+    assert!(
+        path.exists(),
+        "{} missing: run `cargo test --workspace`",
+        path.display()
+    );
+    path
+}
+
+/// An isolated service home: a private socket directory and a settings file.
+struct Home {
+    dir: TempDir,
+}
+
+impl Home {
+    fn new() -> Self {
+        let dir = tempfile::Builder::new().prefix("hex").tempdir().unwrap();
+        fs::create_dir(dir.path().join("run")).unwrap();
+        fs::set_permissions(dir.path().join("run"), fs::Permissions::from_mode(0o700)).unwrap();
+        let home = Self { dir };
+        home.write_config(&format!("socket = \"{}\"\n", home.socket().display()));
+        home
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.dir.path().join("run/hex.sock")
+    }
+
+    fn config(&self) -> PathBuf {
+        self.dir.path().join("hex.toml")
+    }
+
+    fn write_config(&self, text: &str) {
+        fs::write(self.config(), text).unwrap();
+    }
+
+    fn spawn(&self) -> Child {
+        Command::new(SERVER)
+            .arg("--config")
+            .arg(self.config())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Runs the server to completion, for startups expected to fail.
+    fn run_failing(&self) -> String {
+        let out = run_bounded(self.spawn());
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    }
+
+    fn status(&self) -> Output {
+        Command::new(cli_binary())
+            .arg("--socket")
+            .arg(self.socket())
+            .arg("status")
+            .output()
+            .unwrap()
+    }
+
+    /// Starts the service and waits until the CLI reports it running.
+    fn start(&self) -> Running {
+        let child = Running(Some(self.spawn()));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !self.status().status.success() {
+            assert!(Instant::now() < deadline, "service did not come up");
+            sleep(Duration::from_millis(20));
+        }
+        child
+    }
+}
+
+/// A started service, killed if a failing test leaves it running.
+struct Running(Option<Child>);
+
+impl Running {
+    fn signal(&self, signal: libc::c_int) {
+        let pid = self.0.as_ref().unwrap().id() as libc::pid_t;
+        // SAFETY: plain kill(2) on our own child's pid.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    }
+
+    fn wait(mut self) -> Output {
+        run_bounded(self.0.take().unwrap())
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Waits for `child` to exit, at most 10 s.
+fn run_bounded(mut child: Child) -> Output {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("process did not exit within 10 s");
+        }
+        sleep(Duration::from_millis(10));
+    }
+    child.wait_with_output().unwrap()
+}
+
+fn text(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes).unwrap()
+}
+
+fn exchange(socket: &Path, request: &[u8]) -> String {
+    let mut stream = UnixStream::connect(socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(request).unwrap();
+    let mut reply = String::new();
+    let _ = stream.read_to_string(&mut reply);
+    reply
+}
+
+#[test]
+fn status_round_trip_shutdown_and_restart() {
+    let home = Home::new();
+
+    let down = home.status();
+    assert_eq!(down.status.code(), Some(1));
+    assert!(
+        text(&down.stderr).contains("hex is not running"),
+        "{down:?}"
+    );
+
+    let server = home.start();
+    let up = home.status();
+    assert!(
+        text(&up.stdout).starts_with("hex is running (uptime "),
+        "{up:?}"
+    );
+    let mode = fs::symlink_metadata(home.socket())
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600, "socket mode {mode:o}");
+
+    // A stalled client holding a connection neither blocks others nor graceful shutdown.
+    let stalled = UnixStream::connect(home.socket()).unwrap();
+    assert!(home.status().status.success());
+    assert_eq!(
+        exchange(&home.socket(), b"version\n"),
+        "error unknown-request\n"
+    );
+    assert_eq!(
+        exchange(&home.socket(), &[b'x'; 200]),
+        "error request-too-long\n"
+    );
+
+    let started = Instant::now();
+    server.signal(libc::SIGTERM);
+    let out = server.wait();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    let log = text(&out.stderr);
+    assert!(log.contains("serving status on"), "{log}");
+    assert!(log.contains("no complete request within"), "{log}");
+    assert!(log.ends_with("hex-server: stopped\n"), "{log}");
+    drop(stalled);
+    assert!(!home.socket().exists(), "socket left after shutdown");
+    assert_eq!(home.status().status.code(), Some(1));
+
+    let server = home.start();
+    server.signal(libc::SIGINT);
+    assert!(server.wait().status.success());
+}
+
+#[test]
+fn one_service_per_socket_and_crash_recovery() {
+    let home = Home::new();
+    let first = home.start();
+
+    let err = home.run_failing();
+    assert!(
+        err.contains("another hex service is already using it"),
+        "{err}"
+    );
+    assert!(
+        home.status().status.success(),
+        "competing start broke the live service"
+    );
+
+    // A crash leaves the socket behind; the next start replaces it.
+    first.signal(libc::SIGKILL);
+    first.wait();
+    assert!(home.socket().exists());
+    assert_eq!(home.status().status.code(), Some(1));
+    let second = home.start();
+    second.signal(libc::SIGTERM);
+    assert!(second.wait().status.success());
+}
+
+#[test]
+fn never_replaces_what_is_not_its_socket() {
+    let home = Home::new();
+    fs::write(home.socket(), SECRET).unwrap();
+    let err = home.run_failing();
+    assert!(err.contains("refusing to replace it"), "{err}");
+    assert_eq!(fs::read_to_string(home.socket()).unwrap(), SECRET);
+
+    fs::remove_file(home.socket()).unwrap();
+    let foreign = UnixListener::bind(home.socket()).unwrap();
+    let err = home.run_failing();
+    assert!(err.contains("refusing to replace it"), "{err}");
+    assert!(
+        UnixStream::connect(home.socket()).is_ok(),
+        "foreign listener disturbed"
+    );
+    drop(foreign);
+}
+
+#[test]
+fn invalid_configuration_fails_before_serving_without_leaking_it() {
+    let home = Home::new();
+    let socket = home.socket();
+    for (config, cause) in [
+        (
+            format!("socket = \"{}\"\n{SECRET} = [", socket.display()),
+            "invalid TOML at line 2",
+        ),
+        (
+            format!("socket = \"{}\"\ntoken = \"{SECRET}\"\n", socket.display()),
+            "unknown setting",
+        ),
+        (
+            format!("token = \"{SECRET}\"\n"),
+            "missing setting `socket`",
+        ),
+        (
+            format!("socket = \"{SECRET}/hex.sock\"\n"),
+            "must be an absolute path",
+        ),
+    ] {
+        home.write_config(&config);
+        let err = home.run_failing();
+        assert!(err.contains(cause), "{err}");
+        assert!(!err.contains(SECRET), "leaked: {err}");
+        assert!(!socket.exists());
+    }
+
+    fs::remove_file(home.config()).unwrap();
+    let err = home.run_failing();
+    assert!(err.contains("cannot read: entity not found"), "{err}");
+
+    let out = Command::new(SERVER).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn refuses_an_unsafe_or_missing_socket_directory() {
+    let home = Home::new();
+    let run = home.dir.path().join("run");
+    for mode in [0o750, 0o705, 0o755] {
+        fs::set_permissions(&run, fs::Permissions::from_mode(mode)).unwrap();
+        let err = home.run_failing();
+        assert!(
+            err.contains("with no group or other access"),
+            "{mode:o}: {err}"
+        );
+        assert!(!home.socket().exists());
+    }
+
+    // A symlink to a private directory is refused too: the check is on the path as given.
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::rename(&run, home.dir.path().join("real")).unwrap();
+    std::os::unix::fs::symlink(home.dir.path().join("real"), &run).unwrap();
+    let err = home.run_failing();
+    assert!(err.contains("not a symlink"), "{err}");
+
+    fs::remove_file(&run).unwrap();
+    let err = home.run_failing();
+    assert!(err.contains("its directory does not exist"), "{err}");
+}
+
+/// Another account is denied by the OS (private directory, 0600 socket) and, once those are
+/// opened up, by the peer check in code. Needs passwordless `sudo` to run the CLI as `nobody`;
+/// CI runs it on Linux with `-- --ignored`.
+#[test]
+#[ignore = "needs passwordless sudo; run with -- --ignored"]
+fn another_account_is_denied() {
+    let home = Home::new();
+    let server = home.start();
+
+    // `nobody` cannot reach into the test's private temporary directory, so copy the CLI out.
+    let bin = tempfile::Builder::new()
+        .prefix("hex-cli")
+        .tempdir()
+        .unwrap();
+    fs::set_permissions(bin.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    let cli = bin.path().join("hex-cli");
+    fs::copy(cli_binary(), &cli).unwrap();
+    let as_nobody = || {
+        Command::new("sudo")
+            .args(["-n", "-u", "nobody"])
+            .arg(&cli)
+            .arg("--socket")
+            .arg(home.socket())
+            .arg("status")
+            .output()
+            .unwrap()
+    };
+
+    let out = as_nobody();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(text(&out.stderr).contains("permission denied"), "{out:?}");
+
+    // Open every OS layer up: only the in-code peer check is left.
+    for dir in [home.dir.path(), &home.dir.path().join("run")] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::set_permissions(home.socket(), fs::Permissions::from_mode(0o666)).unwrap();
+    let out = as_nobody();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(text(&out.stderr).contains("without answering"), "{out:?}");
+    assert!(home.status().status.success());
+
+    server.signal(libc::SIGTERM);
+    let out = server.wait();
+    assert!(
+        text(&out.stderr).contains("is not the service's"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn the_example_settings_are_valid() {
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/hex.example.toml");
+    let out = run_bounded(
+        Command::new(SERVER)
+            .arg("--config")
+            .arg(example)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    // It gets past validation and stops at the placeholder's missing directory.
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("its directory does not exist"),
+        "{out:?}"
+    );
+}

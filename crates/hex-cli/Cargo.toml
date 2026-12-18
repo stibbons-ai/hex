@@ -1,0 +1,11 @@
+[package]
+name = "hex-cli"
+description = "Local hex CLI: queries the service over its control socket only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# No dependencies by design: the CLI reaches the service only through its Unix socket, never
+# over TCP or by opening service state (crates/hex-server/tests/boundaries.rs).

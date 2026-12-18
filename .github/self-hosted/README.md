@@ -22,8 +22,9 @@ The switches are independent. An enabled platform runs **instead of** its hosted
 
 Skipped hosted jobs report their required check names as successful. The self-hosted check
 names (`gate`, `linux`, `macos`, `stale`) must therefore be required too; skipped, they pass.
-`linux` runs `cargo fmt --check`, clippy and tests on stable, then `cargo test --locked` on
-Rust 1.100.1, for `crates/hex-sync`. `macos` runs the same stable commands; MSRV stays on Linux.
+`linux` runs `cargo fmt --all --check`, clippy and tests on stable, then `cargo test --workspace
+--locked` on Rust 1.100.1, for the whole Rust workspace. `macos` runs the same stable commands;
+MSRV stays on Linux.
 
 ## Trust rule
 

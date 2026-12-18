@@ -1,21 +1,23 @@
 hex third-party notices
 =======================
 
-hex is MIT licensed (see LICENSE). Its only runnable production code is the
-Rust crate crates/hex-sync; spikes/composition (#79), spikes/async-boundary
-(#80), spikes/rig-loop (#82), spikes/81-intake-recovery (#81) and
+hex is MIT licensed (see LICENSE). Its production code is the Rust workspace
+under crates/ (hex-sync, the service, its CLI and their libraries), locked by
+the root Cargo.lock; spikes/composition (#79), spikes/async-boundary (#80),
+spikes/rig-loop (#82), spikes/81-intake-recovery (#81) and
 spikes/83-durable-tool-replay (#83) are non-production experiments.
 Dependencies keep their own licences. Spikes #81 and #83 have their own
 lockfiles and notices in spikes/81-intake-recovery/THIRD_PARTY_NOTICES and
 spikes/83-durable-tool-replay/THIRD_PARTY_NOTICES.
 
-The first list below holds every external package in crates/hex-sync/Cargo.lock
-as resolved by
+The first list below holds every external package in the root Cargo.lock as
+resolved by
 
-  cargo metadata --locked --format-version 1 --manifest-path crates/hex-sync/Cargo.toml
+  cargo metadata --locked --format-version 1
 
 including transitive, target-specific (Windows, UEFI, Linux) and
-dev-dependencies: 54 packages, all from crates.io. The second list holds every
+dev-dependencies: 54 packages, all from crates.io. tools/licences/gate.mjs
+checks that list against the lock file and the allowed licences. The second list holds every
 external package in spikes/rig-loop/Cargo.lock as resolved by
 
   cargo metadata --locked --format-version 1 --manifest-path spikes/rig-loop/Cargo.toml
@@ -53,8 +55,8 @@ and LICENSE-APACHE at the root of their upstream repository
 When updating any of these Cargo.lock files, regenerate this file from the same
 metadata.
 
-Packages: crates/hex-sync
--------------------------
+Packages: Cargo.lock
+--------------------
 
 anstream 1.0.0
   Licence: MIT OR Apache-2.0
