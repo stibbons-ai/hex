@@ -30,6 +30,22 @@ fn failed_run(store: &SqliteRuns, work: &str) -> RunId {
     run
 }
 
+fn run_tool(
+    store: &SqliteRuns,
+    name: &str,
+    arguments: Value,
+) -> Result<ToolOutcome, ToolInfraError> {
+    RetryWorkflowTool {
+        conversation: conversation(),
+        control: store,
+    }
+    .run(&ToolCall {
+        id: "call_bad".into(),
+        name: name.into(),
+        arguments,
+    })
+}
+
 fn call(store: &SqliteRuns, call_id: &str, run: RunId) -> ToolOutcome {
     RetryWorkflowTool {
         conversation: conversation(),
@@ -44,6 +60,63 @@ fn call(store: &SqliteRuns, call_id: &str, run: RunId) -> ToolOutcome {
 }
 
 /// Model output the tool cannot act on fails back to the model without reaching the owner.
+#[test]
+fn unknown_tools_and_bad_run_ids_reach_no_owner() {
+    let (path, store) = fresh_store("bad-calls");
+    let failed = failed_run(&store, "w-a");
+    let id = failed.to_string();
+    let cases = [
+        ("delete_workflow", json!({ "run_id": id }), "unknown tool"),
+        ("retry_workflow", json!({}), "run_id must be a Run ID"),
+        (
+            "retry_workflow",
+            json!({ "run_id": 7 }),
+            "run_id must be a Run ID",
+        ),
+        (
+            "retry_workflow",
+            json!({ "run_id": id.to_uppercase() }),
+            "run_id must be a Run ID",
+        ),
+        (
+            "retry_workflow",
+            json!({ "run_id": failed.uuid().to_string() }),
+            "run_id must be a Run ID",
+        ),
+    ];
+    for (name, arguments, error) in cases {
+        assert_eq!(
+            run_tool(&store, name, arguments.clone()).expect("no infrastructure failure"),
+            ToolOutcome::Failed(error.into()),
+            "{name} {arguments}"
+        );
+    }
+    let (runs, calls) = snapshot(&path).unwrap();
+    assert_eq!(runs.len(), 1, "no Run created: {runs:?}");
+    assert!(calls.is_empty(), "no call reached the owner: {calls:?}");
+}
+
+/// An owner that cannot open its store is an infrastructure failure, not a model-visible one.
+#[test]
+fn an_unopenable_store_is_an_infrastructure_failure() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("owner-store-is-a-dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = SqliteRuns::new(&dir, None);
+    let run = RunId::from_uuid(Uuid::now_v7());
+    let error = run_tool(
+        &store,
+        "retry_workflow",
+        json!({ "run_id": run.to_string() }),
+    )
+    .expect_err("unopenable store");
+    assert_eq!(error.tool, "retry_workflow");
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        0,
+        "nothing written"
+    );
+}
+
 #[test]
 fn an_operation_reused_for_another_run_is_refused() {
     let (path, store) = fresh_store("reuse");
