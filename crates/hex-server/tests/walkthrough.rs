@@ -324,6 +324,18 @@ fn never_replaces_what_is_not_its_socket() {
     let err = home.run_failing();
     assert!(err.contains("refusing to replace it"), "{err}");
     assert_eq!(fs::read_to_string(home.socket()).unwrap(), SECRET);
+    // Same for a live socket: a crash leftover's `.bound` does not let it go.
+    fs::remove_file(home.socket()).unwrap();
+    let foreign = UnixListener::bind(home.socket()).unwrap();
+    let ino = inode(&home.socket());
+    let err = home.run_failing();
+    assert!(err.contains("refusing to replace it"), "{err}");
+    assert_eq!(inode(&home.socket()), ino, "foreign socket replaced");
+    assert!(
+        UnixStream::connect(home.socket()).is_ok(),
+        "foreign socket gone"
+    );
+    drop(foreign);
 
     // A `.bound` link without its socket is not removed either.
     fs::remove_file(home.socket()).unwrap();

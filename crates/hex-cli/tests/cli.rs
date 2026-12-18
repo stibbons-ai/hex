@@ -173,3 +173,14 @@ fn shows_only_a_well_formed_status_never_peer_content() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn an_overlong_socket_path_is_not_blamed_on_authorization() {
+    // Longer than `sun_path` on every supported OS; rejected before contacting anything.
+    let socket = std::env::temp_dir().join("a".repeat(120)).join("hex.sock");
+    let out = status(&socket);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(err.contains("control socket:"), "{err}");
+    assert!(!err.contains("not authorized"), "{err}");
+}
