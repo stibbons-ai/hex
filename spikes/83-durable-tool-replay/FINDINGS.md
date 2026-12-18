@@ -3,9 +3,9 @@
 Evidence for [#76](https://github.com/stibbons-ai/hex/issues/76) story 32 ("restarting the
 assistant does not launch a second manual retry"), not an adoption decision. Observed on
 2026-12-18, macOS 27.2 (Apple silicon), Rust 1.100.1, with Restate Rust SDK 0.14.0,
-`restate-server` 1.8.2, `rig-core` 0.47.2 and `rusqlite` 0.44.0 (bundled SQLite). Every
-result below comes from `tests/crash.rs`, run with the commands in [README.md](README.md#run);
-each test's `target/spike-83/<cut>/evidence.log` keeps the observations.
+`restate-server` 1.8.2, `rig-core` 0.47.2 and `rusqlite` 0.44.0 (bundled SQLite).
+Crash and replay observations come from `tests/crash.rs`, run with the commands in
+[README.md](README.md#run); each test records them in `target/spike-83/<test>/evidence.log`.
 
 ## What ran
 
@@ -25,7 +25,7 @@ Run of the same work (attempt 2) through the `RunControl` port.
   called on a separate thread per call so it never blocks inside Restate's runtime.
 - **Effect owner** (`src/run_store.rs`): SQLite (WAL, `synchronous=FULL`). A committed
   transaction survives process death in any synchronous mode; FULL adds a WAL sync per commit
-  for OS crash and power loss (limited on macOS, below). One `BEGIN
+  for OS crash and power loss. This spike does not test either. One `BEGIN
   IMMEDIATE` transaction per call logs it in `retry_calls` and creates the retry Run in `runs`
   only if no Run carries its operation identity (`UNIQUE`). The operation identity is UUIDv5
   of the Conversation's UUID bytes and the provider call id. Two tables keep every committed
@@ -88,8 +88,8 @@ completes the future when `ProposeRunCompletionAck` arrives
 `async_results_state.rs` `enqueue_run_completion_ack`). Before v7 it waits for the stored
 notification. The protocol says the ack is sent once "the proposal was correctly stored and
 replicated" (`restate-sdk-shared-core-8.7.4/service-protocol/dev/restate/service/protocol.proto:245`).
-Observed: killing the server right after `ctx.run` returned lost nothing. Which protocol version
-was negotiated was not logged.
+The crash test observed reuse of the recorded result without a second owner call. It does not
+independently observe acknowledgement, and the negotiated protocol version was not logged.
 
 ## Property: one retry per explicit request
 
@@ -167,7 +167,8 @@ default, BSL 1.1.
 
 Evidenced in code here: the loop replays from the prompt on every recovery (CPU and
 `validate` per recorded step, no I/O). The journal holds the steps of this spike's single user
-message, not a Conversation's history: a workflow's `run` executes once per key (next section).
+message, not a Conversation's history: a workflow's `run` executes once per key (see
+[Unresolved constraints](#unresolved-constraints)).
 
 ### Against Durare, with #81 plus this Conversation
 

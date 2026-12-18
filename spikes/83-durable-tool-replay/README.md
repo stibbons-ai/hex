@@ -18,7 +18,7 @@ proxy.
 | `src/run_store.rs` | `RunControl` over SQLite: the effect owner. One `BEGIN IMMEDIATE` transaction logs the call in `retry_calls` and creates the retry Run in `runs` only if its operation identity (`UNIQUE`) has none. |
 | `src/main.rs` | `conversation-restate`: the Restate adapter (SDK 0.14.0 workflow `ConversationFlow`) and the composition root. |
 | `src/halt.rs` | Test-only crash cuts: print `HALT <cut>`, then stop for good. |
-| `tests/crash.rs`, `tests/support/` | The walkthrough: real restate-server and worker processes, SIGKILL and restart, a scripted model peer; also the workflow-key refusal, a call id reused in a later turn, and model traffic under a hostile proxy environment and a redirect. |
+| `tests/crash.rs`, `tests/support/` | The walkthrough: real restate-server and worker processes, SIGKILL and restart, a scripted model peer; also the workflow-key refusal, a call id reused in a later turn, and model traffic under a hostile proxy environment with HTTP and HTTPS redirects tested separately. |
 | `tests/owner.rs`, `tests/cli.rs` | The tool against the real SQLite owner (unknown, non-failed and reused-operation targets, unknown tool, bad `run_id`, unopenable or missing store); the CLI (missing value, unknown, other command's or repeated flag, non-loopback addresses, occupied listen port). |
 
 `conversation-restate seed --db FILE --run RUN_ID --work TEXT` creates the control store if
