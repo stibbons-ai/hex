@@ -36,10 +36,10 @@ the Nth saved assistant turn, saved tool result, or tool effect of that run.
 - `model.rs`: `ModelError` (retryable/permanent + a redacted `Cause`), `DocumentDate`, and the
   separate `DateExtractor` port whose outcome is `Found(date)` or `Absent`; every failure is an
   error, never `Absent`.
-- `rig_anthropic.rs`: the only module that uses Rig. Owns a current-thread Tokio runtime and a
-  per-call deadline, so Rig's async stays inside the adapter.
+- `rig_anthropic.rs`: owns model requests and replay through Rig, a current-thread Tokio runtime
+  and a per-call deadline. The synchronous CLI in `main.rs` constructs Rig's `AnthropicConfig`.
 
-## Observed (`cargo test --locked`: 1 unit, 2 loop, 7 extraction, 10 recovery tests)
+## Observed (`cargo test --locked`)
 
 Recovery (`tests/recovery.rs`, real process aborts, one scripted peer that answers by how many
 assistant turns a request holds, so any regenerated turn would show as a duplicate request):
@@ -82,10 +82,11 @@ assistant turns a request holds, so any regenerated turn would show as a duplica
   stored result. Replay sends text and `tool_use` blocks in their checked canonical form,
   never the stored provider item: Rig would send an edited `native.item` (other input, name or
   text) as written, since its fingerprint covers only the canonical fields. Observed: such edits
-  replay as the neutral values. Only the thinking block replays its stored item (with its
-  signature) and is not cross-checked (nothing neutral duplicates it). A reasoning part must
-  hold a current native item by Rig's own test (present, not marked edited, fingerprint matching
-  its canonical fields) of type `thinking` (`redacted_thinking` when redacted); otherwise Rig
+  replay as the neutral values. Reasoning and allowed opaque blocks replay their stored items
+  when Rig considers them current and the origin matches. No neutral field duplicates a thinking
+  block's signature. A reasoning part must hold a current native item by Rig's own test
+  (present, not marked edited, fingerprint matching its canonical fields) of type `thinking`
+  (`redacted_thinking` when redacted); otherwise Rig
   would send the stored text as an unsigned `text` block. Observed: edited reasoning text and a
   removed native item are each refused; a genuine `redacted_thinking` turn resumes with its block
   replayed byte for byte. This is a consistency guard, not authenticity or origin binding: the
@@ -96,12 +97,12 @@ assistant turns a request holds, so any regenerated turn would show as a duplica
   `Permanent(InvalidState)` before any effect or request, while hosted `server_tool_use` and
   `web_search_tool_result` blocks replay as stored. Not checked: whether an
   Anthropic text item carries data beyond Rig's canonical text and citations; it would not
-  replay. A turn
-  whose stored `origin` model differs from the adapter's (a changed model id between restarts)
-  passes the check and replays canonically: observed, the thinking text goes out as a plain
-  `text` block (`plan`) with no signature. A foreign continuation `format` is rebuilt from the neutral fields
-  and resumes, but the thinking block is gone from the replayed turn (the continuation data is
-  required, not decorative). On both paths, before format selection, a stored turn with an empty
+  replay. The restart tests reject both reasoning type swaps: signed as redacted and redacted
+  as signed. A stored `origin` model that differs from the adapter's passes the check and
+  replays canonically. With a changed model id, the thinking text went out as an unsigned
+  `text` block (`plan`). Use trusted checkpoints and keep the model fixed. A foreign
+  continuation `format` is rebuilt from the neutral fields and resumes, but the thinking block
+  is gone from the replayed turn. On both paths, before format selection, a stored turn with an empty
   tool name, an empty call id, a call id repeated in the turn (also when edited alike in both
   copies) or arguments that do not reach the wire unchanged (a JSON string or array; Rig would
   send a parsed object or `{}`) → `Permanent(InvalidState)` before any effect or request. A
@@ -120,9 +121,10 @@ Loop (`tests/agent_loop.rs`, library with an in-memory store and fake ports):
 
 Extraction (`tests/extraction.rs`, library against the peer):
 
-- A PDF goes out as a native `document` block (`source.type` `base64`, `application/pdf`); an
-  image as a native `image` block (`image/png`). Both decode to the exact input bytes, including
-  non-UTF-8 bytes. The request carries `output_config.format` with the JSON schema.
+- A PDF goes out as a native `document` block (`source.type` `base64`, `application/pdf`); PNG
+  and JPEG go out as native `image` blocks (`image/png` and `image/jpeg`). Each decodes to the
+  exact input bytes, including non-UTF-8 bytes. The request carries `output_config.format`
+  with the JSON schema.
 - Model id changes the wire: with `claude-opus-5-5` the request body carries
   `thinking: {"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"drop_block"}}`,
   which the adapter never set; with the synthetic `spike-model` (used by every other test and the
@@ -190,9 +192,9 @@ log or conversation storage; the loop, persistence, limits and recovery are hex'
   `Image`). Coverage differs per wire and Rig converts what a wire cannot carry (its Anthropic
   encoder sends a non-PDF base64 document as text), so each provider hex enables needs its own
   wire test.
-- Async: `Model::call` needs a Tokio runtime with time and I/O drivers; a per-adapter
-  current-thread runtime with `block_on` keeps business logic synchronous. The adapter bounds every
-  call with its own deadline.
+- Async: `Model::call` needs a Tokio runtime with time and I/O drivers. This adapter uses a
+  current-thread runtime with `block_on`; call it from outside a Tokio runtime. Each call has a
+  deadline. [#80](https://github.com/stibbons-ai/hex/issues/80) covers the separate V1 async-boundary spike.
 - Weight: 140 locked packages with no TLS. A real provider needs `rig-core`'s `rustls` feature,
   which resolved to 235 packages (including CDLA-Permissive-2.0 roots), all MIT-compatible.
 

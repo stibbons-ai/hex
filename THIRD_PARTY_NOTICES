@@ -3,7 +3,7 @@ hex third-party notices
 
 hex is MIT licensed (see LICENSE). Its only runnable production code is the
 Rust crate crates/hex-sync; spikes/composition (#79), spikes/async-boundary
-(#80), the test-only spikes/rig-loop (#82) and spikes/81-intake-recovery (#81)
+(#80), spikes/rig-loop (#82) and spikes/81-intake-recovery (#81)
 are non-production experiments. Dependencies keep their own licences. Spike
 #81 has its own lockfile and notices in
 spikes/81-intake-recovery/THIRD_PARTY_NOTICES.

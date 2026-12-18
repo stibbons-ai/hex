@@ -46,7 +46,7 @@ Scheduling, the log format, exit codes and limits: [crates/hex-sync/README.md](c
 
 ## Development
 
-Design and testing rules for humans and agents. [#76](https://github.com/stibbons-ai/hex/issues/76) is the authority for V1 (planned, not a runnable workspace); only `crates/hex-sync` exists today. It uses Rust edition 2024. [`spikes/`](spikes/composition/README.md) holds non-production experiments; [`spikes/rig-loop`](spikes/rig-loop/README.md) is a test-only spike for [#82](https://github.com/stibbons-ai/hex/issues/82), not wired into anything, also on edition 2024. Before designing, read the list in [docs/agents/domain.md](docs/agents/domain.md#before-designing-read-these).
+Design and testing rules for humans and agents. [#76](https://github.com/stibbons-ai/hex/issues/76) is the authority for V1 (planned, not a runnable workspace); `crates/hex-sync` is the only production crate. It uses Rust edition 2024. [`spikes/`](spikes/composition/README.md) holds non-production experiments, including the standalone Rust 2024 binary [`spikes/rig-loop`](spikes/rig-loop/README.md) for [#82](https://github.com/stibbons-ai/hex/issues/82). Before designing, read the list in [docs/agents/domain.md](docs/agents/domain.md#before-designing-read-these).
 
 ### Design
 
