@@ -16,7 +16,8 @@ only, no live model.
 | `src/run_store.rs` | `RunControl` over SQLite: the effect owner. One `BEGIN IMMEDIATE` transaction logs the call in `retry_calls` and creates the retry Run in `runs` only if its operation identity (`UNIQUE`) has none. |
 | `src/main.rs` | `conversation-restate`: the Restate adapter (SDK 0.14.0 workflow `ConversationFlow`) and the composition root. |
 | `src/halt.rs` | Test-only crash cuts: print `HALT <cut>`, then stop for good. |
-| `tests/crash.rs`, `tests/support/` | The walkthrough: real restate-server and worker processes, SIGKILL and restart, a scripted model peer. |
+| `tests/crash.rs`, `tests/support/` | The walkthrough: real restate-server and worker processes, SIGKILL and restart, a scripted model peer; also the workflow-key refusal. |
+| `tests/owner.rs`, `tests/cli.rs` | The tool against the real SQLite owner (unknown, non-failed and reused-operation targets); CLI flag parsing. |
 
 `conversation-restate seed --db FILE --run RUN_ID --work TEXT` creates the control store with
 one failed Run. `conversation-restate worker --listen ADDR --db FILE --model-url URL [--halt CUT]`
@@ -39,7 +40,7 @@ cargo test --locked -- --test-threads=1
 
 A missing or different server fails the crash tests with `harness: restate-server 1.8.2 not
 runnable`, never a skip. `harness:` failures are setup or timeouts (inconclusive); `engine:`
-failures are observed property violations.
+failures are observed property violations, including a Conversation that failed terminally.
 
 ## Dependencies
 

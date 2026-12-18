@@ -275,11 +275,18 @@ impl Server {
         );
     }
 
-    /// The workflow's output once it completed successfully.
-    pub fn output(&self, key: &str) -> Option<Value> {
+    /// The workflow's output once it completed, `Err` with the message if it failed
+    /// terminally. Ingress marks a terminal failure with `"source":"invocation"`; anything
+    /// else (470 not completed, 404, ingress errors, no connection) is `None`: not yet.
+    pub fn output(&self, key: &str) -> Option<Result<Value, String>> {
         let path = format!("/restate/workflow/ConversationFlow/{key}/output");
-        match http(self.ingress, "GET", &path, None) {
-            Ok((200, body)) => Some(serde_json::from_str(&body).expect("harness: output JSON")),
+        let (status, body) = http(self.ingress, "GET", &path, None).ok()?;
+        let body: Value = serde_json::from_str(&body).ok()?;
+        match status {
+            200 => Some(Ok(body)),
+            _ if body["source"] == "invocation" => {
+                Some(Err(body["message"].as_str().unwrap_or_default().to_owned()))
+            }
             _ => None,
         }
     }

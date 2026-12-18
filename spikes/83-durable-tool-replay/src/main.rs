@@ -48,7 +48,8 @@ fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let command = args.next().ok_or("missing command")?;
     let mut flags = HashMap::new();
-    while let (Some(flag), Some(value)) = (args.next(), args.next()) {
+    while let Some(flag) = args.next() {
+        let value = args.next().ok_or(format!("{flag} needs a value"))?;
         flags.insert(flag, value);
     }
     let flag = |name: &str| {

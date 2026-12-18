@@ -65,17 +65,26 @@ impl SqliteRuns {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = tx
             .query_row(
-                "SELECT id, attempt FROM runs WHERE operation = ?1",
+                "SELECT id, attempt, retry_of FROM runs WHERE operation = ?1",
                 params![operation.uuid()],
-                |row| Ok((row.get::<_, Uuid>(0)?, row.get::<_, u32>(1)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, Uuid>(0)?,
+                        row.get::<_, u32>(1)?,
+                        RunId::from_uuid(row.get(2)?),
+                    ))
+                },
             )
             .optional()?;
         let outcome = match existing {
-            Some((retry, attempt)) => RetryOutcome::Started(RetryRun {
-                failed,
-                retry: RunId::from_uuid(retry),
-                attempt,
-            }),
+            Some((retry, attempt, retried)) if retried == failed => {
+                RetryOutcome::Started(RetryRun {
+                    failed,
+                    retry: RunId::from_uuid(retry),
+                    attempt,
+                })
+            }
+            Some((_, _, retried)) => RetryOutcome::OperationReused { retried },
             None => {
                 let work = tx
                     .query_row(
@@ -109,7 +118,7 @@ impl SqliteRuns {
         };
         let retry = match outcome {
             RetryOutcome::Started(run) => Some(run.retry.uuid()),
-            RetryOutcome::NotRetryable => None,
+            RetryOutcome::NotRetryable | RetryOutcome::OperationReused { .. } => None,
         };
         tx.execute(
             "INSERT INTO retry_calls (operation, failed, retry) VALUES (?1, ?2, ?3)",

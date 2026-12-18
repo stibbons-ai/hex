@@ -116,11 +116,7 @@ fn worker(
     process
 }
 
-/// Runs the Conversation to the cut, kills worker and server, restarts both and waits for
-/// the answer. Returns what was observed at the kill and after recovery, and the answer.
-fn crash_at(halt: Halt) -> (Observed, Observed, String) {
-    let dir = scratch(halt.name());
-    let db = dir.join("control.db");
+fn seed(db: &Path) {
     let seeded = Command::new(env!("CARGO_BIN_EXE_conversation-restate"))
         .args([
             "seed",
@@ -134,6 +130,14 @@ fn crash_at(halt: Halt) -> (Observed, Observed, String) {
         .status()
         .expect("harness: seed");
     assert!(seeded.success(), "harness: seed exited {seeded}");
+}
+
+/// Runs the Conversation to the cut, kills worker and server, restarts both and waits for
+/// the answer. Returns what was observed at the kill and after recovery, and the answer.
+fn crash_at(halt: Halt) -> (Observed, Observed, String) {
+    let dir = scratch(halt.name());
+    let db = dir.join("control.db");
+    seed(&db);
     let peer = ModelPeer::start(script);
     let mut server = Server::new(&dir);
     server.start();
@@ -155,7 +159,8 @@ fn crash_at(halt: Halt) -> (Observed, Observed, String) {
     let mut second = worker(&dir, 2, port, &db, &peer, None);
     let answer = eventually("Conversation answer", Duration::from_secs(60), || {
         server.output(CONVERSATION)
-    });
+    })
+    .unwrap_or_else(|e| panic!("engine: Conversation failed: {e}"));
     let recovered = observe(&peer, &db);
     record(&dir, "recovered", &recovered);
     evidence(&dir, format_args!("answer: {answer}"));
@@ -247,6 +252,40 @@ fn assert_recovered(seen: &Observed, answer: &str) -> RunRow {
     );
     assert_eq!(answer, format!("Retried: {expected}"), "engine: answer");
     retry
+}
+
+/// The operation identity is bound to the workflow key, so a Conversation whose ID differs
+/// from it must fail before any model or tool step.
+#[test]
+fn a_conversation_id_other_than_the_workflow_key_is_refused() {
+    let dir = scratch("key-mismatch");
+    let db = dir.join("control.db");
+    seed(&db);
+    let peer = ModelPeer::start(script);
+    let mut server = Server::new(&dir);
+    server.start();
+    let port = free_port();
+    let _worker = worker(&dir, 1, port, &db, &peer, None);
+    server.register(port);
+    let other = "cnv_0190c6a2-5d1e-7c3a-9b0e-4f6a2d8c1e03";
+    server.start_conversation(
+        CONVERSATION,
+        &json!({"id": other, "prompt": format!("Please retry {FAILED}.")}),
+    );
+    let outcome = eventually("Conversation outcome", Duration::from_secs(60), || {
+        server.output(CONVERSATION)
+    });
+    let seen = observe(&peer, &db);
+    record(&dir, "refused", &seen);
+    assert_eq!(
+        outcome,
+        Err("Conversation ID differs from the workflow key".into()),
+        "engine: terminal refusal"
+    );
+    assert!(
+        seen.requests.is_empty() && seen.calls.is_empty() && seen.runs.len() == 1,
+        "engine: model or effect activity on a refused Conversation"
+    );
 }
 
 #[test]

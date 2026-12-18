@@ -121,6 +121,8 @@ pub enum RetryOutcome {
     Started(RetryRun),
     /// No failed Run with this ID.
     NotRetryable,
+    /// The operation identity already retried another Run; nothing was created.
+    OperationReused { retried: RunId },
 }
 
 /// The effect owner could not be reached or did not commit.
@@ -181,6 +183,10 @@ impl ToolRunner for RetryWorkflowTool<'_> {
             Ok(RetryOutcome::NotRetryable) => {
                 Ok(ToolOutcome::Failed(format!("{failed} is not a failed Run")))
             }
+            Ok(RetryOutcome::OperationReused { retried }) => Ok(ToolOutcome::Failed(format!(
+                "call {} already retried {retried}; {failed} was not retried",
+                call.id
+            ))),
             Err(ControlUnavailable) => Err(ToolInfraError {
                 tool: call.name.clone(),
             }),

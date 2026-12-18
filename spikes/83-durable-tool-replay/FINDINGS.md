@@ -35,8 +35,9 @@ no timing is guessed.
 
 ## Results
 
-Three passing runs of the suite in a row (`--test-threads=1`, about 14 s each). The model
-peer and the SQLite file sit outside the killed processes and are read directly.
+Three passing runs of the suite in a row at commit `e6c146db` (`--test-threads=1`, about 14 s
+each); after the round-1 fixes the crash suite, now with the workflow-key refusal, passed in
+16.4 s. The model peer and the SQLite file sit outside the killed processes and are read directly.
 
 | Cut (test) | At the kill | After restart |
 | --- | --- | --- |
@@ -99,6 +100,11 @@ Scope and limits of the property:
 
 - One explicit request means one provider call id in one recorded assistant turn. A model
   that asks twice in different turns creates two operation identities and two retries, by design.
+- The identity assumes provider call ids are unique within a Conversation. Anthropic's are;
+  OpenAI-compatible or local providers may emit per-turn ids such as `call_0`. The owner
+  refuses an identity reused for another Run (tool fails with "already retried", nothing
+  created, call logged) instead of reporting a retry it did not make, but a reused id still
+  loses that second request (`tests/owner.rs`).
 - The owner must be hex's own transactional store. An effect without dedup by operation
   identity (SMTP, a remote API without idempotency keys) repeats across the gap.
 - The model turn is safe only once it is journaled. A crash after the provider answered and
@@ -130,7 +136,8 @@ crate boundary: the single crate also links Restate, Rig and SQLite. V1 would sp
 
 ### Costs
 
-Measured here (one sample each, release build, Darwin arm64):
+Measured here at commit `e6c146db` (one sample each, release build, Darwin arm64; the round-1
+fixes since add only a guard branch and tests):
 
 | | Value |
 | --- | --- |
@@ -192,6 +199,12 @@ conditions below.
   before its ack; Restate pausing after its retry budget; workflow versioning with in-flight
   Conversations; real providers; authorization; several tools or turns. One machine, three
   passes plus development runs.
+- **Untested branches**: the loop finishing with an error (`Finished(Err)`) or without an
+  answer; a permanent or retryable model error, or a dead model or tool thread; an
+  unreachable control store (`ControlUnavailable`); an unknown tool name or invalid `run_id`;
+  an invalid `--run` or `--halt` value. Tested guards: unknown, non-failed and reused-operation
+  targets (`tests/owner.rs`), a Conversation ID other than the workflow key (`tests/crash.rs`),
+  a flag without value (`tests/cli.rs`).
 
 No ADR is contradicted by this spike. Adopting Restate would need the decisions #81 lists
 against ADRs 0005 and 0008.
