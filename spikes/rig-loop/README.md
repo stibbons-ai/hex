@@ -83,8 +83,15 @@ assistant turns a request holds, so any regenerated turn would show as a duplica
   never the stored provider item: Rig would send an edited `native.item` (other input, name or
   text) as written, since its fingerprint covers only the canonical fields. Observed: such edits
   replay as the neutral values. Only the thinking block replays its stored item (with its
-  signature) and is not cross-checked (nothing neutral duplicates it); a stored reasoning item
-  whose `type` is not `thinking` (`redacted_thinking` when redacted), or an opaque item of type
+  signature) and is not cross-checked (nothing neutral duplicates it). A reasoning part must
+  hold a current native item by Rig's own test (present, not marked edited, fingerprint matching
+  its canonical fields) of type `thinking` (`redacted_thinking` when redacted); otherwise Rig
+  would send the stored text as an unsigned `text` block. Observed: edited reasoning text and a
+  removed native item are each refused; a genuine `redacted_thinking` turn resumes with its block
+  replayed byte for byte. This is a consistency guard, not authenticity or origin binding: the
+  fingerprint is unkeyed, so an edit inside the item (its thinking or signature) still replays
+  as stored, and edited text with a recomputed fingerprint would pass (read from Rig, not
+  tested). A reasoning part failing the guard, or an opaque item of type
   `text`, `tool_use`, `thinking` or `redacted_thinking` (Rig never decodes those as opaque) →
   `Permanent(InvalidState)` before any effect or request, while hosted `server_tool_use` and
   `web_search_tool_result` blocks replay as stored. Not checked: whether an

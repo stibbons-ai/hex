@@ -156,15 +156,20 @@ fn assistant_message(turn: &AssistantTurn) -> Result<Message, ModelError> {
                 AssistantContent::Text(_) | AssistantContent::ToolCall(_) => {
                     *part = part.canonical();
                 }
+                // Without a current native item (absent, edited or fingerprint
+                // mismatch) Rig would send the stored text as an unsigned text block.
                 AssistantContent::Reasoning(reasoning) => {
                     let expected = if reasoning.redacted {
                         "redacted_thinking"
                     } else {
                         "thinking"
                     };
-                    if reasoning.native.as_ref().is_some_and(|n| {
-                        n.item.get("type").and_then(|t| t.as_str()) != Some(expected)
-                    }) {
+                    if part
+                        .native_item()
+                        .and_then(|i| i.get("type"))
+                        .and_then(|t| t.as_str())
+                        != Some(expected)
+                    {
                         return Err(invalid);
                     }
                 }

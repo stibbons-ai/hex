@@ -404,7 +404,7 @@ fn edit_first_turn(dir: &Path, edit: impl FnOnce(&mut Value)) {
 #[test]
 fn continuation_disagreeing_with_neutral_fields_is_refused_before_any_effect() {
     type Tamper = fn(&mut Value);
-    let tampers: [(&str, Tamper); 13] = [
+    let tampers: [(&str, Tamper); 15] = [
         // A different valid tool: the loop would run it, the replay name the other.
         ("name", |turn| {
             turn["tool_calls"][0]["name"] = json!("record_note")
@@ -461,6 +461,16 @@ fn continuation_disagreeing_with_neutral_fields_is_refused_before_any_effect() {
                 "type": "tool_use", "id": "toolu_9", "name": "lookup", "input": {"key": "beta"}
             })
         }),
+        // Rig replays reasoning without a current native item as unsigned text.
+        ("reasoning_text_edited", |turn| {
+            turn["continuation"]["data"]["content"][0]["text"] = json!("INJECTED")
+        }),
+        ("reasoning_native_removed", |turn| {
+            turn["continuation"]["data"]["content"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("native");
+        }),
         ("opaque_text", |turn| {
             turn["continuation"]["data"]["content"]
                 .as_array_mut()
@@ -514,6 +524,29 @@ fn server_tool_blocks_replay_after_restart() {
     assert_eq!(replayed[0], server_use);
     assert_eq!(replayed[1], server_result);
     assert_eq!(replayed[2]["id"], "toolu_1");
+}
+
+#[test]
+fn redacted_thinking_replays_after_restart() {
+    let redacted = json!({"type": "redacted_thinking", "data": "opaque-payload"});
+    let block = redacted.clone();
+    let peer = Peer::start(move |request| match assistant_turns(request) {
+        0 => message(
+            json!([
+                block,
+                {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"key": "alpha"}}
+            ]),
+            "tool_use",
+        ),
+        _ => message(json!([{"type": "text", "text": "Final."}]), "end_turn"),
+    });
+    let dir = after_first_turn(&peer);
+    let output = run(&peer, dir.path(), None, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(effects(dir.path()), ["toolu_1 lookup"]);
+    let replayed = &peer.requests()[1]["messages"][1]["content"];
+    assert_eq!(replayed[0], redacted);
+    assert_eq!(replayed[1]["id"], "toolu_1");
 }
 
 #[test]
