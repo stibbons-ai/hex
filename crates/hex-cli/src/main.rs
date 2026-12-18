@@ -7,6 +7,8 @@ use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: hex-cli --socket <path> status";
@@ -66,27 +68,43 @@ fn io_error(e: io::Error) -> StatusError {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => StatusError::NotRunning,
         io::ErrorKind::PermissionDenied => StatusError::Denied,
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => StatusError::TimedOut,
-        io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe => StatusError::NoReply,
+        // macOS fails setting a timeout (EINVAL) on a socket the service already closed.
+        io::ErrorKind::ConnectionReset
+        | io::ErrorKind::BrokenPipe
+        | io::ErrorKind::InvalidInput => StatusError::NoReply,
         kind => StatusError::Io(kind),
     }
+}
+
+/// Time left before `deadline`, or `TimedOut` once it has passed.
+fn remaining(deadline: Instant) -> Result<Duration, StatusError> {
+    Some(deadline.saturating_duration_since(Instant::now()))
+        .filter(|left| !left.is_zero())
+        .ok_or(StatusError::TimedOut)
 }
 
 /// Asks the service for its status; returns its uptime in seconds.
 fn status(socket: &Path) -> Result<u64, StatusError> {
     let deadline = Instant::now() + DEADLINE;
-    let mut stream = UnixStream::connect(socket).map_err(io_error)?;
+    // `connect` has no timeout and blocks while a stalled service's backlog is full (Linux),
+    // so it runs on a thread that is abandoned at the deadline; exiting ends it.
+    let (sender, receiver) = mpsc::channel();
+    let path = socket.to_owned();
+    thread::spawn(move || sender.send(UnixStream::connect(path)));
+    let mut stream = receiver
+        .recv_timeout(remaining(deadline)?)
+        .map_err(|_| StatusError::TimedOut)?
+        .map_err(io_error)?;
     stream
-        .set_write_timeout(Some(DEADLINE))
+        .set_write_timeout(Some(remaining(deadline)?))
         .and_then(|()| stream.write_all(b"status\n"))
         .map_err(io_error)?;
     let mut buf = [0u8; MAX_REPLY];
     let mut len = 0;
     let line = loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(StatusError::TimedOut);
-        }
-        stream.set_read_timeout(Some(remaining)).map_err(io_error)?;
+        stream
+            .set_read_timeout(Some(remaining(deadline)?))
+            .map_err(io_error)?;
         match stream.read(&mut buf[len..]) {
             Ok(0) => return Err(StatusError::NoReply),
             Ok(n) => len += n,

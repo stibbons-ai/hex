@@ -24,7 +24,9 @@ Skipped hosted jobs report their required check names as successful. The self-ho
 names (`gate`, `linux`, `macos`, `stale`) must therefore be required too; skipped, they pass.
 `linux` runs `cargo fmt --all --check`, clippy and tests on stable, then `cargo test --workspace
 --locked` on Rust 1.100.1, for the whole Rust workspace. `macos` runs the same stable commands;
-MSRV stays on Linux.
+MSRV stays on Linux. The runner images need neither passwordless `sudo` nor Node: the
+walkthrough's distinct-user test (`accounts (ubuntu-latest)`, `accounts (macos-latest)`) and the
+licence gate (`licences`) always run hosted, for every event and switch, and must be required.
 
 ## Trust rule
 
@@ -72,9 +74,10 @@ rely on TLS and rustup manifest hashes, not an independent signature check.
    repositories and public jobs, and make each runner controller provision for this workflow's
    `push` and `pull_request_target` runs of its job (`linux` or `macos`).
 3. Add `gate`, `linux`, `macos` and `stale` to the `main` ruleset's required checks, keeping
-   `check (ubuntu-latest)`, `check (macos-latest)` and `msrv`, and require branches to be up
+   `check (ubuntu-latest)`, `check (macos-latest)`, `msrv`, `accounts (ubuntu-latest)`,
+   `accounts (macos-latest)` and `licences`, and require branches to be up
    to date before merging: self-hosted jobs build the PR head, not GitHub's merge commit.
-   Confirm on a PR with both switches off that all seven report success. Never set a switch
+   Confirm on a PR with both switches off that all ten report success. Never set a switch
    before both: with only the hosted checks required, a self-hosted run that never starts
    leaves every required check green.
 4. Verify the group restriction and disposable VM policy before setting one switch to `true`.

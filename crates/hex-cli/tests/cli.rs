@@ -3,10 +3,12 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::net::UnixListener;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::thread;
+use std::time::{Duration, Instant};
 
 const CLI: &str = env!("CARGO_BIN_EXE_hex-cli");
 
@@ -37,6 +39,80 @@ fn peer(socket: &PathBuf, reply: &'static [u8]) -> thread::JoinHandle<Vec<u8>> {
         stream.write_all(reply).unwrap();
         request.to_vec()
     })
+}
+
+/// Runs the CLI's status query, killing it after 10 s so a hang fails the test instead of
+/// stalling it. Returns its output and how long it took.
+fn status_bounded(socket: &PathBuf) -> (Output, Duration) {
+    let started = Instant::now();
+    let mut child = Command::new(CLI)
+        .arg("--socket")
+        .arg(socket)
+        .arg("status")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > Duration::from_secs(10) {
+            child.kill().unwrap();
+            panic!("hex-cli did not exit within 10 s");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    (child.wait_with_output().unwrap(), started.elapsed())
+}
+
+#[test]
+fn a_silent_service_times_out() {
+    let dir = scratch("silent");
+    let socket = dir.join("hex.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    // Reads the request, never answers, holds the connection until the CLI goes away.
+    let peer = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.read_to_end(&mut Vec::new());
+    });
+    let (out, took) = status_bounded(&socket);
+    peer.join().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no answer within 3s"),
+        "{out:?}"
+    );
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+unsafe extern "C" {
+    fn listen(fd: i32, backlog: i32) -> i32;
+}
+
+#[test]
+fn a_service_with_a_full_backlog_fails_within_the_deadline() {
+    let dir = scratch("backlog");
+    let socket = dir.join("hex.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    // SAFETY: re-listens on a valid listening socket with a backlog of 1 (macOS reads 0 as 128).
+    assert_eq!(unsafe { listen(listener.as_raw_fd(), 1) }, 0);
+    // Never accepted. Once the backlog is full, further connects block (Linux) or are refused
+    // (macOS); blocked ones are released when the listener closes.
+    for _ in 0..4 {
+        let socket = socket.clone();
+        thread::spawn(move || UnixStream::connect(socket));
+    }
+    thread::sleep(Duration::from_millis(200));
+
+    let (out, took) = status_bounded(&socket);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        err.contains("no answer within 3s") || err.contains("hex is not running"),
+        "{err}"
+    );
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    drop(listener);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

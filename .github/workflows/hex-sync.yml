@@ -26,9 +26,6 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      # Runs hex-cli as `nobody` through passwordless sudo, which hosted Linux runners have.
-      - if: runner.os == 'Linux'
-        run: cargo test --locked -p hex-server --test walkthrough -- --ignored
 
   check-macos:
     name: check (macos-latest)
@@ -50,6 +47,24 @@ jobs:
         with:
           toolchain: "1.100.1"
       - run: cargo test --workspace --locked
+
+  # accounts and licences always run hosted, whatever the switches: self-hosted runners have no
+  # passwordless sudo or Node. Both are required checks (.github/self-hosted/README.md).
+  accounts:
+    name: accounts (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # The walkthrough runs target/debug/hex-cli, which `cargo test -p hex-server` does not build.
+      - run: cargo build --locked -p hex-cli
+      # Runs only hex-cli (as `nobody`) and `mkdir` (as root) through passwordless sudo, which
+      # hosted runners have; the PR's service and tests run as the runner user.
+      - run: cargo test --locked -p hex-server --test walkthrough -- --ignored
 
   licences:
     runs-on: ubuntu-latest

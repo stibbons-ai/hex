@@ -97,6 +97,7 @@ pub enum EndpointError {
     DirectoryNotPrivate,
     AlreadyRunning,
     Occupied,
+    StrayMarker,
     Io(&'static str, io::Error),
 }
 
@@ -112,8 +113,13 @@ impl fmt::Display for EndpointError {
             ),
             Self::AlreadyRunning => f.write_str("another hex service is already using it"),
             Self::Occupied => f.write_str(
-                "the path is taken by something else (a file, or a socket another program is \
-                 listening on); refusing to replace it",
+                "the path is taken by something that is not a socket an earlier hex service \
+                 marked as its own (a file, another program's socket, or a socket without its \
+                 `<socket>.bound` link); refusing to replace it. If nothing uses it, remove it",
+            ),
+            Self::StrayMarker => f.write_str(
+                "`<socket>.bound` exists without the socket it marks; refusing to guess whose it \
+                 is. If no hex service runs, remove it",
             ),
             Self::Io(operation, e) => write!(f, "cannot {operation}: {e}"),
         }
@@ -123,11 +129,34 @@ impl fmt::Display for EndpointError {
 impl std::error::Error for EndpointError {}
 
 /// A bound control socket. Holds `<socket>.lock` for its lifetime, so only one service binds
-/// a given path; removes the socket when dropped.
+/// a given path, and `<socket>.bound`, a hard link to its socket that marks the socket as its
+/// own; removes both when dropped, the socket only if it is still the one it bound.
 pub struct Endpoint {
     listener: UnixListener,
     path: PathBuf,
+    marker: PathBuf,
+    /// `(dev, ino)` of the bound socket; `marker` keeps the inode from being reused.
+    identity: (u64, u64),
     _lock: File,
+}
+
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = OsString::from(path);
+    name.push(suffix);
+    name.into()
+}
+
+fn identity(meta: &fs::Metadata) -> (u64, u64) {
+    (meta.dev(), meta.ino())
+}
+
+/// The path's metadata without following a symlink; `None` if nothing is there.
+fn inspect(path: &Path) -> Result<Option<fs::Metadata>, EndpointError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(EndpointError::Io("inspect the path", e)),
+    }
 }
 
 impl Endpoint {
@@ -144,15 +173,13 @@ impl Endpoint {
             Err(e) => return Err(EndpointError::Io("inspect its directory", e)),
         }
 
-        let mut lock_path = OsString::from(path);
-        lock_path.push(".lock");
         let lock = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(&lock_path)
+            .open(sibling(path, ".lock"))
             .map_err(|e| EndpointError::Io("open its lock file", e))?;
         // SAFETY: `lock` owns a valid open descriptor for the duration of the call.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
@@ -162,18 +189,22 @@ impl Endpoint {
             });
         }
 
-        // Holding the lock, no other hex service owns the path: a socket nobody listens on is
-        // left over from a crash. Anything else is not ours to remove.
-        match fs::symlink_metadata(path) {
-            Ok(meta) if meta.file_type().is_socket() => match UnixStream::connect(path) {
-                Ok(_) => return Err(EndpointError::Occupied),
-                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => fs::remove_file(path)
-                    .map_err(|e| EndpointError::Io("remove a stale socket", e))?,
-                Err(e) => return Err(EndpointError::Io("probe the existing socket", e)),
-            },
-            Ok(_) => return Err(EndpointError::Occupied),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(EndpointError::Io("inspect the path", e)),
+        // Holding the lock, no other hex service is using the path. A socket is left over from
+        // a crashed hex service only if `<socket>.bound` is a hard link to it: while that link
+        // exists the inode cannot be reused, so a matching `(dev, ino)` is the same socket.
+        // Liveness is never probed by connecting. Anything else is not ours to remove.
+        let marker = sibling(path, ".bound");
+        match (inspect(path)?, inspect(&marker)?) {
+            (None, None) => {}
+            (Some(found), Some(mark))
+                if found.file_type().is_socket() && identity(&found) == identity(&mark) =>
+            {
+                fs::remove_file(path).map_err(|e| EndpointError::Io("remove a stale socket", e))?;
+                fs::remove_file(&marker)
+                    .map_err(|e| EndpointError::Io("remove a stale socket", e))?;
+            }
+            (None, Some(_)) => return Err(EndpointError::StrayMarker),
+            (Some(_), _) => return Err(EndpointError::Occupied),
         }
 
         // SAFETY: `umask` only swaps the process file mode mask; restored right after `bind`.
@@ -182,9 +213,20 @@ impl Endpoint {
         // SAFETY: as above.
         unsafe { libc::umask(previous) };
         let listener = bound.map_err(|e| EndpointError::Io("bind", e))?;
+        let marked = fs::hard_link(path, &marker).and_then(|()| fs::symlink_metadata(&marker));
+        let identity = match marked {
+            Ok(meta) => identity(&meta),
+            Err(e) => {
+                // Bound under the lock a moment ago, so the socket is ours.
+                let _ = fs::remove_file(path);
+                return Err(EndpointError::Io("mark the socket as bound", e));
+            }
+        };
         let endpoint = Self {
             listener,
             path: path.to_owned(),
+            marker,
+            identity,
             _lock: lock,
         };
         endpoint
@@ -240,8 +282,12 @@ impl Endpoint {
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        // Still holding the lock, so the path is ours.
-        let _ = fs::remove_file(&self.path);
+        // Remove only what is still ours: the path may have been replaced while serving.
+        for path in [&self.path, &self.marker] {
+            if fs::symlink_metadata(path).is_ok_and(|meta| identity(&meta) == self.identity) {
+                let _ = fs::remove_file(path);
+            }
+        }
     }
 }
 
