@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { allowed, check } from "./gate.mjs";
 
@@ -39,6 +44,31 @@ test("rejects a disallowed, missing or mislisted licence and a stale or missing 
     "toml 1.0.0: THIRD_PARTY_NOTICES lists Apache-2.0, metadata says MIT",
     "libc 0.2.191: listed but not in Cargo.lock",
   ]);
+});
+
+// Runs the gate CLI in a temp dir whose stub `cargo` prints `meta`, so the exit status is real.
+function runGate(t, meta, noticesText) {
+  const dir = mkdtempSync(join(tmpdir(), "licence-gate-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, "metadata.json"), JSON.stringify(meta));
+  writeFileSync(join(dir, "cargo"), `#!/bin/sh\nexec cat "${join(dir, "metadata.json")}"\n`, { mode: 0o755 });
+  writeFileSync(join(dir, "THIRD_PARTY_NOTICES"), noticesText);
+  return spawnSync(process.execPath, [fileURLToPath(new URL("./gate.mjs", import.meta.url))], {
+    cwd: dir,
+    env: { ...process.env, PATH: `${dir}:${process.env.PATH}` },
+    encoding: "utf8",
+  });
+}
+
+test("CLI exits 1 on a disallowed licence and 0 when the notices match", (t) => {
+  const bad = runGate(t, metadata(["gpl", "1.0.0", "GPL-3.0-only"]), notices(["gpl 1.0.0", "GPL-3.0-only"]));
+  assert.equal(bad.status, 1, bad.stdout + bad.stderr);
+  assert.match(bad.stderr, /gpl 1\.0\.0: licence not allowed/);
+  assert.doesNotMatch(bad.stdout, /packages ok/);
+
+  const ok = runGate(t, metadata(["libc", "0.2.191", "MIT"]), notices(["libc 0.2.191", "MIT"]));
+  assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+  assert.match(ok.stdout, /licence gate: 1 packages ok/);
 });
 
 test("rejects notices without the workspace section", () => {
