@@ -2,8 +2,8 @@
 //! service opens itself (no public endpoint), and answers go out through the Web API.
 //!
 //! Admission happens here, before anything is logged, queued or answered: only a plain,
-//! unedited `message` event from the one allowed human, in a direct message, in the configured
-//! workspace becomes a [`ChatRequest`]. Everything else is acknowledged and dropped with a fixed
+//! unedited `message` event from the one allowed human, in the configured direct message (the
+//! Main channel), in the configured workspace becomes a [`ChatRequest`]. Everything else is acknowledged and dropped with a fixed
 //! reason that names no ID and quotes no text. Every envelope is acknowledged as soon as it is
 //! read, before it is decoded, so Slack never redelivers because hex was busy.
 
@@ -19,7 +19,7 @@ use tungstenite::{Message, WebSocket};
 use ureq::Agent;
 
 use crate::diagnose;
-use crate::http::{self, CallError, Stream, Tls, Url};
+use crate::http::{self, CallError, Dialer, Stream, Tls, Url};
 use crate::secret::Secret;
 use crate::signal::ShutdownSignal;
 
@@ -27,7 +27,8 @@ use crate::signal::ShutdownSignal;
 pub const API_DEADLINE: Duration = Duration::from_secs(10);
 /// Deadline for the best-effort typing indication; a stall delays an answer at most this long.
 pub const TYPING_DEADLINE: Duration = Duration::from_secs(3);
-/// Deadline for connecting and the WebSocket handshake.
+/// Deadline for connecting, name resolution, TLS and the WebSocket handshake together, and for
+/// each later write.
 const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
 /// How often the reader wakes without traffic, to notice shutdown.
 const TICK: Duration = Duration::from_millis(250);
@@ -48,8 +49,8 @@ pub struct SlackSettings {
     pub team: ChatId,
     /// The one human allowed to talk to the assistant (`U…` or `W…`).
     pub allowed_user: ChatId,
-    /// The direct message where hex reaches that user unprompted (`D…`). Answers never go
-    /// here by default; they go to the Conversation they answer.
+    /// The direct message where hex reaches that user unprompted (`D…`), and the only one it
+    /// answers in. Answers go to the Conversation they answer, never to this setting.
     pub main_channel: ChatId,
     pub api: Url,
 }
@@ -70,6 +71,7 @@ pub enum Denied {
     EditedOrSystem,
     FromABot,
     NotADirectMessage,
+    NotTheMainChannel,
     SenderNotAllowed,
     Malformed,
 }
@@ -83,6 +85,7 @@ impl fmt::Display for Denied {
             Self::EditedOrSystem => "an edit, deletion or system message",
             Self::FromABot => "from a bot or app",
             Self::NotADirectMessage => "not in a direct message",
+            Self::NotTheMainChannel => "not in the configured direct message",
             Self::SenderNotAllowed => "sender not allowed",
             Self::Malformed => "malformed message",
         })
@@ -136,6 +139,9 @@ pub fn admit(settings: &SlackSettings, payload: &serde_json::Value) -> Result<Ch
     let channel = event.channel.as_deref().unwrap_or("");
     if event.channel_type.as_deref() != Some("im") || !channel.starts_with('D') {
         return Err(Denied::NotADirectMessage);
+    }
+    if channel != settings.main_channel.as_str() {
+        return Err(Denied::NotTheMainChannel);
     }
     if event.user.as_deref() != Some(settings.allowed_user.as_str()) {
         return Err(Denied::SenderNotAllowed);
@@ -285,9 +291,10 @@ pub struct SocketMode<'a> {
 impl SocketMode<'_> {
     pub fn run(&self, deliver: &dyn Fn(ChatRequest)) {
         let agent = http::agent(self.tls, API_DEADLINE);
+        let mut dialer = Dialer::default();
         let mut backoff = MIN_BACKOFF;
         loop {
-            match self.connection(&agent, deliver, &mut backoff) {
+            match self.connection(&agent, &mut dialer, deliver, &mut backoff) {
                 Ended::Shutdown => return,
                 Ended::Reconnect(why) => diagnose!("hex-server: slack: reconnecting: {why}"),
                 Ended::Failed(why) => diagnose!("hex-server: slack: connection failed: {why}"),
@@ -303,10 +310,11 @@ impl SocketMode<'_> {
     fn connection(
         &self,
         agent: &Agent,
+        dialer: &mut Dialer,
         deliver: &dyn Fn(ChatRequest),
         backoff: &mut Duration,
     ) -> Ended {
-        let mut socket = match self.open(agent) {
+        let mut socket = match self.open(agent, dialer, CONNECT_DEADLINE) {
             Ok(socket) => socket,
             Err(ended) => return ended,
         };
@@ -356,8 +364,14 @@ impl SocketMode<'_> {
         }
     }
 
-    /// Opens a Socket Mode connection: asks the Web API for a URL, then connects to it.
-    fn open(&self, agent: &Agent) -> Result<WebSocket<Stream>, Ended> {
+    /// Opens a Socket Mode connection: asks the Web API for a URL, then connects to it within
+    /// `within`, or until shutdown.
+    fn open(
+        &self,
+        agent: &Agent,
+        dialer: &mut Dialer,
+        within: Duration,
+    ) -> Result<WebSocket<Stream>, Ended> {
         let opened = call(
             agent,
             &self.settings.api,
@@ -372,26 +386,35 @@ impl SocketMode<'_> {
             .as_deref()
             .and_then(|raw| Url::websocket(raw).ok())
             .ok_or_else(|| Ended::Failed("apps.connections.open: unusable URL".into()))?;
-        let stream = Stream::connect(&url, self.tls, CONNECT_DEADLINE)
-            .map_err(|e| Ended::Failed(format!("connect: {}", e.kind())))?;
+        let deadline = Instant::now() + within;
+        let shutdown = || self.shutdown.wait(Duration::ZERO);
+        let stream = Stream::connect(&url, self.tls, deadline, dialer, &shutdown).map_err(|e| {
+            match e.kind() {
+                io::ErrorKind::Interrupted => Ended::Shutdown,
+                kind => Ended::Failed(format!("connect: {kind}")),
+            }
+        })?;
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_MESSAGE))
             .max_frame_size(Some(MAX_MESSAGE));
-        let (socket, _) =
-            tungstenite::client::client_with_config(url.as_str(), stream, Some(config)).map_err(
-                |e| {
-                    Ended::Failed(match e {
-                        tungstenite::HandshakeError::Failure(e) => {
-                            format!("handshake: {}", ws_error(&e))
-                        }
-                        tungstenite::HandshakeError::Interrupted(_) => "handshake timed out".into(),
-                    })
-                },
-            )?;
+        let mut handshake =
+            tungstenite::client::client_with_config(url.as_str(), stream, Some(config));
+        // The stream fails past the deadline, and pauses (`Interrupted`) to let shutdown in.
+        let mut socket = loop {
+            match handshake {
+                Ok((socket, _)) => break socket,
+                Err(tungstenite::HandshakeError::Interrupted(_)) if shutdown() => {
+                    return Err(Ended::Shutdown);
+                }
+                Err(tungstenite::HandshakeError::Interrupted(mid)) => handshake = mid.handshake(),
+                Err(tungstenite::HandshakeError::Failure(e)) => {
+                    return Err(Ended::Failed(format!("handshake: {}", ws_error(&e))));
+                }
+            }
+        };
         socket
-            .get_ref()
-            .tcp()
-            .set_read_timeout(Some(TICK))
+            .get_mut()
+            .established(TICK, CONNECT_DEADLINE)
             .map_err(|e| Ended::Failed(format!("configure: {}", e.kind())))?;
         Ok(socket)
     }
@@ -451,6 +474,10 @@ fn ws_error(e: &tungstenite::Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
     use super::*;
 
     fn settings() -> SlackSettings {
@@ -506,6 +533,10 @@ mod tests {
         });
         for (changes, want) in [
             (serde_json::json!({"user": "U2"}), Denied::SenderNotAllowed),
+            (
+                serde_json::json!({"channel": "D2"}),
+                Denied::NotTheMainChannel,
+            ),
             (serde_json::json!({"user": null}), Denied::SenderNotAllowed),
             (
                 serde_json::json!({"channel_type": "channel", "channel": "C1"}),
@@ -555,5 +586,130 @@ mod tests {
         ] {
             assert_eq!(admit(&settings(), &other).unwrap_err(), Denied::NotAnEvent);
         }
+    }
+
+    /// A Web API peer whose `apps.connections.open` always hands out `ws://127.0.0.1:{ws_port}`.
+    fn api(ws_port: u16) -> Url {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                // Read the whole request, so closing does not reset the connection.
+                let mut reader = BufReader::new(&stream);
+                let (mut line, mut length) = (String::new(), 0);
+                while reader.read_line(&mut line).unwrap() > 2 {
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                        length = n.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                let body = format!(r#"{{"ok":true,"url":"ws://127.0.0.1:{ws_port}/link"}}"#);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Url::http(&format!("http://127.0.0.1:{port}/api")).unwrap()
+    }
+
+    /// Opens against a WebSocket peer at `ws_port`; returns the outcome and how long it took.
+    fn open(
+        ws_port: u16,
+        within: Duration,
+        shutdown: &ShutdownSignal,
+    ) -> (Result<WebSocket<Stream>, Ended>, Duration) {
+        let settings = SlackSettings {
+            api: api(ws_port),
+            ..settings()
+        };
+        let app = Secret::parse("xapp-x", "xapp-").unwrap();
+        let socket_mode = SocketMode {
+            settings: &settings,
+            app: &app,
+            tls: None,
+            shutdown,
+        };
+        let started = Instant::now();
+        let opened = socket_mode.open(
+            &http::agent(None, API_DEADLINE),
+            &mut Dialer::default(),
+            within,
+        );
+        (opened, started.elapsed())
+    }
+
+    #[test]
+    fn a_stalled_or_trickling_handshake_ends_at_one_deadline() {
+        let shutdown = ShutdownSignal::install().unwrap();
+        // Accepted by the kernel, never answered.
+        let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
+        // Answers the handshake one byte at a time, never finishing it.
+        let trickling = TcpListener::bind("127.0.0.1:0").unwrap();
+        let trickling_port = trickling.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for stream in trickling.incoming() {
+                let mut stream = stream.unwrap();
+                thread::spawn(move || {
+                    for byte in b"HTTP/1.1 101 Switching Protocols\r\n".iter().cycle() {
+                        if stream.write_all(&[*byte]).is_err() {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                });
+            }
+        });
+        for port in [stalled.local_addr().unwrap().port(), trickling_port] {
+            let (opened, took) = open(port, Duration::from_millis(600), &shutdown);
+            match opened {
+                Err(Ended::Failed(why)) => assert_eq!(why, "handshake: I/O: timed out"),
+                other => panic!("{:?}", other.map(drop)),
+            }
+            assert!(took < Duration::from_secs(2), "{took:?}");
+        }
+    }
+
+    #[test]
+    fn shutdown_ends_an_open_in_progress() {
+        let shutdown = ShutdownSignal::install().unwrap();
+        let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = stalled.local_addr().unwrap().port();
+        let (opened, took) = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(300));
+                shutdown.raise();
+            });
+            open(port, Duration::from_secs(30), &shutdown)
+        });
+        assert!(
+            matches!(opened, Err(Ended::Shutdown)),
+            "{:?}",
+            opened.map(drop)
+        );
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    #[test]
+    fn web_api_calls_end_at_their_deadline() {
+        let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = Url::http(&format!(
+            "http://127.0.0.1:{}",
+            stalled.local_addr().unwrap().port()
+        ))
+        .unwrap();
+        let bot = Secret::parse("xoxb-x", "xoxb-").unwrap();
+        let agent = http::agent(None, Duration::from_millis(300));
+        let called = call(
+            &agent,
+            &api,
+            "chat.postMessage",
+            &bot,
+            &serde_json::json!({}),
+        );
+        assert_eq!(called.err(), Some(ChannelError::Timeout));
     }
 }

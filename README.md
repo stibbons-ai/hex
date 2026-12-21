@@ -132,10 +132,11 @@ or deduplication yet ([#97](https://github.com/stibbons-ai/hex/issues/97),
 
 - Fail closed: missing or invalid settings or credentials stop the service at startup.
   `allowed_users` must list exactly one user, and `main_channel` must be a direct message.
-- Only a plain message from that user, in a direct message, in the configured workspace
-  reaches the model. Every other event (other users, channels and group DMs, bots including
-  hex itself, edits, deletions, other workspaces, other event types) is acknowledged and
-  dropped before its text is read; the log names only the reason.
+- Only a plain message from that user, in the `main_channel` direct message, in the configured
+  workspace reaches the model; the answer goes to the thread it came from. Every other event
+  (other users, any other direct message, channels and group DMs, bots including hex itself,
+  edits, deletions, other workspaces, other event types) is acknowledged and dropped before
+  its text is read; the log names only the reason.
 - The log never holds message text, answers, tokens, the Socket Mode URL or provider error
   bodies.
 - While answering, the service asks Slack to show "is thinking…" in the thread
@@ -143,9 +144,9 @@ or deduplication yet ([#97](https://github.com/stibbons-ai/hex/issues/97),
   still follows. A failing model gets a fixed apology in the thread instead of an answer.
 - One model call per message, at most 120 seconds, `max_tokens` output (default 1024); a cut-off
   answer counts as a failure. Requests are answered one at a time; at most 16 wait, and further
-  ones are dropped (logged). Slack Web API calls are bounded to 10 seconds; a silent Socket Mode
-  connection is pinged after 30 seconds and replaced after 60, reconnecting with backoff up to
-  30 seconds.
+  ones are dropped (logged). Slack Web API calls are bounded to 10 seconds, and opening a Socket
+  Mode connection (name lookup, TLS and handshake together) too; a silent connection is pinged
+  after 30 seconds and replaced after 60, reconnecting with backoff up to 30 seconds.
 - Messages that arrive while the service is down, and requests still waiting at shutdown,
   are not answered. A reply whose post timed out may still have been posted.
 - Calls use the system's trusted root certificates, no proxy and no redirects. `api_base`

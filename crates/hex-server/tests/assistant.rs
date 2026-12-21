@@ -3,7 +3,7 @@
 //! one WebSocket peer plays Socket Mode. No credentials or traffic leave the machine; every
 //! token, question and answer is a sentinel the test looks for afterwards.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -58,6 +58,8 @@ struct Seen {
 #[derive(Default)]
 struct PeerState {
     seen: Vec<Seen>,
+    /// Replies to the next `apps.connections.open` calls; then a usable URL.
+    opens: VecDeque<Value>,
     answers: usize,
     typing: Typing,
     model: Model,
@@ -92,6 +94,10 @@ impl HttpPeer {
             }
         });
         Self { port, state }
+    }
+
+    fn script_opens(&self, replies: impl IntoIterator<Item = Value>) {
+        self.state.0.lock().unwrap().opens.extend(replies);
     }
 
     fn set(&self, typing: Typing, model: Model) {
@@ -157,7 +163,9 @@ fn serve_http(stream: TcpStream, state: &(Mutex<PeerState>, Condvar), ws_port: u
         match path.as_str() {
             "/api/apps.connections.open" => (
                 200,
-                json!({"ok": true, "url": format!("ws://127.0.0.1:{ws_port}/link/?ticket=t1")}),
+                state.opens.pop_front().unwrap_or_else(|| {
+                    json!({"ok": true, "url": format!("ws://127.0.0.1:{ws_port}/link/?ticket=t1")})
+                }),
                 false,
             ),
             "/api/assistant.threads.setStatus" => match state.typing {
@@ -337,7 +345,7 @@ api_base = "http://127.0.0.1:{http_port}"
         path
     }
 
-    fn spawn(&self, config: &Path, env: &[(&str, &str)]) -> Child {
+    fn spawn(&self, config: &Path, env: &[(&str, &str)]) -> Service {
         let mut command = Command::new(SERVER);
         command
             .arg("--config")
@@ -350,7 +358,7 @@ api_base = "http://127.0.0.1:{http_port}"
         for (name, value) in env {
             command.env(name, value);
         }
-        command.spawn().unwrap()
+        Service(Some(command.spawn().unwrap()))
     }
 
     fn stderr(&self) -> String {
@@ -364,17 +372,36 @@ const TOKENS: [(&str, &str); 3] = [
     ("HEX_ANTHROPIC_API_KEY", API_KEY),
 ];
 
-/// Waits for `child` to exit, at most 10 s; kills it otherwise.
-fn exit_code(mut child: Child) -> Option<i32> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while child.try_wait().unwrap().is_none() {
-        if Instant::now() > deadline {
-            child.kill().unwrap();
-            panic!("hex-server did not exit within 10 s");
-        }
-        sleep(Duration::from_millis(10));
+/// A started service, killed and reaped if a failing test leaves it running.
+struct Service(Option<Child>);
+
+impl Service {
+    fn pid(&self) -> libc::pid_t {
+        self.0.as_ref().unwrap().id() as libc::pid_t
     }
-    child.wait().unwrap().code()
+
+    /// Waits for the service to exit, at most 10 s.
+    fn exit_code(mut self) -> Option<i32> {
+        let child = self.0.as_mut().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() {
+            assert!(
+                Instant::now() <= deadline,
+                "hex-server did not exit within 10 s"
+            );
+            sleep(Duration::from_millis(10));
+        }
+        self.0.take().unwrap().wait().unwrap().code()
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 fn status(socket: &Path) -> String {
@@ -413,9 +440,26 @@ fn the_example_assistant_settings_are_valid() {
     let home = Home::new();
     let config = home.dir.path().join("example.toml");
     fs::write(&config, format!("{head}{block}")).unwrap();
-    assert_eq!(exit_code(home.spawn(&config, &TOKENS)), Some(1));
+    assert_eq!(home.spawn(&config, &TOKENS).exit_code(), Some(1));
     let log = home.stderr();
     assert!(log.contains("its directory does not exist"), "{log}");
+}
+
+/// A test that fails while the service runs leaves no process behind.
+#[test]
+fn a_dropped_service_is_killed_and_reaped() {
+    let peer = HttpPeer::start(1);
+    let home = Home::new();
+    let service = home.spawn(&home.configure(peer.port, |c| c), &TOKENS);
+    peer.wait_for("/api/apps.connections.open", 1);
+    let pid = service.pid();
+    drop(service);
+    // SAFETY: kill(2) with signal 0 only asks whether the pid exists; a zombie still would.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
 }
 
 /// A settings edit, the credentials in the environment, and the expected diagnostic.
@@ -460,7 +504,7 @@ fn unusable_assistant_settings_fail_closed() {
     for (edit, env, want) in cases {
         let home = Home::new();
         let config = home.configure(peer.port, edit);
-        assert_eq!(exit_code(home.spawn(&config, env)), Some(1));
+        assert_eq!(home.spawn(&config, env).exit_code(), Some(1));
         let log = home.stderr();
         assert!(log.contains(want), "{want}: {log}");
         assert_clean(&log);
@@ -478,14 +522,20 @@ fn only_the_allowed_user_gets_one_answer_in_the_originating_thread() {
     let peer = HttpPeer::start(ws.port);
     let home = Home::new();
     let config = home.configure(peer.port, |c| c);
-    let child = home.spawn(&config, &TOKENS);
+    // Slack first refuses the app token, then hands out a URL hex must not use.
+    peer.script_opens([
+        json!({"ok": false, "error": "invalid_auth"}),
+        json!({"ok": true, "url": "ws://10.0.0.1/link/?ticket=t0"}),
+    ]);
+    let service = home.spawn(&config, &TOKENS);
     let mut slack = ws.next();
 
     let opened = peer.seen("/api/apps.connections.open");
-    assert_eq!(opened.len(), 1);
-    assert_eq!(
-        opened[0].headers["authorization"],
-        format!("Bearer {APP_TOKEN}")
+    assert_eq!(opened.len(), 3);
+    assert!(
+        opened
+            .iter()
+            .all(|o| o.headers["authorization"] == format!("Bearer {APP_TOKEN}"))
     );
 
     // Everything here is acknowledged and dropped before content is read or logged.
@@ -499,6 +549,8 @@ fn only_the_allowed_user_gets_one_answer_in_the_originating_thread() {
     };
     slack.event(TEAM, dm("U0STRANGER"));
     slack.event(TEAM, with(dm(USER), "user", Value::Null));
+    // The allowed user, in a direct message that is not the configured one.
+    slack.event(TEAM, with(dm(USER), "channel", json!("D0ELSEWHERE")));
     slack.event(
         TEAM,
         with(
@@ -592,7 +644,12 @@ fn only_the_allowed_user_gets_one_answer_in_the_originating_thread() {
     peer.set(Typing::Unsupported, Model::Answers);
     slack.send("disconnect", Value::Null);
     let mut slack = ws.next();
-    assert_eq!(peer.seen("/api/apps.connections.open").len(), 2);
+    assert_eq!(peer.seen("/api/apps.connections.open").len(), 4);
+    // An envelope that is not JSON is ignored without an acknowledgement.
+    slack
+        .socket
+        .send(Message::text(format!("{CANARY} not an envelope")))
+        .unwrap();
     slack.dm(USER, "QUESTION-4 still there?", "400.000100", None);
     let posts = peer.wait_for("/api/chat.postMessage", 4);
     assert_eq!(
@@ -600,14 +657,22 @@ fn only_the_allowed_user_gets_one_answer_in_the_originating_thread() {
         json!({"channel": DM, "thread_ts": "400.000100", "text": "ANSWER-3 from the model"})
     );
 
+    // Slack closes the connection: the service opens a new one and keeps answering.
+    slack.socket.close(None).unwrap();
+    let mut slack = ws.next();
+    assert_eq!(peer.seen("/api/apps.connections.open").len(), 5);
+    slack.dm(USER, "QUESTION-5 and now?", "500.000100", None);
+    let posts = peer.wait_for("/api/chat.postMessage", 5);
+    assert_eq!(
+        posts[4].body,
+        json!({"channel": DM, "thread_ts": "500.000100", "text": "ANSWER-4 from the model"})
+    );
+
     // SIGTERM stops the service promptly.
     // SAFETY: plain kill(2) on our own child's pid.
-    assert_eq!(
-        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
-        0
-    );
+    assert_eq!(unsafe { libc::kill(service.pid(), libc::SIGTERM) }, 0);
     let signalled = Instant::now();
-    assert_eq!(exit_code(child), Some(0));
+    assert_eq!(service.exit_code(), Some(0));
     assert!(
         signalled.elapsed() < Duration::from_secs(5),
         "{:?}",
@@ -615,10 +680,21 @@ fn only_the_allowed_user_gets_one_answer_in_the_originating_thread() {
     );
 
     // Exactly one model call and one post per admitted message; no post quotes a canary.
-    assert_eq!(peer.seen("/v1/messages").len(), 4);
-    assert_eq!(peer.seen("/api/assistant.threads.setStatus").len(), 4);
+    assert_eq!(peer.seen("/v1/messages").len(), 5);
+    assert_eq!(peer.seen("/api/assistant.threads.setStatus").len(), 5);
     let posts = peer.seen("/api/chat.postMessage");
-    assert_eq!(posts.len(), 4);
+    assert_eq!(posts.len(), 5);
+    assert!(
+        posts
+            .iter()
+            .chain(&peer.seen("/api/assistant.threads.setStatus"))
+            .all(|p| {
+                [&p.body["channel"], &p.body["channel_id"]]
+                    .iter()
+                    .all(|c| c.is_null() || **c == json!(DM))
+            }),
+        "an effect reached another direct message"
+    );
     assert!(posts.iter().all(|p| !p.body.to_string().contains(CANARY)));
 
     let log = home.stderr();
@@ -626,6 +702,7 @@ fn only_the_allowed_user_gets_one_answer_in_the_originating_thread() {
     for line in [
         "event ignored: sender not allowed",
         "event ignored: not in a direct message",
+        "event ignored: not in the configured direct message",
         "event ignored: from a bot or app",
         "event ignored: an edit, deletion or system message",
         "event ignored: from another workspace",
@@ -634,7 +711,11 @@ fn only_the_allowed_user_gets_one_answer_in_the_originating_thread() {
         "typing indication failed: channel refused the call: method_not_supported_for_channel_type",
         "typing indication failed: channel call timed out",
         "no answer, explained in the conversation: model provider unavailable (HTTP 500)",
+        "connection failed: apps.connections.open: channel refused the call: invalid_auth",
+        "connection failed: apps.connections.open: unusable URL",
+        "unreadable envelope ignored",
         "reconnecting: Slack asked to reconnect",
+        "reconnecting: Slack closed the connection",
         "reply posted",
     ] {
         assert!(log.contains(line), "{line}: {log}");

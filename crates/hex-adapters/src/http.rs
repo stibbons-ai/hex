@@ -10,7 +10,9 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -225,72 +227,144 @@ pub fn post_json(
     Ok((status, body))
 }
 
-/// A connected WebSocket transport: TCP, with TLS for `wss`.
-pub enum Stream {
+/// Longest a connecting read or write waits before giving the caller a chance to give up.
+const POLL: Duration = Duration::from_millis(250);
+
+/// The one helper thread a connection attempt resolves and connects on. Name resolution has
+/// no timeout of its own, so an abandoned helper may outlive its attempt; while it does, the
+/// next attempt fails at once instead of starting another thread.
+#[derive(Default)]
+pub struct Dialer(Option<JoinHandle<()>>);
+
+/// A WebSocket transport: TCP, with TLS for `wss`. While connecting, every read and write
+/// fails with `TimedOut` once the deadline has passed, and with `WouldBlock` after waiting
+/// [`POLL`], so a stalled or trickling peer cannot hold the caller.
+pub struct Stream {
+    inner: Inner,
+    deadline: Option<Instant>,
+}
+
+enum Inner {
     Plain(TcpStream),
     Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
 }
 
 impl Stream {
-    /// Connects to `url`'s host within `timeout` per address, with `timeout` for every later
-    /// read and write until changed.
-    pub fn connect(url: &Url, tls: Option<&Tls>, timeout: Duration) -> io::Result<Self> {
+    /// Connects to `url`'s host by `deadline`, name resolution included; fails with
+    /// `Interrupted` as soon as `cancelled` returns true.
+    pub fn connect(
+        url: &Url,
+        tls: Option<&Tls>,
+        deadline: Instant,
+        dialer: &mut Dialer,
+        cancelled: &dyn Fn() -> bool,
+    ) -> io::Result<Self> {
         let refused = |what| io::Error::new(io::ErrorKind::Unsupported, what);
-        let mut last = refused("no address");
-        let mut connected = None;
-        for addr in (url.host.as_str(), url.port).to_socket_addrs()? {
-            match TcpStream::connect_timeout(&addr, timeout) {
-                Ok(stream) => {
-                    connected = Some(stream);
-                    break;
-                }
-                Err(e) => last = e,
+        if dialer
+            .0
+            .as_ref()
+            .is_some_and(|helper| !helper.is_finished())
+        {
+            return Err(io::ErrorKind::ResourceBusy.into());
+        }
+        let (sent, dialed) = mpsc::channel();
+        let (host, port) = (url.host.clone(), url.port);
+        dialer.0 = Some(thread::spawn(move || {
+            let _ = sent.send(dial(&host, port, deadline));
+        }));
+        let tcp = loop {
+            if cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
             }
-        }
-        let tcp = connected.ok_or(last)?;
-        tcp.set_read_timeout(Some(timeout))?;
-        tcp.set_write_timeout(Some(timeout))?;
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            match dialed.recv_timeout(left.min(POLL)) {
+                Ok(tcp) => break tcp?,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(io::ErrorKind::Other.into()),
+            }
+        };
+        tcp.set_read_timeout(Some(POLL))?;
+        tcp.set_write_timeout(Some(POLL))?;
         tcp.set_nodelay(true)?;
-        if !url.secure {
-            return Ok(Self::Plain(tcp));
-        }
-        let tls = tls.ok_or_else(|| refused("TLS is not configured"))?;
-        let name =
-            ServerName::try_from(url.host.clone()).map_err(|_| refused("not a TLS server name"))?;
-        let connection = ClientConnection::new(tls.config.clone(), name)
-            .map_err(|_| refused("TLS setup failed"))?;
-        Ok(Self::Tls(Box::new(StreamOwned::new(connection, tcp))))
+        let inner = if url.secure {
+            let tls = tls.ok_or_else(|| refused("TLS is not configured"))?;
+            let name = ServerName::try_from(url.host.clone())
+                .map_err(|_| refused("not a TLS server name"))?;
+            let connection = ClientConnection::new(tls.config.clone(), name)
+                .map_err(|_| refused("TLS setup failed"))?;
+            Inner::Tls(Box::new(StreamOwned::new(connection, tcp)))
+        } else {
+            Inner::Plain(tcp)
+        };
+        Ok(Self {
+            inner,
+            deadline: Some(deadline),
+        })
     }
 
-    pub fn tcp(&self) -> &TcpStream {
-        match self {
-            Self::Plain(tcp) => tcp,
-            Self::Tls(tls) => &tls.sock,
+    /// Ends connecting: no deadline any more, and each read and write waits at most `read` and
+    /// `write`.
+    pub fn established(&mut self, read: Duration, write: Duration) -> io::Result<()> {
+        self.deadline = None;
+        let tcp = match &self.inner {
+            Inner::Plain(tcp) => tcp,
+            Inner::Tls(tls) => &tls.sock,
+        };
+        tcp.set_read_timeout(Some(read))?;
+        tcp.set_write_timeout(Some(write))
+    }
+
+    fn within_deadline(&self) -> io::Result<()> {
+        match self.deadline {
+            Some(deadline) if Instant::now() >= deadline => Err(io::ErrorKind::TimedOut.into()),
+            _ => Ok(()),
         }
     }
 }
 
+/// Resolves `host` and connects to its first reachable address by `deadline`.
+fn dial(host: &str, port: u16, deadline: Instant) -> io::Result<TcpStream> {
+    let mut last = io::Error::from(io::ErrorKind::NotFound);
+    for addr in (host, port).to_socket_addrs()? {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match TcpStream::connect_timeout(&addr, left) {
+            Ok(tcp) => return Ok(tcp),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Self::Plain(s) => s.read(buf),
-            Self::Tls(s) => s.read(buf),
+        self.within_deadline()?;
+        match &mut self.inner {
+            Inner::Plain(s) => s.read(buf),
+            Inner::Tls(s) => s.read(buf),
         }
     }
 }
 
 impl Write for Stream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self {
-            Self::Plain(s) => s.write(buf),
-            Self::Tls(s) => s.write(buf),
+        self.within_deadline()?;
+        match &mut self.inner {
+            Inner::Plain(s) => s.write(buf),
+            Inner::Tls(s) => s.write(buf),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::Plain(s) => s.flush(),
-            Self::Tls(s) => s.flush(),
+        self.within_deadline()?;
+        match &mut self.inner {
+            Inner::Plain(s) => s.flush(),
+            Inner::Tls(s) => s.flush(),
         }
     }
 }
@@ -337,5 +411,34 @@ mod tests {
         ] {
             assert_eq!(Url::http(raw).err(), Some(want), "{raw}");
         }
+    }
+
+    #[test]
+    fn a_stuck_earlier_attempt_blocks_new_ones_without_another_thread() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::websocket(&format!(
+            "ws://127.0.0.1:{}",
+            listener.local_addr().unwrap().port()
+        ))
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut stuck = Dialer(Some(thread::spawn(|| {
+            thread::sleep(Duration::from_secs(2))
+        })));
+        let busy = Stream::connect(&url, None, deadline, &mut stuck, &|| false);
+        assert_eq!(
+            busy.err().map(|e| e.kind()),
+            Some(io::ErrorKind::ResourceBusy)
+        );
+
+        let mut dialer = Dialer::default();
+        let cancelled = Stream::connect(&url, None, deadline, &mut dialer, &|| true);
+        assert_eq!(
+            cancelled.err().map(|e| e.kind()),
+            Some(io::ErrorKind::Interrupted)
+        );
+        // Once the helper is done, the next attempt connects.
+        dialer.0.take().unwrap().join().unwrap();
+        assert!(Stream::connect(&url, None, deadline, &mut dialer, &|| false).is_ok());
     }
 }

@@ -12,7 +12,7 @@ socket = "/Users/you/.local/state/hex/hex.sock"
 # [slack]
 # team = "T0123456789"               # the one workspace hex serves
 # allowed_users = ["U0123456789"]    # exactly one user may talk to the assistant
-# main_channel = "D0123456789"       # hex's direct message with that user
+# main_channel = "D0123456789"       # hex's direct message with that user; the only one answered
 #
 # [model]
 # provider = "anthropic"             # the only provider; never falls back to another

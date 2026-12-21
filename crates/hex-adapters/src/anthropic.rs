@@ -51,8 +51,17 @@ pub struct Anthropic {
 
 impl Anthropic {
     pub fn new(settings: &ModelSettings, key: Secret, tls: Option<&Tls>) -> Self {
+        Self::with_deadline(settings, key, tls, MODEL_DEADLINE)
+    }
+
+    fn with_deadline(
+        settings: &ModelSettings,
+        key: Secret,
+        tls: Option<&Tls>,
+        deadline: Duration,
+    ) -> Self {
         Self {
-            agent: http::agent(tls, MODEL_DEADLINE),
+            agent: http::agent(tls, deadline),
             url: settings.api.join("v1/messages"),
             key,
             name: settings.name.clone(),
@@ -133,5 +142,24 @@ mod tests {
         for bad in ["", "a b", "x/y", &"a".repeat(129)] {
             assert_eq!(ModelName::parse(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_stalled_provider_times_out() {
+        // Accepted by the kernel, never answered.
+        let stalled = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let settings = ModelSettings {
+            api: Url::http(&format!(
+                "http://127.0.0.1:{}",
+                stalled.local_addr().unwrap().port()
+            ))
+            .unwrap(),
+            name: ModelName::parse("m").unwrap(),
+            max_tokens: 8,
+        };
+        let key = Secret::parse("sk-ant-x", "sk-ant-").unwrap();
+        let model = Anthropic::with_deadline(&settings, key, None, Duration::from_millis(300));
+        let answered = model.answer(&MessageText::parse("q").unwrap());
+        assert_eq!(answered, Err(ModelError::Timeout));
     }
 }
