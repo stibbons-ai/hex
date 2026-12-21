@@ -11,7 +11,8 @@
 //!   ([`FAIL_FIRST_LISTING`]). Fixed names fail: registering [`FAIL_STORAGE`] (refused by a
 //!   real schema rule) and [`FAIL_CORRUPT`], the first effect of [`FAIL_EFFECT_ONCE`] and
 //!   recording the first success of [`UNRECORDED_ONCE`]. While `<effects>.refuse` exists, every
-//!   effect of [`REFUSED`] fails terminally with the cause it names.
+//!   effect of [`REFUSED`] and [`UNRETRYABLE`] fails terminally with the cause it names; a real
+//!   schema rule refuses retrying a failed [`UNRETRYABLE`] run.
 //! - `--verification-client`: a CLI that sends one `start <name>` over the control socket,
 //!   bounded, and reports the reply by output and exit code. Every start goes through it.
 //!
@@ -66,6 +67,8 @@ const FAIL_FIRST_LISTING: &str = "fail-first-listing";
 const MARKER: &str = "raw-store-text-5f1c";
 /// Fails terminally while `<effects>.refuse` exists.
 const REFUSED: &str = "refused";
+/// Like [`REFUSED`], and retrying its failed run is refused by a schema rule quoting [`MARKER`].
+const UNRETRYABLE: &str = "unretryable";
 /// Stands in for a dependency's refusal text, which must never reach a reply or a diagnostic.
 const SECRET: &str = "SENTINEL-dependency-said-7a2d";
 
@@ -80,6 +83,7 @@ fn main() -> ExitCode {
     kill_between_acceptance_and_dispatch_then_recover_only_the_pending_operation();
     the_worker_logs_failed_outcomes_and_dispatches_them_on_later_starts();
     a_terminally_failed_run_is_inspected_and_retried_once_through_the_cli();
+    malformed_recovery_requests_and_store_failures_get_fixed_replies();
     println!("recovery walkthrough: ok");
     ExitCode::SUCCESS
 }
@@ -96,7 +100,7 @@ impl Perform for EffectsFile {
         if run.name.as_str() == FAIL_EFFECT_ONCE && !self.failed.swap(true, Ordering::Relaxed) {
             return Err(PerformFailed::Transient);
         }
-        if run.name.as_str() == REFUSED {
+        if matches!(run.name.as_str(), REFUSED | UNRETRYABLE) {
             // `<cause> <dependency text>`: like a real performer, it classifies the refusal and
             // passes on only the cause.
             if let Ok(text) = fs::read_to_string(refusal(&self.path)) {
@@ -197,12 +201,16 @@ fn refusal(effects: &Path) -> PathBuf {
     effects.with_extension("refuse")
 }
 
-/// Opens the ledger at `path` after adding the schema rule refusing [`FAIL_STORAGE`].
+/// Opens the ledger at `path` after adding the schema rules refusing [`FAIL_STORAGE`] and
+/// retries of [`UNRETRYABLE`].
 fn open_state(path: &Path) -> Result<SqliteLedger, Box<dyn std::error::Error>> {
     drop(SqliteLedger::open(path)?);
     rusqlite::Connection::open(path)?.execute_batch(&format!(
         "CREATE TRIGGER IF NOT EXISTS verification_refuse BEFORE INSERT ON operations
-         WHEN NEW.name = '{FAIL_STORAGE}' BEGIN SELECT RAISE(ABORT, '{MARKER}'); END;"
+         WHEN NEW.name = '{FAIL_STORAGE}' BEGIN SELECT RAISE(ABORT, '{MARKER}'); END;
+         CREATE TRIGGER IF NOT EXISTS verification_refuse_retry BEFORE UPDATE ON operations
+         WHEN OLD.name = '{UNRETRYABLE}' AND OLD.state = 'failed'
+         BEGIN SELECT RAISE(ABORT, '{MARKER}'); END;"
     ))?;
     Ok(SqliteLedger::open(path)?)
 }
@@ -255,7 +263,7 @@ fn client(args: &[String]) -> ExitCode {
         eprintln!("usage: {CLIENT} <socket> start <name>");
         return ExitCode::from(2);
     }
-    match exchange(Path::new(socket), &format!("start {name}\n")) {
+    match exchange(Path::new(socket), format!("start {name}\n").as_bytes()) {
         Ok(reply) if reply.starts_with("started ") => {
             print!("{reply}");
             ExitCode::SUCCESS
@@ -286,7 +294,7 @@ fn client(args: &[String]) -> ExitCode {
 
 /// Sends `request`, returns the reply line, newline included; all within [`CLIENT_DEADLINE`]
 /// and [`MAX_REPLY`] bytes of printable ASCII.
-fn exchange(socket: &Path, request: &str) -> io::Result<String> {
+fn exchange(socket: &Path, request: &[u8]) -> io::Result<String> {
     let deadline = Instant::now() + CLIENT_DEADLINE;
     let left = || {
         Some(deadline.saturating_duration_since(Instant::now()))
@@ -301,7 +309,7 @@ fn exchange(socket: &Path, request: &str) -> io::Result<String> {
         .recv_timeout(left()?)
         .map_err(|_| io::ErrorKind::TimedOut)??;
     stream.set_write_timeout(Some(left()?))?;
-    stream.write_all(request.as_bytes())?;
+    stream.write_all(request)?;
     read_reply(&mut stream, deadline)
 }
 
@@ -478,7 +486,7 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 
 /// One raw request line, one bounded reply line: for protocol checks other than starts.
 fn request(socket: &Path, line: &str) -> String {
-    exchange(socket, &format!("{line}\n")).unwrap()
+    exchange(socket, format!("{line}\n").as_bytes()).unwrap()
 }
 
 /// What one run of the verification client printed and how it exited.
@@ -995,5 +1003,90 @@ fn a_terminally_failed_run_is_inspected_and_retried_once_through_the_cli() {
                 "hex-server: {second} failed: credentials refused; it stays failed until retried"
             ),
         ]
+    );
+}
+
+/// Recovery requests the CLI never sends, and a store failure during a retry, over the real
+/// socket: each gets a fixed reply; only the service log names the typed cause.
+fn malformed_recovery_requests_and_store_failures_get_fixed_replies() {
+    let mut home = Home::new();
+    let socket = home.socket();
+    let service = home.start(None);
+    fs::write(
+        refusal(&home.path("effects.log")),
+        format!("rejected {SECRET}"),
+    )
+    .unwrap();
+    let (_, operation, run) = start(&socket, UNRETRYABLE);
+    let failed = format!("run {run} {operation} {UNRETRYABLE} failed rejected\n");
+    wait_until("the run fails", || {
+        request(&socket, &format!("inspect {run}")) == failed
+    });
+
+    let mut malformed: Vec<Vec<u8>> = [
+        "retry".to_owned(),
+        "inspect".into(),
+        "retry ".into(),
+        format!("inspect {run} "),
+        format!("retry {run} "),
+        "failed bogus".into(),
+        format!("failed {operation}"),
+    ]
+    .map(|line| format!("{line}\n").into_bytes())
+    .into();
+    malformed.push(b"retry run_\xff\xfe\n".to_vec());
+    for line in malformed {
+        assert_eq!(
+            exchange(&socket, &line).unwrap(),
+            "error invalid-run\n",
+            "{:?}",
+            String::from_utf8_lossy(&line)
+        );
+    }
+
+    // The store refuses the retry: it is rolled back, and the CLI says a repeat finds out.
+    assert_eq!(
+        request(&socket, &format!("retry {run}")),
+        "error unavailable\n"
+    );
+    assert_eq!(
+        hex_cli(&socket, &["retry", &run.to_string()]),
+        Client {
+            code: Some(1),
+            stdout: String::new(),
+            stderr: "hex-cli: the service could not answer; its log names the cause\n\
+                     hex-cli: the retry may have been accepted; repeat the same command to find \
+                     out: it never retries a run twice\n"
+                .into(),
+        }
+    );
+    assert_eq!(
+        hex_cli(&socket, &["inspect", &run.to_string()]),
+        shown(format!(
+            "{run} {UNRETRYABLE} ({operation}): failed: request rejected; correct its cause, \
+             then retry the run\n"
+        ))
+    );
+    assert_eq!(
+        hex_cli(&socket, &["failed"]),
+        shown(format!(
+            "{run} {UNRETRYABLE} ({operation}): request rejected; correct its cause, then retry \
+             the run\n"
+        ))
+    );
+    let log = service.log.clone();
+    assert!(service.stop(libc::SIGTERM).success());
+    assert!(home.effects().is_empty());
+
+    let log = fs::read_to_string(log).unwrap();
+    assert!(!log.contains(MARKER) && !log.contains(SECRET), "{log}");
+    let failures: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("recovery request failed"))
+        .collect();
+    assert_eq!(
+        failures,
+        ["hex-server: recovery request failed: cannot retry the failed run: refused by a schema rule";
+            2]
     );
 }

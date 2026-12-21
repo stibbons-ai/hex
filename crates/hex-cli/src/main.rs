@@ -82,6 +82,7 @@ fn main() -> ExitCode {
                     | ClientError::TimedOut
                     | ClientError::Unexpected
                     | ClientError::Io(_)
+                    | ClientError::Unavailable
             );
             if uncertain && matches!(command, Command::Retry(_)) {
                 eprintln!(
@@ -101,6 +102,8 @@ enum ClientError {
     TimedOut,
     Unexpected,
     Io(io::ErrorKind),
+    /// The service failed while answering; a retry may have committed before that.
+    Unavailable,
     /// The service refused the request, for this reason.
     Refused(&'static str),
 }
@@ -116,6 +119,9 @@ impl fmt::Display for ClientError {
             Self::TimedOut => write!(f, "no answer within {DEADLINE:?}"),
             Self::Unexpected => f.write_str("unexpected reply; is this a hex control socket?"),
             Self::Io(kind) => write!(f, "control socket: {kind}"),
+            Self::Unavailable => {
+                f.write_str("the service could not answer; its log names the cause")
+            }
             Self::Refused(reason) => f.write_str(reason),
         }
     }
@@ -292,7 +298,7 @@ fn refused(reason: &str) -> ClientError {
         "invalid-run" => "not a run ID",
         "run-pending" => "the run is still pending; only a failed run can be retried",
         "run-succeeded" => "the run succeeded; there is nothing to retry",
-        "unavailable" => "the service could not answer; its log names the cause",
+        "unavailable" => return ClientError::Unavailable,
         "unknown-request" => "the service does not know this command",
         _ => return ClientError::Unexpected,
     })

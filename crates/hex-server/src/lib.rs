@@ -234,4 +234,59 @@ mod tests {
             .collect();
         assert_eq!(pending, ["alpha", "bravo", "charlie"]);
     }
+
+    #[test]
+    fn a_retry_without_a_worker_is_refused_but_stays_accepted_once() {
+        use hex_domain::{EventId, FailureCause, OperationFailed};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = SqliteLedger::open(&dir.path().join("hex.sqlite")).unwrap();
+        let operations = Operations {
+            ledger: &ledger,
+            perform: &Unused,
+            clock: &SystemClock,
+        };
+        let (wake, woken) = mpsc::sync_channel(1);
+        drop(woken);
+        let recovery = Waking {
+            operations: &operations,
+            wake,
+        };
+        let name = OperationName::parse("alpha").unwrap();
+        let operation = OperationId::derive(&name);
+        assert!(matches!(
+            recovery.start(&name),
+            Err(StartFailed::NotDispatching { .. })
+        ));
+        let [failed] = &ledger.pending().unwrap()[..] else {
+            panic!("one pending run");
+        };
+        ledger
+            .record_failure(&OperationFailed {
+                id: EventId::generate(),
+                operation,
+                run: failed.run,
+                cause: FailureCause::Rejected,
+                at: SystemClock.now(),
+            })
+            .unwrap();
+
+        match recovery.retry(failed.run) {
+            Err(StartFailed::NotDispatching { operation: o }) if o == operation => {}
+            other => panic!("{other:?}"),
+        }
+        let [next] = &ledger.pending().unwrap()[..] else {
+            panic!("one pending run");
+        };
+        assert_ne!(next.run, failed.run);
+        // Repeating it finds the committed retry instead of making another; no wake-up needed.
+        assert_eq!(
+            recovery.retry(failed.run).unwrap(),
+            Retry::AlreadyRetried {
+                operation,
+                run: next.run
+            }
+        );
+        assert_eq!(ledger.pending().unwrap().len(), 1);
+    }
 }
