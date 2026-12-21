@@ -3,17 +3,18 @@
 //! An operation is accepted only once its pending run is committed, so a crash between
 //! acceptance and dispatch loses nothing: the next dispatch finds the run still pending. A
 //! success is recorded only after the effect, so a crash between the two repeats the effect
-//! (at least once, not exactly once). A failed effect leaves the operation pending under a
-//! fresh run, the next attempt. A ledger failure stops the pass: the run whose outcome it could
-//! not record stays pending under the same run, and later runs wait for the next pass. A
-//! repeated start never resets an accepted operation.
+//! (at least once, not exactly once). A transiently failed effect leaves the operation pending
+//! under a fresh run, the next attempt; a terminally failed one leaves it failed under its run
+//! until a manual retry gives it a fresh pending run. A ledger failure stops the pass: the run
+//! whose outcome it could not record stays pending under the same run, and later runs wait for
+//! the next pass. A repeated start never resets an accepted operation.
 
 use std::error::Error;
 use std::fmt;
 
 use hex_domain::{
-    EventId, OccurredAt, OperationAccepted, OperationId, OperationName, OperationRetried,
-    OperationState, OperationSucceeded, RunId,
+    EventId, FailureCause, OccurredAt, OperationAccepted, OperationFailed, OperationId,
+    OperationName, OperationRetried, OperationState, OperationSucceeded, RunId,
 };
 
 /// An accepted run whose success is not recorded yet.
@@ -42,7 +43,7 @@ pub enum LedgerError {
     Corrupt(&'static str),
     /// The state was written by another schema version, which this build cannot read.
     UnsupportedSchema { found: i64, expected: i64 },
-    /// The run is not pending, so it can no longer be marked succeeded or retried.
+    /// The run is not pending, so it can no longer be marked succeeded, failed or retried.
     NotPending,
     /// The store failed while doing `during`, for a cause the adapter classified. Neither
     /// field holds store text, which may quote stored data.
@@ -124,6 +125,74 @@ pub trait OperationLedger {
     /// Atomically replaces the pending `retried.failed` run with `retried.run` and appends
     /// `retried`; [`LedgerError::NotPending`] if that run is not pending.
     fn retry(&self, retried: &OperationRetried) -> Result<(), LedgerError>;
+
+    /// Atomically marks the pending run failed with its cause and appends `failed`;
+    /// [`LedgerError::NotPending`] if that run is not pending.
+    fn record_failure(&self, failed: &OperationFailed) -> Result<(), LedgerError>;
+
+    /// Up to `limit` runs whose operation is failed under them, in run order, after `after`.
+    fn failed(&self, after: Option<RunId>, limit: usize) -> Result<Vec<RunView>, LedgerError>;
+
+    /// What is known about `run`; `None` if no operation ever had it.
+    fn run(&self, run: RunId) -> Result<Option<RunView>, LedgerError>;
+
+    /// Atomically: if `failed` was already replaced, returns its replacement unchanged; else,
+    /// if it is its operation's failed run, replaces it with the pending `next.run` and appends
+    /// the `retried` event. Any other run is refused unchanged.
+    fn retry_failed(&self, failed: RunId, next: &NewAttempt) -> Result<Retry, LedgerError>;
+}
+
+/// A manually requested attempt, before its operation is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewAttempt {
+    pub id: EventId,
+    pub run: RunId,
+    pub at: OccurredAt,
+}
+
+/// One run with its operation, for inspection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunView {
+    pub run: RunId,
+    pub operation: OperationId,
+    pub name: OperationName,
+    pub state: RunState,
+}
+
+/// A run's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunState {
+    /// Its operation's current attempt, outstanding.
+    Pending,
+    /// Its operation's current attempt, succeeded.
+    Succeeded,
+    /// Its operation's current attempt, failed terminally: it can be retried.
+    Failed(FailureCause),
+    /// Replaced by `next`; `cause` is set if it had failed terminally.
+    Retried {
+        next: RunId,
+        cause: Option<FailureCause>,
+    },
+}
+
+/// What a manual retry of a run found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retry {
+    /// The failed run was replaced by this new pending run.
+    Accepted {
+        operation: OperationId,
+        run: RunId,
+    },
+    /// The run was replaced earlier, by this run; nothing was changed.
+    AlreadyRetried {
+        operation: OperationId,
+        run: RunId,
+    },
+    /// The run is its operation's current attempt and not failed.
+    Pending,
+    Succeeded,
+    /// No operation ever had the run.
+    Unknown,
 }
 
 /// Performs a run's effect, within its own time bound.
@@ -131,13 +200,21 @@ pub trait Perform {
     fn perform(&self, run: &PendingRun) -> Result<(), PerformFailed>;
 }
 
-/// The effect did not succeed; its operation stays pending under a fresh run.
-#[derive(Debug)]
-pub struct PerformFailed(pub Box<dyn Error + Send + Sync>);
+/// The effect did not succeed. Carries no dependency text: the performer classifies it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PerformFailed {
+    /// Might succeed when tried again: the operation stays pending under a fresh run.
+    Transient,
+    /// Fails again until someone acts on the cause: the run stays failed until retried.
+    Terminal(FailureCause),
+}
 
 impl fmt::Display for PerformFailed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "effect failed: {}", self.0)
+        match self {
+            Self::Transient => f.write_str("effect failed transiently"),
+            Self::Terminal(cause) => write!(f, "effect failed: {cause}"),
+        }
     }
 }
 
@@ -155,12 +232,12 @@ pub struct Started {
     pub registration: Registration,
 }
 
-/// Why a start failed.
+/// Why a start or a manual retry failed.
 #[derive(Debug)]
 pub enum StartFailed {
-    /// The operation could not be registered.
+    /// The operation could not be registered or retried.
     Ledger(LedgerError),
-    /// The operation is durably accepted, but nothing dispatches it until a restart.
+    /// The operation's run is durably accepted, but nothing dispatches it until a restart.
     NotDispatching { operation: OperationId },
 }
 
@@ -218,12 +295,71 @@ impl StartOperation for RegisterOperation<'_> {
     }
 }
 
+/// Failed runs per listing page.
+pub const FAILED_PAGE: usize = 16;
+
+/// One page of failed runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedPage {
+    /// At most [`FAILED_PAGE`], in run order.
+    pub runs: Vec<RunView>,
+    /// More failed runs follow the last one.
+    pub more: bool,
+}
+
+/// Inspects runs and retries failed ones by Run ID.
+pub trait RecoverRuns {
+    /// The failed runs after `after`, one page.
+    fn failed(&self, after: Option<RunId>) -> Result<FailedPage, LedgerError>;
+
+    fn inspect(&self, run: RunId) -> Result<Option<RunView>, LedgerError>;
+
+    /// Returns once a retry is durably accepted, now or earlier; dispatch happens later.
+    /// Repeating it for the same run returns the same new run.
+    fn retry(&self, failed: RunId) -> Result<Retry, StartFailed>;
+}
+
+/// Recovery on the ledger.
+pub struct Recovery<'a> {
+    ledger: &'a dyn OperationLedger,
+    clock: &'a dyn Clock,
+}
+
+impl<'a> Recovery<'a> {
+    pub fn new(ledger: &'a dyn OperationLedger, clock: &'a dyn Clock) -> Self {
+        Self { ledger, clock }
+    }
+}
+
+impl RecoverRuns for Recovery<'_> {
+    fn failed(&self, after: Option<RunId>) -> Result<FailedPage, LedgerError> {
+        let mut runs = self.ledger.failed(after, FAILED_PAGE + 1)?;
+        let more = runs.len() > FAILED_PAGE;
+        runs.truncate(FAILED_PAGE);
+        Ok(FailedPage { runs, more })
+    }
+
+    fn inspect(&self, run: RunId) -> Result<Option<RunView>, LedgerError> {
+        self.ledger.run(run)
+    }
+
+    fn retry(&self, failed: RunId) -> Result<Retry, StartFailed> {
+        let next = NewAttempt {
+            id: EventId::generate(),
+            run: RunId::generate(),
+            at: self.clock.now(),
+        };
+        Ok(self.ledger.retry_failed(failed, &next)?)
+    }
+}
+
 /// What one dispatch pass did.
 #[derive(Debug, Default)]
 pub struct Dispatched {
     pub succeeded: Vec<RunId>,
-    /// Runs whose effect failed. Each operation stays pending under a fresh run, dispatched
-    /// by a later pass: after the next start or restart.
+    /// Runs whose effect failed. After a transient failure the operation stays pending under a
+    /// fresh run, dispatched by a later pass: after the next wake-up or restart. After a
+    /// terminal one it stays failed.
     pub failed: Vec<(RunId, PerformFailed)>,
 }
 
@@ -247,7 +383,8 @@ pub struct Unrecorded {
     pub effect: Result<(), PerformFailed>,
 }
 
-/// Performs every pending run once, records each success and gives each failure a fresh run.
+/// Performs every pending run once, records each success and terminal failure, and gives each
+/// transient failure a fresh run.
 pub struct DispatchPending<'a> {
     ledger: &'a dyn OperationLedger,
     perform: &'a dyn Perform,
@@ -289,13 +426,22 @@ impl<'a> DispatchPending<'a> {
                     run: pending.run,
                     at: self.clock.now(),
                 }),
-                Err(_) => self.ledger.retry(&OperationRetried {
+                Err(PerformFailed::Transient) => self.ledger.retry(&OperationRetried {
                     id: EventId::generate(),
                     operation: pending.operation,
                     failed: pending.run,
                     run: RunId::generate(),
                     at: self.clock.now(),
                 }),
+                Err(PerformFailed::Terminal(cause)) => {
+                    self.ledger.record_failure(&OperationFailed {
+                        id: EventId::generate(),
+                        operation: pending.operation,
+                        run: pending.run,
+                        cause,
+                        at: self.clock.now(),
+                    })
+                }
             };
             match (recorded, effect) {
                 (Ok(()), Ok(())) => done.succeeded.push(pending.run),

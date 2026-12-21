@@ -7,13 +7,13 @@ use std::path::PathBuf;
 
 use hex_adapters::ledger::SqliteLedger;
 use hex_application::{
-    Clock, DispatchAborted, DispatchPending, LedgerError, OperationLedger, PendingRun, Perform,
-    PerformFailed, RegisterOperation, Registration, StartFailed, StartOperation, StorageCause,
-    Unrecorded,
+    Clock, DispatchAborted, DispatchPending, FAILED_PAGE, LedgerError, NewAttempt, OperationLedger,
+    PendingRun, Perform, PerformFailed, RecoverRuns, Recovery, RegisterOperation, Registration,
+    Retry, RunState, RunView, StartFailed, StartOperation, StorageCause, Unrecorded,
 };
 use hex_domain::{
-    EventId, OccurredAt, OperationAccepted, OperationId, OperationName, OperationRetried,
-    OperationState, OperationSucceeded, RunId,
+    EventId, FailureCause, OccurredAt, OperationAccepted, OperationFailed, OperationId,
+    OperationName, OperationRetried, OperationState, OperationSucceeded, RunId,
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -40,7 +40,7 @@ impl Perform for Effects {
         let mut failures = self.failures.borrow_mut();
         if *failures > 0 {
             *failures -= 1;
-            return Err(PerformFailed("peer refused".into()));
+            return Err(PerformFailed::Transient);
         }
         self.done.borrow_mut().push(run.clone());
         Ok(())
@@ -259,6 +259,23 @@ fn a_failed_run_is_replaced_by_a_fresh_attempt_at_the_same_operation() {
         Registration::Existing {
             run: attempt,
             state: OperationState::Pending
+        }
+    );
+
+    // The replaced run is no longer retryable; inspecting and retrying it names its successor.
+    let recovery = Recovery::new(&ledger, &FixedClock);
+    assert_eq!(
+        recovery.inspect(failed).unwrap().unwrap().state,
+        RunState::Retried {
+            next: attempt,
+            cause: None
+        }
+    );
+    assert_eq!(
+        recovery.retry(failed).unwrap(),
+        Retry::AlreadyRetried {
+            operation,
+            run: attempt
         }
     );
 
@@ -515,7 +532,7 @@ fn one_process_at_a_time_and_unknown_schemas_are_refused() {
     // A newer build's file is refused as unsupported, not as damaged, and left as it was.
     state
         .raw()
-        .execute_batch("PRAGMA user_version = 2")
+        .execute_batch("PRAGMA user_version = 3")
         .unwrap();
     let before = fs::read(&state.path).unwrap();
     let e = SqliteLedger::open(&state.path).err().unwrap();
@@ -523,15 +540,15 @@ fn one_process_at_a_time_and_unknown_schemas_are_refused() {
         matches!(
             e,
             LedgerError::UnsupportedSchema {
-                found: 2,
-                expected: 1
+                found: 3,
+                expected: 2
             }
         ),
         "{e:?}"
     );
     assert_eq!(
         e.to_string(),
-        "stored schema version 2 is not supported (this build reads 1)"
+        "stored schema version 3 is not supported (this build reads 2)"
     );
     assert_eq!(fs::read(&state.path).unwrap(), before);
     let raw = state.raw();
@@ -651,6 +668,22 @@ impl OperationLedger for FailOnce {
         }
         self.inner.retry(retried)
     }
+
+    fn record_failure(&self, failed: &OperationFailed) -> Result<(), LedgerError> {
+        self.inner.record_failure(failed)
+    }
+
+    fn failed(&self, after: Option<RunId>, limit: usize) -> Result<Vec<RunView>, LedgerError> {
+        self.inner.failed(after, limit)
+    }
+
+    fn run(&self, run: RunId) -> Result<Option<RunView>, LedgerError> {
+        self.inner.run(run)
+    }
+
+    fn retry_failed(&self, failed: RunId, next: &NewAttempt) -> Result<Retry, LedgerError> {
+        self.inner.retry_failed(failed, next)
+    }
 }
 
 /// Fails the first effect of each name in `fail`; records every performed run.
@@ -669,7 +702,7 @@ impl Perform for Scripted {
         match fail.iter().position(|name| *name == run.name.as_str()) {
             Some(i) => {
                 fail.remove(i);
-                Err(PerformFailed("peer refused".into()))
+                Err(PerformFailed::Transient)
             }
             None => Ok(()),
         }
@@ -817,7 +850,7 @@ fn an_unrecorded_retry_stops_the_pass_and_keeps_the_failed_run_pending() {
         panic!("the pass did not stop at charlie");
     };
     assert_eq!(run, charlie);
-    assert_eq!(effect.to_string(), "effect failed: peer refused");
+    assert_eq!(effect, PerformFailed::Transient);
     assert!(matches!(cause, LedgerError::Storage { .. }), "{cause:?}");
     assert_eq!(done.succeeded, [alpha]);
     assert_eq!(
@@ -846,4 +879,277 @@ fn an_unrecorded_retry_stops_the_pass_and_keeps_the_failed_run_pending() {
     assert!(pending_runs(&ledger).is_empty());
     let done = dispatch.dispatch().unwrap();
     assert!(done.succeeded.is_empty() && effects.performed.borrow().is_empty());
+}
+
+/// Fails every run of the named operations terminally with their cause; records the rest.
+#[derive(Default)]
+struct Refusing {
+    refuse: RefCell<Vec<(&'static str, FailureCause)>>,
+    done: RefCell<Vec<RunId>>,
+}
+
+impl Perform for Refusing {
+    fn perform(&self, run: &PendingRun) -> Result<(), PerformFailed> {
+        let refuse = self.refuse.borrow();
+        match refuse.iter().find(|(name, _)| *name == run.name.as_str()) {
+            Some(&(_, cause)) => Err(PerformFailed::Terminal(cause)),
+            None => {
+                self.done.borrow_mut().push(run.run);
+                Ok(())
+            }
+        }
+    }
+}
+
+fn view(run: RunId, text: &str, state: RunState) -> RunView {
+    RunView {
+        run,
+        operation: OperationId::derive(&name(text)),
+        name: name(text),
+        state,
+    }
+}
+
+#[test]
+fn a_terminal_failure_stays_failed_until_one_manual_retry_of_its_run() {
+    let state = State::new();
+    let ledger = state.open();
+    let (alpha, registration) = start(&ledger, "alpha");
+    let failed = accepted_run(registration);
+    let bravo = accepted_run(start(&ledger, "bravo").1);
+    let effects = Refusing {
+        refuse: RefCell::new(vec![("alpha", FailureCause::Rejected)]),
+        ..Refusing::default()
+    };
+    let dispatch = DispatchPending::new(&ledger, &effects, &FixedClock);
+
+    let done = dispatch.dispatch().unwrap();
+    assert_eq!(done.succeeded, [bravo]);
+    assert_eq!(
+        done.failed,
+        [(failed, PerformFailed::Terminal(FailureCause::Rejected))]
+    );
+    // Failed, not pending: later passes leave it alone, and a repeated start does not reset it.
+    assert_eq!(ledger.pending().unwrap(), []);
+    let again = dispatch.dispatch().unwrap();
+    assert!(again.succeeded.is_empty() && again.failed.is_empty());
+    assert_eq!(
+        start(&ledger, "alpha").1,
+        Registration::Existing {
+            run: failed,
+            state: OperationState::Failed(FailureCause::Rejected)
+        }
+    );
+    let failed_view = view(failed, "alpha", RunState::Failed(FailureCause::Rejected));
+    assert_eq!(
+        ledger.failed(None, 10).unwrap(),
+        std::slice::from_ref(&failed_view)
+    );
+    assert!(matches!(
+        ledger.record_failure(&OperationFailed {
+            id: EventId::generate(),
+            operation: alpha,
+            run: failed,
+            cause: FailureCause::Unauthorized,
+            at: FixedClock.now(),
+        }),
+        Err(LedgerError::NotPending)
+    ));
+
+    // Only the failed run is retryable; the others are told apart.
+    let recovery = Recovery::new(&ledger, &FixedClock);
+    let unknown = RunId::generate();
+    assert_eq!(recovery.retry(bravo).unwrap(), Retry::Succeeded);
+    assert_eq!(recovery.retry(unknown).unwrap(), Retry::Unknown);
+    assert_eq!(recovery.inspect(unknown).unwrap(), None);
+    assert_eq!(recovery.inspect(failed).unwrap(), Some(failed_view));
+    assert_eq!(
+        recovery.inspect(bravo).unwrap(),
+        Some(view(bravo, "bravo", RunState::Succeeded))
+    );
+
+    let Retry::Accepted { operation, run } = recovery.retry(failed).unwrap() else {
+        panic!("not accepted");
+    };
+    assert_eq!(operation, alpha);
+    assert_ne!(run, failed);
+    let receipt = Retry::AlreadyRetried { operation, run };
+    assert_eq!(recovery.retry(failed).unwrap(), receipt);
+    assert_eq!(recovery.retry(run).unwrap(), Retry::Pending);
+    assert_eq!(
+        ledger.pending().unwrap(),
+        [PendingRun {
+            operation,
+            run,
+            name: name("alpha")
+        }]
+    );
+    assert_eq!(ledger.failed(None, 10).unwrap(), []);
+    drop(ledger);
+
+    // Durable: after reopening, the same request finds the same retry; its run fails again.
+    let ledger = state.open();
+    let recovery = Recovery::new(&ledger, &FixedClock);
+    assert_eq!(recovery.retry(failed).unwrap(), receipt);
+    effects
+        .refuse
+        .replace(vec![("alpha", FailureCause::Unauthorized)]);
+    let dispatch = DispatchPending::new(&ledger, &effects, &FixedClock);
+    dispatch.dispatch().unwrap();
+    // The earlier run's request still returns its own retry, not one of the newly failed run.
+    assert_eq!(recovery.retry(failed).unwrap(), receipt);
+    assert_eq!(
+        recovery.inspect(failed).unwrap().unwrap().state,
+        RunState::Retried {
+            next: run,
+            cause: Some(FailureCause::Rejected)
+        }
+    );
+    assert_eq!(
+        ledger.failed(None, 10).unwrap(),
+        [view(
+            run,
+            "alpha",
+            RunState::Failed(FailureCause::Unauthorized)
+        )]
+    );
+    let Retry::Accepted { run: third, .. } = recovery.retry(run).unwrap() else {
+        panic!("the new failed run is not retried");
+    };
+    effects.refuse.take();
+    assert_eq!(dispatch.dispatch().unwrap().succeeded, [third]);
+    assert_eq!(*effects.done.borrow(), [bravo, third]);
+    assert_eq!(recovery.retry(third).unwrap(), Retry::Succeeded);
+    drop(ledger);
+
+    let kinds: Vec<String> = events(&state, alpha).into_iter().map(|e| e.0).collect();
+    assert_eq!(
+        kinds,
+        [
+            "accepted",
+            "failed",
+            "retried",
+            "failed",
+            "retried",
+            "succeeded"
+        ]
+    );
+}
+
+/// Registers `names` and fails each terminally; returns their failed runs.
+fn failed_runs(ledger: &SqliteLedger, names: &[&'static str]) -> Vec<RunId> {
+    let runs = names
+        .iter()
+        .map(|text| accepted_run(start(ledger, text).1))
+        .collect();
+    let effects = Refusing {
+        refuse: RefCell::new(
+            names
+                .iter()
+                .map(|text| (*text, FailureCause::Unauthorized))
+                .collect(),
+        ),
+        ..Refusing::default()
+    };
+    DispatchPending::new(ledger, &effects, &FixedClock)
+        .dispatch()
+        .unwrap();
+    runs
+}
+
+#[test]
+fn concurrent_retries_of_one_run_create_one_attempt() {
+    let state = State::new();
+    let ledger = state.open();
+    let [failed] = failed_runs(&ledger, &["alpha"])[..] else {
+        unreachable!()
+    };
+    let retries: Vec<Retry> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| scope.spawn(|| Recovery::new(&ledger, &FixedClock).retry(failed).unwrap()))
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let accepted: Vec<_> = retries
+        .iter()
+        .filter_map(|retry| match retry {
+            Retry::Accepted { run, .. } => Some(*run),
+            _ => None,
+        })
+        .collect();
+    let [run] = accepted[..] else {
+        panic!("not exactly one accepted: {retries:?}");
+    };
+    let operation = OperationId::derive(&name("alpha"));
+    for retry in retries {
+        assert!(
+            matches!(retry, Retry::Accepted { .. })
+                || retry == Retry::AlreadyRetried { operation, run }
+        );
+    }
+    assert_eq!(ledger.pending().unwrap().len(), 1);
+}
+
+#[test]
+fn a_retry_that_cannot_record_its_event_changes_nothing_and_can_be_repeated() {
+    let state = State::new();
+    let ledger = state.open();
+    let [alpha, bravo] = failed_runs(&ledger, &["alpha", "bravo"])[..] else {
+        unreachable!()
+    };
+    let attempt = |id| NewAttempt {
+        id,
+        run: RunId::generate(),
+        at: FixedClock.now(),
+    };
+    let id = EventId::generate();
+    assert!(matches!(
+        ledger.retry_failed(alpha, &attempt(id)),
+        Ok(Retry::Accepted { .. })
+    ));
+
+    // The event id is taken, so the event insert fails after the run was replaced.
+    assert!(matches!(
+        ledger.retry_failed(bravo, &attempt(id)),
+        Err(LedgerError::Storage {
+            during: "retry the failed run",
+            cause: StorageCause::Constraint,
+        })
+    ));
+    assert_eq!(
+        ledger.run(bravo).unwrap().unwrap().state,
+        RunState::Failed(FailureCause::Unauthorized)
+    );
+    assert_eq!(ledger.pending().unwrap().len(), 1, "only alpha's retry");
+    let next = attempt(EventId::generate());
+    assert_eq!(
+        ledger.retry_failed(bravo, &next).unwrap(),
+        Retry::Accepted {
+            operation: OperationId::derive(&name("bravo")),
+            run: next.run
+        }
+    );
+}
+
+#[test]
+fn failed_runs_are_listed_in_pages_in_run_order() {
+    let state = State::new();
+    let ledger = state.open();
+    let names: Vec<&'static str> = (0..=FAILED_PAGE)
+        .map(|i| &*format!("op-{i}").leak())
+        .collect();
+    let mut runs = failed_runs(&ledger, &names);
+    runs.sort_by_key(|run| run.to_bytes());
+    let recovery = Recovery::new(&ledger, &FixedClock);
+
+    let first = recovery.failed(None).unwrap();
+    assert!(first.more);
+    let listed: Vec<RunId> = first.runs.iter().map(|view| view.run).collect();
+    assert_eq!(listed, runs[..FAILED_PAGE]);
+    let last = recovery.failed(listed.last().copied()).unwrap();
+    assert!(!last.more);
+    assert_eq!(
+        last.runs.iter().map(|view| view.run).collect::<Vec<_>>(),
+        runs[FAILED_PAGE..]
+    );
 }

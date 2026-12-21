@@ -10,9 +10,12 @@
 //!   dispatched when the service is killed, or refuse its first listing of the pending runs
 //!   ([`FAIL_FIRST_LISTING`]). Fixed names fail: registering [`FAIL_STORAGE`] (refused by a
 //!   real schema rule) and [`FAIL_CORRUPT`], the first effect of [`FAIL_EFFECT_ONCE`] and
-//!   recording the first success of [`UNRECORDED_ONCE`].
+//!   recording the first success of [`UNRECORDED_ONCE`]. While `<effects>.refuse` exists, every
+//!   effect of [`REFUSED`] fails terminally with the cause it names.
 //! - `--verification-client`: a CLI that sends one `start <name>` over the control socket,
 //!   bounded, and reports the reply by output and exit code. Every start goes through it.
+//!
+//! Recovery (listing, inspecting and retrying runs) goes through the real `hex-cli`.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -29,10 +32,12 @@ use std::time::{Duration, Instant};
 use hex_adapters::clock::SystemClock;
 use hex_adapters::ledger::SqliteLedger;
 use hex_application::{
-    LedgerError, OperationLedger, PendingRun, Perform, PerformFailed, Registration, StorageCause,
+    LedgerError, NewAttempt, OperationLedger, PendingRun, Perform, PerformFailed, Registration,
+    Retry, RunView, StorageCause,
 };
 use hex_domain::{
-    OperationAccepted, OperationId, OperationName, OperationRetried, OperationSucceeded, RunId,
+    FailureCause, OperationAccepted, OperationFailed, OperationId, OperationName, OperationRetried,
+    OperationSucceeded, RunId,
 };
 use hex_server::Operations;
 use tempfile::TempDir;
@@ -59,6 +64,10 @@ const UNRECORDED_ONCE: &str = "unrecorded-once";
 const FAIL_FIRST_LISTING: &str = "fail-first-listing";
 /// Stands in for raw store text that must never reach a reply or a diagnostic.
 const MARKER: &str = "raw-store-text-5f1c";
+/// Fails terminally while `<effects>.refuse` exists.
+const REFUSED: &str = "refused";
+/// Stands in for a dependency's refusal text, which must never reach a reply or a diagnostic.
+const SECRET: &str = "SENTINEL-dependency-said-7a2d";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -70,11 +79,13 @@ fn main() -> ExitCode {
     a_reply_the_service_sent_before_closing_is_read();
     kill_between_acceptance_and_dispatch_then_recover_only_the_pending_operation();
     the_worker_logs_failed_outcomes_and_dispatches_them_on_later_starts();
+    a_terminally_failed_run_is_inspected_and_retried_once_through_the_cli();
     println!("recovery walkthrough: ok");
     ExitCode::SUCCESS
 }
 
-/// Appends `<name> <operation> <run>` per effect, except the first of [`FAIL_EFFECT_ONCE`].
+/// Appends `<name> <operation> <run>` per effect, except the first of [`FAIL_EFFECT_ONCE`] and
+/// those of [`REFUSED`] while refused.
 struct EffectsFile {
     path: PathBuf,
     failed: AtomicBool,
@@ -83,7 +94,15 @@ struct EffectsFile {
 impl Perform for EffectsFile {
     fn perform(&self, run: &PendingRun) -> Result<(), PerformFailed> {
         if run.name.as_str() == FAIL_EFFECT_ONCE && !self.failed.swap(true, Ordering::Relaxed) {
-            return Err(PerformFailed("verification effect refused".into()));
+            return Err(PerformFailed::Transient);
+        }
+        if run.name.as_str() == REFUSED {
+            // `<cause> <dependency text>`: like a real performer, it classifies the refusal and
+            // passes on only the cause.
+            if let Ok(text) = fs::read_to_string(refusal(&self.path)) {
+                let cause = text.split(' ').next().and_then(FailureCause::parse);
+                return Err(PerformFailed::Terminal(cause.expect("a cause token")));
+            }
         }
         let append = || {
             let mut file = OpenOptions::new()
@@ -93,7 +112,7 @@ impl Perform for EffectsFile {
             file.write_all(format!("{} {} {}\n", run.name, run.operation, run.run).as_bytes())?;
             file.sync_all()
         };
-        append().map_err(|e| PerformFailed(e.into()))
+        append().map_err(|_| PerformFailed::Transient)
     }
 }
 
@@ -131,6 +150,22 @@ impl OperationLedger for VerificationLedger {
         self.inner.retry(retried)
     }
 
+    fn record_failure(&self, failed: &OperationFailed) -> Result<(), LedgerError> {
+        self.inner.record_failure(failed)
+    }
+
+    fn failed(&self, after: Option<RunId>, limit: usize) -> Result<Vec<RunView>, LedgerError> {
+        self.inner.failed(after, limit)
+    }
+
+    fn run(&self, run: RunId) -> Result<Option<RunView>, LedgerError> {
+        self.inner.run(run)
+    }
+
+    fn retry_failed(&self, failed: RunId, next: &NewAttempt) -> Result<Retry, LedgerError> {
+        self.inner.retry_failed(failed, next)
+    }
+
     fn record_success(&self, succeeded: &OperationSucceeded) -> Result<(), LedgerError> {
         if succeeded.operation
             == OperationId::derive(&OperationName::parse(UNRECORDED_ONCE).unwrap())
@@ -156,6 +191,10 @@ impl OperationLedger for VerificationLedger {
 
 fn paused(effects: &Path) -> PathBuf {
     effects.with_extension("paused")
+}
+
+fn refusal(effects: &Path) -> PathBuf {
+    effects.with_extension("refuse")
 }
 
 /// Opens the ledger at `path` after adding the schema rule refusing [`FAIL_STORAGE`].
@@ -678,10 +717,7 @@ fn the_worker_logs_failed_outcomes_and_dispatches_them_on_later_starts() {
     // the next start's wake-up dispatches.
     let (outcome, failing, failed_run) = start(&socket, FAIL_EFFECT_ONCE);
     assert_eq!(outcome, "accepted");
-    let rotated = format!(
-        "hex-server: {failed_run} failed, pending under a new run: effect failed: verification \
-         effect refused"
-    );
+    let rotated = format!("hex-server: {failed_run} failed transiently, pending under a new run");
     wait_until("the failed effect is logged", || {
         service.output().contains(&rotated)
     });
@@ -734,4 +770,230 @@ fn the_worker_logs_failed_outcomes_and_dispatches_them_on_later_starts() {
         .collect();
     assert_eq!(aborted, [listing]);
     assert!(log.ends_with("hex-server: stopped\n"), "{log}");
+}
+
+/// The real `hex-cli`, built beside `hex-server` by `cargo test --workspace`.
+fn hex_cli(socket: &Path, args: &[&str]) -> Client {
+    let path = Path::new(env!("CARGO_BIN_EXE_hex-server")).with_file_name("hex-cli");
+    assert!(
+        path.exists(),
+        "{} missing: run `cargo test --workspace`",
+        path.display()
+    );
+    let child = Command::new(path)
+        .arg("--socket")
+        .arg(socket)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = Service {
+        child: Some(child),
+        log: PathBuf::new(),
+    }
+    .wait_bounded();
+    let client = Client {
+        code: output.status.code(),
+        stdout: String::from_utf8(output.stdout).unwrap(),
+        stderr: String::from_utf8(output.stderr).unwrap(),
+    };
+    assert!(!format!("{client:?}").contains(SECRET), "{client:?}");
+    client
+}
+
+fn shown(stdout: String) -> Client {
+    Client {
+        code: Some(0),
+        stdout,
+        stderr: String::new(),
+    }
+}
+
+fn refusal_shown(stderr: &str) -> Client {
+    Client {
+        code: Some(1),
+        stdout: String::new(),
+        stderr: format!("hex-cli: {stderr}\n"),
+    }
+}
+
+/// The run ID in `stdout` after `before`.
+fn run_after(stdout: &str, before: &str) -> RunId {
+    let rest = &stdout[stdout.find(before).unwrap() + before.len()..];
+    rest[..RunId::PREFIX.len() + 37].parse().unwrap()
+}
+
+fn a_terminally_failed_run_is_inspected_and_retried_once_through_the_cli() {
+    let mut home = Home::new();
+    let socket = home.socket();
+    let refusal = refusal(&home.path("effects.log"));
+    let refuse = |cause: &str| fs::write(&refusal, format!("{cause} {SECRET}")).unwrap();
+    let rejected = "request rejected; correct its cause, then retry the run";
+    let unauthorized = "credentials refused; renew them, then retry the run";
+
+    // First life: alpha succeeds; the refused operation's first run fails terminally and
+    // stays failed.
+    let service = home.start(None);
+    refuse("rejected");
+    let (_, alpha, alpha_run) = start(&socket, "alpha");
+    let (_, operation, first) = start(&socket, REFUSED);
+    let listed = format!("{first} {REFUSED} ({operation}): {rejected}\n");
+    wait_until("the failed run is listed", || {
+        hex_cli(&socket, &["failed"]).stdout == listed
+    });
+    let alpha_effect = effect("alpha", alpha, alpha_run);
+    wait_until("alpha's effect", || {
+        home.effects() == [alpha_effect.as_str()]
+    });
+    assert_eq!(
+        start(&socket, REFUSED),
+        ("already-failed".into(), operation, first)
+    );
+    assert_eq!(
+        hex_cli(&socket, &["inspect", &first.to_string()]),
+        shown(format!(
+            "{first} {REFUSED} ({operation}): failed: {rejected}\n"
+        ))
+    );
+    wait_until("alpha's success is recorded", || {
+        hex_cli(&socket, &["inspect", &alpha_run.to_string()]).stdout
+            == format!("{alpha_run} alpha ({alpha}): succeeded\n")
+    });
+
+    // Refusals: unknown, completed and malformed runs; nothing is dispatched for them.
+    let unknown = RunId::generate().to_string();
+    let v4 = "run_01890a5d-ac96-474b-bcce-b302099a8057";
+    for (args, want) in [
+        (["inspect", unknown.as_str()], "no such run"),
+        (["retry", unknown.as_str()], "no such run"),
+        (["retry", v4], "not a run ID"),
+        (
+            ["retry", &alpha_run.to_string()],
+            "the run succeeded; there is nothing to retry",
+        ),
+    ] {
+        assert_eq!(hex_cli(&socket, &args), refusal_shown(want), "{args:?}");
+    }
+    for args in [
+        &["retry", "bogus"][..],
+        &["retry"],
+        &["failed", "--after", "x"],
+    ] {
+        let client = hex_cli(&socket, args);
+        assert_eq!(
+            (client.code, client.stdout.as_str()),
+            (Some(2), ""),
+            "{args:?}"
+        );
+    }
+
+    // An uncertain delivery: the service commits a retry whose reply is never read. Sending
+    // the same retry again finds that commit instead of retrying twice.
+    refuse("unauthorized");
+    let mut lost = UnixStream::connect(&socket).unwrap();
+    lost.write_all(format!("retry {first}\n").as_bytes())
+        .unwrap();
+    let mut inspected = String::new();
+    wait_until("the unanswered retry is committed", || {
+        inspected = hex_cli(&socket, &["inspect", &first.to_string()]).stdout;
+        inspected.contains("retried as ")
+    });
+    drop(lost);
+    let second = run_after(&inspected, "retried as ");
+    let receipt = shown(format!(
+        "{first} was already retried as {second} ({operation}); nothing changed\n"
+    ));
+    assert_eq!(hex_cli(&socket, &["retry", &first.to_string()]), receipt);
+    // The new run is dispatched by the running worker and fails again, for another cause.
+    let listed = format!("{second} {REFUSED} ({operation}): {unauthorized}\n");
+    wait_until("the second failed run is listed", || {
+        hex_cli(&socket, &["failed"]).stdout == listed
+    });
+    assert_eq!(hex_cli(&socket, &["retry", &first.to_string()]), receipt);
+    assert_eq!(
+        hex_cli(&socket, &["inspect", &first.to_string()]),
+        shown(format!(
+            "{first} {REFUSED} ({operation}): failed: request rejected; retried as {second}\n"
+        ))
+    );
+    let mut logs = vec![service.log.clone()];
+    let status = service.stop(libc::SIGKILL);
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "{status}");
+
+    // Second life: the earlier request still finds its retry. The worker pauses after bravo's
+    // success, so the retry of the second failed run is accepted but not dispatched.
+    let service = home.start(Some("bravo"));
+    assert_eq!(hex_cli(&socket, &["retry", &first.to_string()]), receipt);
+    let (_, bravo, bravo_run) = start(&socket, "bravo");
+    let paused = paused(&home.path("effects.log"));
+    wait_until("bravo's success is recorded", || paused.exists());
+    fs::remove_file(&refusal).unwrap();
+    let retried = hex_cli(&socket, &["retry", &second.to_string()]);
+    let third = run_after(&retried.stdout, "retried as ");
+    assert_eq!(
+        retried,
+        shown(format!("{second} is retried as {third} ({operation})\n"))
+    );
+    assert_eq!(
+        hex_cli(&socket, &["inspect", &third.to_string()]),
+        shown(format!("{third} {REFUSED} ({operation}): pending\n"))
+    );
+    assert_eq!(
+        hex_cli(&socket, &["retry", &third.to_string()]),
+        refusal_shown("the run is still pending; only a failed run can be retried")
+    );
+    assert_eq!(
+        hex_cli(&socket, &["failed"]),
+        shown("no failed runs\n".into())
+    );
+    logs.push(service.log.clone());
+    service.stop(libc::SIGKILL);
+    let bravo_effect = effect("bravo", bravo, bravo_run);
+    assert_eq!(
+        home.effects(),
+        [alpha_effect.as_str(), bravo_effect.as_str()]
+    );
+
+    // Third life: the committed retry is dispatched on recovery and succeeds; earlier successes
+    // are not repeated, and every retry request still finds its own new run.
+    let service = home.start(None);
+    let third_effect = effect(REFUSED, operation, third);
+    let all = [
+        alpha_effect.as_str(),
+        bravo_effect.as_str(),
+        third_effect.as_str(),
+    ];
+    wait_until("the retried run's success is recorded", || {
+        hex_cli(&socket, &["inspect", &third.to_string()]).stdout
+            == format!("{third} {REFUSED} ({operation}): succeeded\n")
+    });
+    assert_eq!(hex_cli(&socket, &["retry", &first.to_string()]), receipt);
+    assert_eq!(
+        hex_cli(&socket, &["retry", &second.to_string()]),
+        shown(format!(
+            "{second} was already retried as {third} ({operation}); nothing changed\n"
+        ))
+    );
+    logs.push(service.log.clone());
+    assert!(service.stop(libc::SIGTERM).success());
+    assert_eq!(home.effects(), all);
+
+    // The service logged each terminal failure once, by its cause only.
+    let log: String = logs
+        .iter()
+        .map(|log| fs::read_to_string(log).unwrap())
+        .collect();
+    assert!(!log.contains(SECRET), "{log}");
+    let failures: Vec<&str> = log.lines().filter(|line| line.contains("run_")).collect();
+    assert_eq!(
+        failures,
+        [
+            format!("hex-server: {first} failed: request rejected; it stays failed until retried"),
+            format!(
+                "hex-server: {second} failed: credentials refused; it stays failed until retried"
+            ),
+        ]
+    );
 }

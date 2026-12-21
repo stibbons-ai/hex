@@ -84,7 +84,26 @@ gracefully: it stops accepting, waits for in-flight connections and removes its 
 - At most 8 requests are handled at once. The request line may be up to 64 bytes before its
   newline. The service allows 2 seconds to read the request and a separate 2 seconds to send a reply.
 
-Exit codes: `0` stopped by signal (`hex-server`) or running (`hex-cli`), `1` failure, `2` usage.
+### Recover a failed run
+
+A Run ID names one attempt at some work. A transient failure is retried automatically under a
+new Run ID; a terminal one (credentials refused, request rejected) stays failed until you fix
+its cause and retry it:
+
+```sh
+hex-cli --socket <path> failed [--after <run>]   # failed runs with their cause, 16 at a time
+hex-cli --socket <path> inspect <run>            # a run's operation, state and cause
+hex-cli --socket <path> retry <run>              # a new attempt at the failed run's work
+```
+
+`retry` refuses unknown, pending and succeeded runs. It retries a run at most once: repeating
+it, also after a restart or a lost reply, prints the attempt the first request created. A later
+failure of that attempt has its own Run ID to retry. Output carries only IDs, operation names
+and the cause; never dependency messages. The production `hex-server` runs no operations yet,
+so these commands say there is nothing to recover.
+
+Exit codes: `0` stopped by signal (`hex-server`) or success (`hex-cli`), `1` failure or refusal,
+`2` usage.
 
 ## Development
 
@@ -126,8 +145,11 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
   This tests process restart, not power-loss survival. The production binaries cannot start
   operations; [#85](https://github.com/stibbons-ai/hex/issues/85) calls for verification only.
 
-  In the verification service, a recorded effect failure leaves a fresh attempt pending for
-  the next start request or restart. An outcome that cannot be recorded, or a crash before
+  In the verification service, a recorded transient effect failure leaves a fresh attempt
+  pending for the next start request or restart; a terminal one leaves the run failed. The
+  walkthrough lists, inspects and retries failed runs through the real `hex-cli`, including a
+  retry repeated after a lost reply and across restarts, and a committed retry recovered after
+  a kill. An outcome that cannot be recorded, or a crash before
   recording it, leaves the original attempt pending: the next start request or restart replays
   it, including an effect that completed before its success was recorded. The walkthrough
   checks that the worker logs a failed pending scan, an effect failure with a committed retry,

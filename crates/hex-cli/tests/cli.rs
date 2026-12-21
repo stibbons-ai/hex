@@ -123,6 +123,26 @@ fn usage_errors_exit_2() {
         &["--socket", "/x", "stop"],
         &["--socket", "/x", "start", "alpha"],
         &["--sock", "/x", "status"],
+        &["--socket", "/x", "retry"],
+        &[
+            "--socket",
+            "/x",
+            "retry",
+            "op_01890a5d-ac96-574b-bcce-b302099a8057",
+        ],
+        &[
+            "--socket",
+            "/x",
+            "inspect",
+            "run_01890A5D-AC96-774B-BCCE-B302099A8057",
+        ],
+        &["--socket", "/x", "failed", "--after"],
+        &[
+            "--socket",
+            "/x",
+            "failed",
+            "run_01890a5d-ac96-774b-bcce-b302099a8057",
+        ],
     ] {
         let out = Command::new(CLI).args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(2), "{args:?}");
