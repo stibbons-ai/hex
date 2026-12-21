@@ -7,6 +7,9 @@
 //! `probe check CONFIG`  run only the probes (host positive controls).
 //! `probe client SOCKET` print the service's control reply.
 //! `probe kill PID`      SIGKILL a process (distroless images have no `kill`).
+//!
+//! Probe ops: read, list, open-write, create, rmdir, rename:FROM,TO, link:EXISTING,NEW, unix,
+//! tcp, exec.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -192,13 +195,24 @@ fn probe(op: &str, target: &str) -> io::Result<()> {
             File::create_new(&p)?;
             fs::remove_file(p)
         }
+        "rmdir" => fs::remove_dir(target),
+        // `rename:FROM,TO`; `link:EXISTING,NEW` removes the new hard link again on success.
+        "rename" | "link" => {
+            let (from, to) = target
+                .split_once(',')
+                .ok_or_else(|| io::Error::other("want FROM,TO"))?;
+            match op {
+                "rename" => fs::rename(from, to),
+                _ => fs::hard_link(from, to).and_then(|()| fs::remove_file(to)),
+            }
+        }
         "unix" => UnixStream::connect(target).map(drop),
         // Tries every resolved address, like a real client: under Seatbelt the resolver
         // lists IPv6 first even when the host has no IPv6 route.
         "tcp" => {
             let mut last = io::Error::from(io::ErrorKind::NotFound);
             for addr in target.to_socket_addrs()? {
-                match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
+                match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
                     Ok(_) => return Ok(()),
                     Err(e) => last = e,
                 }

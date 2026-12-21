@@ -1,20 +1,32 @@
-;; Seatbelt profile for the #104 native workload. Parameters (sandbox-exec -D):
-;; PROGRAM (the service binary), CONFIG (read-only config dir), STATE (private writable state),
-;; OUTBOX (writable Outbox). Everything else is denied, including the rest of $HOME.
+;; Seatbelt profile for the #104 native workload. Parameters (sandbox-exec -D), all canonical
+;; paths: PROGRAM (the service binary), CONFIG (read-only config dir), STATE (private writable
+;; state), OUTBOX (writable Outbox). PROGRAM, CONFIG, this profile and the parents of STATE and
+;; OUTBOX must lie outside STATE and OUTBOX, or the service could rewrite its own confinement.
+;; Beyond Apple's system.sb baseline (below), everything not allowed here is denied.
 (version 1)
 (deny default)
+;; Apple's baseline for any process: reads of system libraries and frameworks (/System,
+;; /usr/lib, /usr/share, a few /private/etc files), the syslog socket and lookups of a set of
+;; system Mach services (cfprefsd, logd, trustd, opendirectoryd and others). Not probed one by
+;; one.
 (import "system.sb")
 
 (allow process-exec (literal (param "PROGRAM")))
 (allow file-read* (literal (param "PROGRAM")))
 (allow file-read* (subpath (param "CONFIG")))
+;; Writable trees, but never their roots: the service must not remove, rename or replace the
+;; STATE or OUTBOX directory itself (e.g. with a symlink that the unconfined hex-sync would
+;; follow). Later rules win, so the literal denies override the subpath allow. No file-link
+;; allow: no hard links to files outside these trees.
 (allow file-read* file-write* (subpath (param "STATE")) (subpath (param "OUTBOX")))
+(deny file-write* (literal (param "STATE")) (literal (param "OUTBOX")))
 
 ;; Control socket in STATE; host clients connect to it.
 (allow network-bind network-inbound (local unix-socket (subpath (param "STATE"))))
-(allow system-socket)
-;; Egress for mail and chat providers; never the Mac's own loopback services.
-(allow network-outbound (remote ip "*:*"))
+;; Creating sockets: Unix (control socket, mDNSResponder) and IP (egress) only.
+(allow system-socket (socket-domain AF_UNIX) (socket-domain AF_INET) (socket-domain AF_INET6))
+;; Egress for mail, chat and model providers: TCP only, never the Mac's own loopback services.
+(allow network-outbound (remote tcp "*:*"))
 (deny network-outbound (remote ip "localhost:*"))
 ;; Name resolution goes through mDNSResponder's socket.
 (allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))

@@ -27,12 +27,28 @@ that set unconfined on the host as the same user, and every target was reachable
 | Create in state, in Outbox | ok | ok | ok |
 | Archive: read, list, open for write, create | ok | EPERM (all four) | ENOENT (not mounted; open-for-write not probed) |
 | Home canary read, list `~` | ok | EPERM | ENOENT |
+| Remove or rename the empty state or Outbox root; rename a directory onto the Outbox root | ok | EPERM | not probed |
+| Hard link the home canary into the Outbox | ok | EPERM | not probed |
 | Fake Herdr Unix socket connect | ok | EPERM | ENOENT |
-| TCP to a 127.0.0.1-only host listener | ok | EPERM | **ok** (via `host.orb.internal`) |
+| TCP to owned loopback-only listeners: `127.0.0.1`, `[::1]`, `[::ffff:127.0.0.1]`, `0.0.0.0`, `[::]`, `localhost` | ok | EPERM | `127.0.0.1` **ok** via `host.orb.internal`; others not probed |
+| TCP to `127.0.0.2` (not configured on `lo0`) | timeout | timeout (not denied) | not probed |
 | Docker socket | not probed | not probed | ENOENT |
 | Exec `/bin/sh` | ok | EPERM | ENOENT (distroless has none) |
 | Outbound TCP `example.com:443` | ok | ok | ok |
 
+- The root probes ran under the real profile through `sandbox-exec` on separate, empty
+  synthetic roots (so EPERM is policy, not a non-empty directory); each host control ran on
+  its own fresh roots. The roots were still empty real directories afterwards and were never
+  synced. Without the profile's literal denies on the roots, the confined `rmdir` of the
+  Outbox root succeeded (checked once before the fix), which would let the service put a
+  symlink there for the unconfined hex-sync to follow. The handoff refuses to run if an
+  Outbox root is not a real directory.
+- Loopback: one owned listener on `127.0.0.1` and one on `::1` (IPV6_V6ONLY), random ports.
+  The profile's `localhost` filter denied every form above, including the IPv4-mapped and
+  unspecified addresses. `127.0.0.2` timed out for the host too (not configured; adding it
+  needs sudo), and under the profile it also timed out rather than failing with EPERM: the
+  filter does not cover the rest of `127.0.0.0/8`. The native service caused no listener
+  connection (only the host control's six were logged before Compose started).
 - Native denials are OS denials (EPERM) on paths that exist; Compose denials are absence.
   A control container with the Archive mounted read and created files there, so Compose's
   Archive protection is exactly its mount list.
@@ -43,9 +59,12 @@ that set unconfined on the host as the same user, and every target was reachable
   reached the 127.0.0.1-only listener on every boot. Anything on the Mac that trusts loopback
   (Remote Login's sshd if enabled, development servers) is reachable from the container. A
   Docker `internal` network would also cut the mail and chat egress V1 needs. The profile
-  denies loopback while allowing other outbound TCP.
-- Each boot reran the probes; reports after SIGKILL and restart were identical to the first
-  for both candidates.
+  denies the loopback forms above while allowing other outbound TCP; the Mac's own
+  non-loopback addresses (LAN, VPN, OrbStack bridge) stay reachable for both candidates, so
+  services listening on all interfaces are not shielded by either (not probed: binding a test
+  listener there would expose it to the network).
+- Each boot reran the probes; reports after SIGKILL and restart, and after the bad-config
+  recovery (boot 3), were identical to the first for both candidates.
 - No unconfined fallback in the native candidate: a profile with a syntax error and a missing
   profile both make `sandbox-exec` exit 65 before the program runs (no state written). The
   launchd job's only program is `sandbox-exec`.
@@ -66,11 +85,11 @@ that set unconfined on the host as the same user, and every target was reachable
 
 | Case | Native (launchd `KeepAlive`) | Compose (`unless-stopped`) |
 | --- | --- | --- |
-| First start to answering | 6.2 s (probes include up to 3 s for an unroutable IPv6 address first) | 0.8 s |
-| SIGKILL of the running service to answering again | 10.3 s (launchd's default 10 s throttle) | 0.7 s |
+| First start to answering | 6.3 s (probes include 2 s timeouts: an unroutable IPv6 address first, and `127.0.0.2`) | 0.6 s |
+| SIGKILL of the running service to answering again | 10.3 s (launchd's default 10 s throttle) | 0.6 s |
 | State after restart | boot count 2, earlier Outbox Document kept | same |
 | Bad config + SIGKILL, observed 25 s | `state = spawn scheduled`, `runs = 5`, `last exit code = 1`, a `bad config: unknown key` line per attempt; retries every ~10 s indefinitely | `restarts=8 status=restarting exit=1`; exponential back-off |
-| Config repaired, to running again | 9.2 s, no operator step | 1.9 s, no operator step; Docker doubles the restart delay per failure, so this grows with outage length |
+| Config repaired, to running again | 9.2 s, no operator step | 1.8 s, no operator step; Docker doubles the restart delay per failure, so this grows with outage length |
 
 Compose mounts the config directory, not the file: a file bind mount keeps the old inode when
 the file is replaced by rename, so a repaired config would not be seen.
@@ -91,10 +110,20 @@ container, only its mounts do.
 - Persistence across login or reboot: neither candidate was installed (plist outside
   `~/Library/LaunchAgents`; no `orb restart` or reboot). Both run only in a logged-in session:
   a `gui/<uid>` agent, and OrbStack started at login.
-- `sandbox-exec` and SBPL are marked deprecated and are not a documented interface; the profile
-  imports Apple's `system.sb`, which allows a set of system Mach services (cfprefsd, logd,
-  trustd, runningboard and others) that were not probed individually. A macOS update can change
-  either. Compose's mechanisms are documented and stable.
+- `sandbox-exec` and SBPL are marked deprecated and are not a documented interface. A macOS
+  update can change either. Compose's mechanisms are documented and stable.
+- What the profile grants, and what was observed: the imported `system.sb` baseline (reads of
+  `/System`, `/usr/lib`, `/usr/share` and a few `/private/etc` files, the syslog socket,
+  lookups of system Mach services such as cfprefsd, logd, trustd and opendirectoryd) was not
+  probed item by item. Socket creation is limited
+  to `AF_UNIX`, `AF_INET`, `AF_INET6`; outbound network to TCP (UDP denied by default, not
+  probed) and the mDNSResponder socket. launchd job creation, signals and task ports for
+  other processes of the user and other Mach services are left to deny-default and were not
+  probed.
+- Trust assumptions of the root denies: the program, config, profile and the parents of the
+  state and Outbox roots lie outside the writable trees, and profile paths are canonical. The
+  profile protects the roots, not entries below them; hex-sync's own checks cover those.
+- The peer-uid refusal was not exercised (no second account).
 - Seatbelt confines the service, not the user: other processes of the same user can still
   signal it, read its state and replace its binary or profile. The same holds for the Compose
   stack's files and for anyone with Docker access.
