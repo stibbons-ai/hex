@@ -188,8 +188,9 @@ pub enum Retry {
         operation: OperationId,
         run: RunId,
     },
-    /// The run is its operation's current attempt and not failed.
+    /// The run is its operation's current attempt, outstanding.
     Pending,
+    /// The run is its operation's current attempt and succeeded.
     Succeeded,
     /// No operation ever had the run.
     Unknown,
@@ -314,8 +315,9 @@ pub trait RecoverRuns {
 
     fn inspect(&self, run: RunId) -> Result<Option<RunView>, LedgerError>;
 
-    /// Returns once a retry is durably accepted, now or earlier; dispatch happens later.
-    /// Repeating it for the same run returns the same new run.
+    /// Returns once a retry of the failed run is durably accepted; dispatch happens later.
+    /// If the run was already replaced, returns its existing replacement unchanged, so repeating
+    /// it returns the same new run. Refuses unknown, pending and succeeded runs unchanged.
     fn retry(&self, failed: RunId) -> Result<Retry, StartFailed>;
 }
 

@@ -774,6 +774,12 @@ fn the_worker_logs_failed_outcomes_and_dispatches_them_on_later_starts() {
     let (outcome, operation, retry_run) = start(&socket, FAIL_EFFECT_ONCE);
     assert_eq!((outcome.as_str(), operation), ("already-pending", failing));
     assert_ne!(retry_run, failed_run);
+    assert_eq!(
+        hex_cli(&socket, &["inspect", &failed_run.to_string()]),
+        shown(format!(
+            "{failed_run} {FAIL_EFFECT_ONCE} ({failing}): retried as {retry_run}\n"
+        ))
+    );
     let retried = effect(FAIL_EFFECT_ONCE, failing, retry_run);
     wait_until("the new run's effect", || {
         home.effects() == [retried.as_str()]

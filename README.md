@@ -86,9 +86,10 @@ gracefully: it stops accepting, waits for in-flight connections and removes its 
 
 ### Recover a failed run
 
-A Run ID names one attempt at some work. A transient failure is retried automatically under a
-new Run ID; a terminal one (credentials refused, request rejected) stays failed until you fix
-its cause and retry it:
+A Run ID names one attempt at some work. A transient failure leaves the work pending under a
+new Run ID until the dispatcher's next wake-up or a service restart; `retry` of that failed
+run allocates no further attempt. A terminal failure (credentials refused, request rejected)
+stays failed until you fix its cause and retry it:
 
 ```sh
 hex-cli --socket <path> failed [--after <run>]   # failed runs with their cause, 16 at a time

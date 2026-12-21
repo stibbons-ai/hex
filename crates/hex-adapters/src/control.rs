@@ -432,7 +432,7 @@ fn start(starts: &dyn StartOperation, name: &[u8]) -> String {
     }
 }
 
-/// Answers a recovery request, or `unknown-request` if `line` is none.
+/// Answers a recovery request, or `unknown-request` if `line` is not one.
 fn recover(recovery: Option<&(dyn RecoverRuns + Sync)>, line: &[u8]) -> String {
     let (verb, arg) = match line.iter().position(|&b| b == b' ') {
         Some(space) => (&line[..space], Some(&line[space + 1..])),

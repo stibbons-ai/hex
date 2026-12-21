@@ -148,7 +148,8 @@ fn io_error(e: io::Error) -> ClientError {
 
 /// Maps errors on an established connection. Once the service closed it, macOS fails setting
 /// a timeout (EINVAL) and writing (ENOTCONN); `read_reply` drains a reply still buffered
-/// then. Not for `connect`: its EINVAL is a bad path.
+/// then. Also for setting the write timeout on a just-connected stream, but not for
+/// `UnixStream::connect` itself: its EINVAL is a bad path.
 fn closed_error(e: io::Error) -> ClientError {
     match e.kind() {
         io::ErrorKind::ConnectionReset

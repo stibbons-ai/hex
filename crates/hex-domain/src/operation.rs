@@ -119,8 +119,8 @@ pub struct OperationAccepted {
     pub at: OccurredAt,
 }
 
-/// The `failed` run is replaced by the fresh pending `run`: automatically after a transient
-/// failure, or by a manual retry after a terminal one. Each run is replaced at most once.
+/// After a transient failure, the dispatcher replaces the `failed` run with the fresh pending
+/// `run`; a later dispatch pass performs it. Each run is replaced at most once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OperationRetried {
     pub id: EventId,
