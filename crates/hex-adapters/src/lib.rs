@@ -1,7 +1,9 @@
-//! Adapters: configuration, the local control socket and OS signals.
+//! Adapters: configuration, the local control socket, OS signals, the clock and SQLite state.
 
+pub mod clock;
 pub mod config;
 pub mod control;
+pub mod ledger;
 pub mod signal;
 
 /// Writes one diagnostic line to stderr and ignores failure. Unlike `eprintln!` it never

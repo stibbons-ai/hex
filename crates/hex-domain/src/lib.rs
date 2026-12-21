@@ -1,6 +1,15 @@
-//! Domain: business values and rules. Depends on std only.
+//! Domain: business values and rules.
 
 use std::time::Duration;
+
+mod id;
+mod operation;
+
+pub use id::{EventId, IdError, OperationId, PREFIXES, RunId};
+pub use operation::{
+    InvalidOperationName, MAX_NAME, OccurredAt, OperationAccepted, OperationName, OperationRetried,
+    OperationState, OperationSucceeded,
+};
 
 /// What a running hex service reports about itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

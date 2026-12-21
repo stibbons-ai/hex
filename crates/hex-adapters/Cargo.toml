@@ -1,6 +1,6 @@
 [package]
 name = "hex-adapters"
-description = "hex Adapters: configuration, control socket and OS signals"
+description = "hex Adapters: configuration, control socket, OS signals and SQLite state"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,5 +9,10 @@ publish.workspace = true
 
 [dependencies]
 hex-application = { path = "../hex-application" }
+hex-domain = { path = "../hex-domain" }
 libc = "0.2.191"
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
 toml = "1.1.8"
+
+[dev-dependencies]
+tempfile = "3.27.0"

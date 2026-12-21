@@ -117,7 +117,24 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
   ```
 
   `cargo test --workspace` builds both binaries for the service walkthrough (`crates/hex-server/tests/walkthrough.rs`).
-  Its distinct-user test needs passwordless `sudo`:
+  It also runs the kill-and-recover walkthrough (`crates/hex-server/tests/recovery.rs`): its test
+  binary runs itself as a verification-only service, composed by `hex_server::run` with the SQLite
+  operation ledger, and as a verification-only CLI that sends every start over the control socket.
+  The walkthrough records one success, accepts another operation, then kills the service after
+  that acceptance commits and before dispatch. Restarting on the same state without a new request
+  runs only the pending attempt. Repeating either start does not rerun recorded successes.
+  This tests process restart, not power-loss survival. The production binaries cannot start
+  operations; [#85](https://github.com/stibbons-ai/hex/issues/85) calls for verification only.
+
+  In the verification service, a recorded effect failure leaves a fresh attempt pending for
+  the next start request or restart. An outcome that cannot be recorded, or a crash before
+  recording it, leaves the original attempt pending: the next start request or restart replays
+  it, including an effect that completed before its success was recorded. The walkthrough
+  checks that the worker logs a failed pending scan, an effect failure with a committed retry,
+  and a failed success write, then continues on later wakes. The ledger tests also check that
+  a failed retry write leaves the original attempt pending.
+
+  The service walkthrough's distinct-user test needs passwordless `sudo`:
   `cargo build --locked -p hex-cli && cargo test --locked -p hex-server --test walkthrough -- --ignored`.
   [CI](.github/workflows/hex-sync.yml) checks stable Rust on macOS and Linux, plus Linux on the
   minimum supported Rust version ([`rust-version`](Cargo.toml)). Main pushes and same-repository

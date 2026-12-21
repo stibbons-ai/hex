@@ -2,7 +2,14 @@
 
 use std::time::Instant;
 
+mod operations;
+
 pub use hex_domain::ServiceStatus;
+pub use operations::{
+    Clock, DispatchAborted, DispatchPending, Dispatched, LedgerError, OperationLedger, PendingRun,
+    Perform, PerformFailed, RegisterOperation, Registration, StartFailed, StartOperation, Started,
+    StorageCause, Unrecorded,
+};
 
 /// Answers status queries about the running service.
 pub trait StatusQuery {

@@ -7,8 +7,11 @@
 //! account is checked in code. This is an account boundary: root and other processes of the
 //! same account are trusted.
 //!
-//! Protocol: one request line, `status`, answered by one line, `status running uptime_secs=<n>`,
-//! or `error <reason>`. Each connection is bounded by [`REQUEST_DEADLINE`] and
+//! Protocol: one request line answered by one line. `status` answers
+//! `status running uptime_secs=<n>`. Only when the service was composed with a
+//! [`StartOperation`], `start <name>` answers `started <accepted|already-pending|
+//! already-succeeded> <operation id> <run id>` once the operation is durably accepted. Anything
+//! else answers `error <reason>`. Each connection is bounded by [`REQUEST_DEADLINE`] and
 //! [`MAX_REQUEST`]; at most [`MAX_CONNECTIONS`] are handled at once.
 
 use std::ffi::OsString;
@@ -23,7 +26,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hex_application::StatusQuery;
+use hex_application::{Registration, StartOperation, Started, StatusQuery};
+use hex_domain::{OperationName, OperationState};
 
 use crate::signal::ShutdownSignal;
 
@@ -237,10 +241,11 @@ impl Endpoint {
     }
 
     /// Answers requests until `shutdown` fires, then waits for in-flight connections, each
-    /// bounded by [`REQUEST_DEADLINE`], and returns.
+    /// bounded by [`REQUEST_DEADLINE`], and returns. Without `starts`, `start` is unknown.
     pub fn serve(
         &self,
         status: &(dyn StatusQuery + Sync),
+        starts: Option<&(dyn StartOperation + Sync)>,
         shutdown: &ShutdownSignal,
     ) -> io::Result<()> {
         let active = AtomicUsize::new(0);
@@ -271,7 +276,7 @@ impl Endpoint {
                 // returns or unwinds, or when a failed spawn drops the closure unrun.
                 let spawned = thread::Builder::new().spawn_scoped(scope, move || {
                     let _slot = slot;
-                    handle(stream, status);
+                    handle(stream, status, starts);
                 });
                 if let Err(e) = spawned {
                     crate::diagnose!("hex-server: control connection dropped: {e}");
@@ -334,7 +339,11 @@ fn wait_for_client(listener: libc::c_int, shutdown: libc::c_int) -> io::Result<b
     }
 }
 
-fn handle(mut stream: UnixStream, status: &dyn StatusQuery) {
+fn handle(
+    mut stream: UnixStream,
+    status: &dyn StatusQuery,
+    starts: Option<&(dyn StartOperation + Sync)>,
+) {
     match peer_uid(&stream) {
         Ok(uid) if uid == euid() => {}
         Ok(uid) => {
@@ -355,7 +364,10 @@ fn handle(mut stream: UnixStream, status: &dyn StatusQuery) {
             "status running uptime_secs={}\n",
             status.status().uptime.as_secs()
         ),
-        Ok(_) => "error unknown-request\n".into(),
+        Ok(line) => match (starts, line.strip_prefix(b"start ")) {
+            (Some(starts), Some(name)) => start(starts, name),
+            _ => "error unknown-request\n".into(),
+        },
         Err(RequestError::TooLong) => "error request-too-long\n".into(),
         Err(e) => {
             crate::diagnose!("hex-server: control connection dropped: {e}");
@@ -367,6 +379,38 @@ fn handle(mut stream: UnixStream, status: &dyn StatusQuery) {
         .and_then(|()| stream.write_all(reply.as_bytes()));
     if let Err(e) = sent {
         crate::diagnose!("hex-server: control reply not sent: {}", e.kind());
+    }
+}
+
+fn start(starts: &dyn StartOperation, name: &[u8]) -> String {
+    let Some(name) = std::str::from_utf8(name)
+        .ok()
+        .and_then(|name| OperationName::parse(name).ok())
+    else {
+        return "error invalid-name\n".into();
+    };
+    match starts.start(&name) {
+        Ok(Started {
+            operation,
+            registration,
+        }) => {
+            let (outcome, run) = match registration {
+                Registration::Accepted { run } => ("accepted", run),
+                Registration::Existing {
+                    run,
+                    state: OperationState::Pending,
+                } => ("already-pending", run),
+                Registration::Existing {
+                    run,
+                    state: OperationState::Succeeded,
+                } => ("already-succeeded", run),
+            };
+            format!("started {outcome} {operation} {run}\n")
+        }
+        Err(e) => {
+            crate::diagnose!("hex-server: start failed: {e}");
+            "error unavailable\n".into()
+        }
     }
 }
 
