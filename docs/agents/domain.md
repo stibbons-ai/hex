@@ -21,10 +21,11 @@ ADRs 0001 to 0009 predate the V1 Rust plan ([#76](https://github.com/stibbons-ai
 | --- | --- |
 | [0001](../adr/0001-sync-moves-documents-out-of-the-server.md) | Binding. hex-sync is local and additive: remove a source only after a byte-identical Archive copy exists; never overwrite or delete in the Archive. Its 0007 amendment is withdrawn. |
 | [0002](../adr/0002-mastra-on-bun-effect-inside-steps.md), [0003](../adr/0003-dependency-versions-only-in-the-root-catalog.md), [0004](../adr/0004-orpc-api-instead-of-mastra-routes.md) | Records of the retired TypeScript workspace's runtime, Bun catalog and API. ADR 0004 supersedes ADR 0002 in part by replacing Mastra's routes with oRPC. None are Rust requirements. |
-| [0005](../adr/0005-container-binds-all-interfaces-publish-on-loopback.md), [0008](../adr/0008-production-runs-under-compose-on-the-mac.md) | Evaluate their isolation and deployment constraints before replacing Compose; do not silently grant full user privileges. Not instructions to run a stack today. The Intake reports mentioned in 0008 are historical and no longer sent. V1 sends Failure reports only for actionable terminal failures. |
+| [0005](../adr/0005-container-binds-all-interfaces-publish-on-loopback.md), [0008](../adr/0008-production-runs-under-compose-on-the-mac.md) | Superseded by 0011. The Intake reports mentioned in 0008 are historical and no longer sent. V1 sends Failure reports only for actionable terminal failures. |
 | [0006](../adr/0006-production-in-a-proxmox-lxc-tofu-and-one-deploy-script.md), [0007](../adr/0007-hex-sync-pulls-the-outbox-over-ssh.md) | Superseded by 0008. |
-| [0009](../adr/0009-hex-reaches-herdr-core-over-ssh-through-a-gate.md) | Preserve the Herdr gate's fixed command set. |
+| [0009](../adr/0009-hex-reaches-herdr-core-over-ssh-through-a-gate.md) | Preserve the Herdr gate's fixed command set. V1 has no Herdr capability (0011). |
 | [0010](../adr/0010-v1-composes-services-explicitly-without-shaku.md) | Binding for V1. Compose services with plain constructors in Server; no DI container, no DI bounds in inner layers. |
+| [0011](../adr/0011-v1-runs-as-a-seatbelt-confined-launchd-agent.md) | Binding for V1 deployment. A launchd agent started through `sandbox-exec` with the repository's Seatbelt profile; every new access is a named profile rule, never the home folder or an unconfined fallback. |
 
 ## Flag ADR conflicts
 

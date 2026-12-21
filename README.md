@@ -50,8 +50,8 @@ Scheduling, the log format, exit codes and limits: [crates/hex-sync/README.md](c
 
 `hex-server` runs in the foreground and answers status queries from `hex-cli` over a local
 Unix socket; there is no network API, and the CLI never opens service state. Local development
-only: this is not a deployment ([ADR 0005](docs/adr/0005-container-binds-all-interfaces-publish-on-loopback.md),
-[ADR 0008](docs/adr/0008-production-runs-under-compose-on-the-mac.md)).
+only: this is not a deployment. Production is to run as a launchd agent confined by a Seatbelt
+profile ([ADR 0011](docs/adr/0011-v1-runs-as-a-seatbelt-confined-launchd-agent.md)); no installation exists yet.
 
 For first-time setup, create a private socket directory and copy the example:
 

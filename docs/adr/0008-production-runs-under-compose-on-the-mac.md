@@ -2,6 +2,8 @@
 
 Supersedes [ADR 0006](0006-production-in-a-proxmox-lxc-tofu-and-one-deploy-script.md) and [ADR 0007](0007-hex-sync-pulls-the-outbox-over-ssh.md). hex is going to control Daniel's coding agents from Slack, and those agents run under herdr-core on his Mac Studio, whose API is a unix socket on that Mac ([ADR 0009](0009-hex-reaches-herdr-core-over-ssh-through-a-gate.md)). hex's only production deployment is therefore the existing `compose.yaml` stack on that Mac under OrbStack: the locally built arm64 image, the `hex-data` volume and the Outbox bind-mounted from a host folder, with the port published on loopback as [ADR 0005](0005-container-binds-all-interfaces-publish-on-loopback.md) decided. The server, the Outbox, hex-sync, Proton Drive and herdr-core all live on one machine.
 
+Superseded: production runs as a launchd agent confined by a Seatbelt profile ([ADR 0011](0011-v1-runs-as-a-seatbelt-confined-launchd-agent.md)).
+
 ## Considered Options
 
 - The Proxmox LXC of ADR 0006: reaches herdr-core only over SSH across the LAN into the Mac, and needs ADR 0007's Outbox pull, since the Outbox sits on another machine than the Archive.
