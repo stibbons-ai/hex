@@ -5,7 +5,8 @@
 //!                       one Document into the Outbox, run the configured probes, then answer
 //!                       on the control socket until killed.
 //! `probe check CONFIG`  run only the probes (host positive controls).
-//! `probe client SOCKET` print the service's control reply.
+//! `probe client SOCKET` print the service's control reply; fail unless it is `ok boot=…`.
+//! `probe refused SOCKET` succeed only if connecting fails with ECONNREFUSED.
 //! `probe kill PID`      SIGKILL a process (distroless images have no `kill`).
 //!
 //! Probe ops: read, list, open-write, create, rmdir, rename:FROM,TO, link:EXISTING,NEW,
@@ -139,6 +140,7 @@ fn main() -> ExitCode {
         ["serve", config] => load(config).and_then(|c| serve(&c)),
         ["check", config] => load(config).map(|c| run_probes(&c.probes, &mut io::stdout())),
         ["client", socket] => client(socket),
+        ["refused", socket] => refused(socket),
         ["kill", pid] => pid
             .parse()
             .map_err(|_| "bad pid".to_string())
@@ -147,7 +149,7 @@ fn main() -> ExitCode {
                 _ => Err(io::Error::last_os_error().to_string()),
             }),
         _ => {
-            eprintln!("usage: probe serve|check CONFIG | client SOCKET | kill PID");
+            eprintln!("usage: probe serve|check CONFIG | client|refused SOCKET | kill PID");
             return ExitCode::from(2);
         }
     };
@@ -369,5 +371,7 @@ fn client(socket: &str) -> Result<(), String> {
     s.read_to_string(&mut reply)
         .map_err(|e| format!("read: {e}"))?;
     print!("{reply}");
-    Ok(())
+    valid_reply(&reply)
+        .then_some(())
+        .ok_or_else(|| format!("not a positive status reply: {reply:?}"))
 }

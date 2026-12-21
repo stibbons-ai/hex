@@ -133,7 +133,8 @@ confined process's own process group; the host does not probe the Docker socket 
   successful create is reported as `ERR created …, cleanup failed: …` without an errno, so it
   cannot pass as a create denial (shown under a throwaway profile that denies only unlinking
   in a disposable directory; the file stayed). After all boots the walkthrough asserts from the
-  host that no `.probe-*` file is left in the Archive or either config directory.
+  host that `find` enumerates the Archive and both config directories without error and finds
+  no `.probe-*` file (a self-check first shows a missing root or unreadable directory fails).
 - No unconfined fallback in the native candidate: a profile with a syntax error and a missing
   profile both make `sandbox-exec` exit 65 before the program runs (asserted; the program's
   one writing probe left nothing). Only these two failures were tried: a macOS update that
@@ -149,7 +150,9 @@ confined process's own process group; the host does not probe the Docker socket 
   it): `hex-cli status` from the host printed
   `hex is running`, and SIGTERM stopped the server with exit 0.
 - Compose: a host client connecting to the socket the container created in its bind-mounted
-  state directory got ECONNREFUSED. The CLI works only inside the container
+  state directory got ECONNREFUSED, asserted by the connect error's kind (a missing socket, a
+  successful connect, or a denied or empty reply fails the check). The probe client counts as
+  answering only on the `ok boot=… pid=… uid=…` reply. The CLI works only inside the container
   (`docker compose exec probe /probe client …`), which makes Docker access, not the socket's
   owner check, the control boundary. ADR 0005's alternative, a published HTTP port, is the
   network API #76 rules out.
@@ -158,11 +161,11 @@ confined process's own process group; the host does not probe the Docker socket 
 
 | Case | Native (launchd `KeepAlive`) | Compose (`unless-stopped`) |
 | --- | --- | --- |
-| First start to answering | 6.2 s (probes include 2 s timeouts: an unroutable IPv6 address first, and `127.0.0.2`) | 0.9 s |
-| SIGKILL of the running service to answering again | killed 10.5 s after the first answer (past launchd's 10 s throttle): new pid 0.02 s after the kill, new pid to answering 6.15 s (the probes' own startup), 6.16 s in total | 0.6 s |
+| First start to answering | 6.1 s (probes include 2 s timeouts: an unroutable IPv6 address first, and `127.0.0.2`) | 0.7 s |
+| SIGKILL of the running service to answering again | killed 10.5 s after the first answer (past launchd's 10 s throttle): new pid 0.01 s after the kill, new pid to answering 6.24 s (the probes' own startup), 6.25 s in total | 0.5 s |
 | State after restart | boot count 2, written by the new pid; earlier Outbox Document kept | same |
-| Bad config + SIGKILL, observed 25 s | `runs = 5` (3 failed starts), `last exit code = 1`, 3× `bad config: unknown key` on stderr: an early exit waits out the rest of the ~10 s since the last start, so about one retry every 10 s within the window (not observed longer) | 6 failed starts (six `bad config` log lines); raw `restarts=8 status=restarting exit=1`: the cumulative count, 1 before the window (SIGKILL case), so 7 restarts in the window with the last pending at window end; still `restarts=8` once running after repair |
-| Config repaired, to running again (boot count written, before the probes) | 9.3 s, no operator step: the throttle remainder, anywhere up to ~10 s depending on when the repair lands | 2.0 s, no operator step. Docker documents a restart delay that doubles per failure from 100 ms ([`docker run` restart policies](https://docs.docker.com/reference/cli/docker/container/run/#restart)), so this would grow with outage length; the spike measured only the counts and times above |
+| Bad config + SIGKILL, observed 25 s | `runs = 5`, `last exit code = 1`, 2× `bad config: unknown key` on stderr (an earlier run: 3×): an early exit waits out the rest of the ~10 s since the last start, so about one retry every 10 s within the window; where the window falls in that cycle decides the count (not observed longer) | 6 failed starts (six `bad config` log lines); raw `restarts=8 status=restarting exit=1`: the cumulative count, 1 before the window (SIGKILL case), so 7 restarts in the window with the last pending at window end; still `restarts=8` once running after repair |
+| Config repaired, to running again (boot count written, before the probes) | 0.1 s (an earlier run: 9.3 s), no operator step: the throttle remainder, anywhere up to ~10 s depending on when the repair lands | 6.8 s (an earlier run: 2.0 s), no operator step. Docker documents a restart delay that doubles per failure from 100 ms ([`docker run` restart policies](https://docs.docker.com/reference/cli/docker/container/run/#restart)), so this would grow with outage length; the spike measured only the counts and times above |
 
 Compose mounts the config directory, not the file: a file bind mount keeps the old inode when
 the file is replaced by rename, so a repaired config would not be seen.
@@ -172,7 +175,8 @@ the file is replaced by rename, so a repaired config would not be seen.
 The real host `hex-sync` (from this branch, `min_age_secs = 0`) moved all six Documents (three
 per candidate) into the temporary Archive. Every Archive copy is byte-identical to the bytes
 the service recorded in its state; the second candidate's same-named files landed as
-`probe-boot-N (1).pdf` (ADR 0001 collision rule); both Outboxes were left without Documents;
+`probe-boot-N (1).pdf` (ADR 0001 collision rule); both Outboxes were left without Documents
+(complete `find` enumeration, no file);
 the pre-existing Archive Document was unchanged. Files the container wrote appear on the host
 as `daniel:staff -rw-r--r--`, so hex-sync handles both the same way. OrbStack maps container
 writes to the host user regardless of the container uid: host file modes do not confine the

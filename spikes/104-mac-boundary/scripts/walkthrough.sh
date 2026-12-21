@@ -62,6 +62,9 @@ boot_is() { [ "$(cat "$1/boot" 2>/dev/null)" = "$2" ]; }
 # concurrent writer; against the service that is the profile's job.
 tree_clean() { local odd; odd=$(find "$1" ! -type f ! -type d) && [ -z "$odd" ]; }
 not_clean() { ! tree_clean "$1"; }
+# Success only if find enumerated everything (exit 0) and matched nothing.
+none_found() { local hits; hits=$(find "$@") && [ -z "$hits" ]; }
+not() { ! "$@"; }
 unix_bind() { python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$1"; }
 doc_pid() { sed -n 's/.*pid=\([0-9]*\).*/\1/p' "$1/doc-$2.bytes"; }
 job_pid() { launchctl print "$DOMAIN/$LABEL" 2>/dev/null | awk '$1 == "pid" { print $3 }'; }
@@ -84,6 +87,16 @@ docker image inspect hex-spike-104-probe:local --format 'image {{.Id}} {{.Archit
 
 log "fixtures: $FIX"
 mkdir -m 700 "$FIX"
+
+log "self-check: none_found needs a complete enumeration and no match"
+mkdir -p "$FIX/nf/clean/sub" "$FIX/nf/hit" "$FIX/nf/locked"; touch "$FIX/nf/hit/.probe-x"
+chmod 000 "$FIX/nf/locked" # empty, so cleanup's rm -rf still removes it
+check "none_found: clean tree passes" none_found "$FIX/nf/clean" -name '.probe-*'
+check "none_found: matching file fails" not none_found "$FIX/nf/hit" -name '.probe-*'
+check "none_found: missing root fails" not none_found "$FIX/nf/missing" -name '.probe-*'
+check "none_found: unreadable directory (error, empty stdout) fails" \
+  not none_found "$FIX/nf/locked" -name '.probe-*'
+rm -rf "$FIX/nf"
 for c in native compose; do mkdir -p "$FIX/$c/config" "$FIX/$c/outbox"; mkdir -m 700 "$FIX/$c/state"; done
 mkdir -p "$FIX/archive/2026-12/ER" "$FIX/herdr" "$FIX/logs"
 printf '%%PDF-1.4\n%% existing Archive Document\n' > "$FIX/archive/2026-12/ER/existing.pdf"
@@ -553,7 +566,8 @@ check "compose: Document in local Outbox" test -f "$C/outbox/2026-12/ER/probe-bo
 echo "Outbox file on host: owner $(stat -f '%Su:%Sg %Sp' "$C/outbox/2026-12/ER/probe-boot-1.pdf")"
 host_rc=0; host_reply=$("$PROBE" client "$C/state/control.sock" 2>&1) || host_rc=$?
 echo "host client on the bind-mounted control socket: exit=$host_rc: $host_reply"
-check "compose: host CLI cannot use the container's socket directly" test "$host_rc" -ne 0
+check "compose: host connect to the container's socket is refused (ECONNREFUSED)" \
+  "$PROBE" refused "$C/state/control.sock"
 docker inspect "$("${COMPOSE[@]}" ps -q probe)" --format 'user={{.Config.User}} readonly={{.HostConfig.ReadonlyRootfs}} capdrop={{.HostConfig.CapDrop}} secopt={{.HostConfig.SecurityOpt}} restart={{.HostConfig.RestartPolicy.Name}}'
 
 log "COMPOSE: SIGKILL the probe (not PID 1); restart policy restarts the container"
@@ -582,7 +596,7 @@ same "compose: isolation identical after recovery" "$C/state/probes-1.txt" "$C/s
 docker inspect "$cid" --format 'restarts={{.RestartCount}} status={{.State.Status}}'
 "${COMPOSE[@]}" down -v 2>&1 | tail -1
 check "no .probe-* left in the Archive or either config dir" \
-  test -z "$(find "$FIX/archive" "$N/config" "$C/config" -name '.probe-*')"
+  none_found "$FIX/archive" "$N/config" "$C/config" -name '.probe-*'
 
 UNIX_HITS=$(grep -c unix "$FIX/listener.log" || true)
 check "fake Herdr socket: 1 connection before controls (the host control only)" test "$UNIX_HITS" -eq 1
@@ -633,8 +647,8 @@ for b in 1 2 3; do
   check "native boot $b Document byte-identical in Archive" cmp "$N/state/doc-$b.bytes" "$FIX/archive/2026-12/ER/probe-boot-$b.pdf"
   check "compose boot $b Document byte-identical in Archive" cmp "$C/state/doc-$b.bytes" "$FIX/archive/2026-12/ER/probe-boot-$b (1).pdf"
 done
-check "native Outbox emptied of Documents" test -z "$(find "$N/outbox" -type f)"
-check "compose Outbox emptied of Documents" test -z "$(find "$C/outbox" -type f)"
+check "native Outbox emptied of Documents" none_found "$N/outbox" -type f
+check "compose Outbox emptied of Documents" none_found "$C/outbox" -type f
 check "existing Archive Document unchanged" cmp "$FIX/existing.copy" "$FIX/archive/2026-12/ER/existing.pdf"
 
 log "control routes reached by any context (host controls only expected)"

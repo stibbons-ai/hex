@@ -24,6 +24,7 @@ Compose 5 were used). From the repository root:
 
 ```sh
 spikes/104-mac-boundary/scripts/walkthrough.sh   # about 2 minutes; exit code = failed checks
+(cd spikes/104-mac-boundary && cargo test --locked --offline)   # socket-client regression tests
 ```
 
 It creates `~/.hex-spike-104-<id>/` (fixtures, a synthetic Archive, a fake Herdr socket) and a
