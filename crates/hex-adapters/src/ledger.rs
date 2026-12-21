@@ -9,39 +9,51 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use hex_application::{LedgerError, OperationLedger, PendingRun, Registration, StorageCause};
+use hex_application::{
+    LedgerError, NewAttempt, OperationLedger, PendingRun, Registration, Retry, RunState, RunView,
+    StorageCause,
+};
 use hex_domain::{
-    EventId, IdError, OccurredAt, OperationAccepted, OperationId, OperationName, OperationRetried,
-    OperationState, OperationSucceeded, RunId,
+    EventId, FailureCause, IdError, OccurredAt, OperationAccepted, OperationFailed, OperationId,
+    OperationName, OperationRetried, OperationState, OperationSucceeded, RunId,
 };
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, Row, Transaction, TransactionBehavior};
 
 /// Schema version in `PRAGMA user_version`; a file with another version is refused unchanged.
-const SCHEMA_VERSION: i64 = 1;
+/// Version 1 (#85) had no terminal failures; only verification services ever wrote it.
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE operations (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     name TEXT NOT NULL UNIQUE,
     run BLOB NOT NULL UNIQUE CHECK (length(run) = 16),
-    state TEXT NOT NULL CHECK (state IN ('pending', 'succeeded'))
+    state TEXT NOT NULL CHECK (state IN ('pending', 'succeeded', 'failed')),
+    -- Why the current run failed terminally; exactly on failed operations.
+    cause TEXT CHECK (cause IN ('unauthorized', 'rejected')),
+    CHECK ((state = 'failed') = (cause IS NOT NULL))
 ) STRICT;
 CREATE TABLE operation_events (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
-    kind TEXT NOT NULL CHECK (kind IN ('accepted', 'retried', 'succeeded')),
+    kind TEXT NOT NULL CHECK (kind IN ('accepted', 'retried', 'failed', 'succeeded')),
     operation BLOB NOT NULL REFERENCES operations (id),
     run BLOB NOT NULL CHECK (length(run) = 16),
-    -- The failed run a `retried` event replaced; absent for every other kind.
-    failed_run BLOB CHECK (length(failed_run) = 16),
+    -- The run a `retried` event replaced; absent for every other kind. A run is replaced at
+    -- most once, so a repeated manual retry finds the first one's new run.
+    failed_run BLOB UNIQUE CHECK (length(failed_run) = 16),
+    -- Why a `failed` event's run failed terminally; absent for every other kind.
+    cause TEXT CHECK (cause IN ('unauthorized', 'rejected')),
     occurred_at INTEGER NOT NULL CHECK (occurred_at >= 0),
-    CHECK ((kind = 'retried') = (failed_run IS NOT NULL))
+    CHECK ((kind = 'retried') = (failed_run IS NOT NULL)),
+    CHECK ((kind = 'failed') = (cause IS NOT NULL))
 ) STRICT;
+CREATE INDEX operation_events_by_run ON operation_events (run);
 CREATE TRIGGER operation_events_never_change BEFORE UPDATE ON operation_events
 BEGIN SELECT RAISE(ABORT, 'operation events are immutable'); END;
 CREATE TRIGGER operation_events_never_vanish BEFORE DELETE ON operation_events
 BEGIN SELECT RAISE(ABORT, 'operation events are immutable'); END;
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 ";
 
 /// The operation ledger in one SQLite file.
@@ -123,12 +135,110 @@ impl SqliteLedger {
     }
 }
 
-fn state(text: &str) -> Result<OperationState, LedgerError> {
-    match text {
-        "pending" => Ok(OperationState::Pending),
-        "succeeded" => Ok(OperationState::Succeeded),
+fn cause(value: ValueRef<'_>) -> Result<FailureCause, LedgerError> {
+    FailureCause::parse(text(value, "failure cause")?).ok_or(LedgerError::Corrupt("failure cause"))
+}
+
+/// An operation's state from its `state` and `cause` columns.
+fn state(
+    text_value: ValueRef<'_>,
+    cause_value: ValueRef<'_>,
+) -> Result<OperationState, LedgerError> {
+    match (text(text_value, "operation state")?, cause_value) {
+        ("pending", ValueRef::Null) => Ok(OperationState::Pending),
+        ("succeeded", ValueRef::Null) => Ok(OperationState::Succeeded),
+        ("failed", value) => cause(value).map(OperationState::Failed),
         _ => Err(LedgerError::Corrupt("operation state")),
     }
+}
+
+/// The operation identity and name in columns `first` and `first + 1`, checked against each
+/// other.
+fn operation(
+    row: &Row<'_>,
+    first: usize,
+    during: &'static str,
+) -> Result<(OperationId, OperationName), LedgerError> {
+    let column = |i| row.get_ref(i).map_err(storage(during));
+    let operation = id(column(first)?, OperationId::from_bytes, "operation id")?;
+    let name = OperationName::parse(text(column(first + 1)?, "operation name")?)
+        .map_err(|_| LedgerError::Corrupt("operation name"))?;
+    if OperationId::derive(&name) != operation {
+        return Err(LedgerError::Corrupt("operation id"));
+    }
+    Ok((operation, name))
+}
+
+/// The first row `sql` finds for `run`, decoded.
+fn first_row<T>(
+    connection: &Connection,
+    sql: &str,
+    run: RunId,
+    during: &'static str,
+    decode: impl FnOnce(&Row<'_>) -> Result<T, LedgerError>,
+) -> Result<Option<T>, LedgerError> {
+    let mut statement = connection.prepare(sql).map_err(storage(during))?;
+    let mut rows = statement.query([run.to_bytes()]).map_err(storage(during))?;
+    rows.next()
+        .map_err(storage(during))?
+        .map(decode)
+        .transpose()
+}
+
+/// What is known about `run`: it is its operation's current run, or it was replaced.
+fn view(
+    connection: &Connection,
+    run: RunId,
+    during: &'static str,
+) -> Result<Option<RunView>, LedgerError> {
+    let current = first_row(
+        connection,
+        "SELECT id, name, state, cause FROM operations WHERE run = ?1",
+        run,
+        during,
+        |row| {
+            let (operation, name) = operation(row, 0, during)?;
+            let column = |i| row.get_ref(i).map_err(storage(during));
+            let state = match state(column(2)?, column(3)?)? {
+                OperationState::Pending => RunState::Pending,
+                OperationState::Succeeded => RunState::Succeeded,
+                OperationState::Failed(cause) => RunState::Failed(cause),
+            };
+            Ok(RunView {
+                run,
+                operation,
+                name,
+                state,
+            })
+        },
+    )?;
+    if current.is_some() {
+        return Ok(current);
+    }
+    first_row(
+        connection,
+        "SELECT o.id, o.name, r.run, f.cause FROM operation_events r
+         JOIN operations o ON o.id = r.operation
+         LEFT JOIN operation_events f ON f.run = r.failed_run AND f.kind = 'failed'
+         WHERE r.failed_run = ?1",
+        run,
+        during,
+        |row| {
+            let (operation, name) = operation(row, 0, during)?;
+            let column = |i| row.get_ref(i).map_err(storage(during));
+            let next = id(column(2)?, RunId::from_bytes, "run id")?;
+            let cause = match column(3)? {
+                ValueRef::Null => None,
+                value => Some(cause(value)?),
+            };
+            Ok(RunView {
+                run,
+                operation,
+                name,
+                state: RunState::Retried { next, cause },
+            })
+        },
+    )
 }
 
 fn millis(at: OccurredAt) -> Result<i64, LedgerError> {
@@ -153,22 +263,34 @@ fn text<'a>(value: ValueRef<'a>, what: &'static str) -> Result<&'a str, LedgerEr
     value.as_str().map_err(|_| LedgerError::Corrupt(what))
 }
 
+/// One event's columns: its id, operation, run, the run it replaced, the cause of its
+/// terminal failure, and when it occurred.
+type Event = (
+    EventId,
+    OperationId,
+    RunId,
+    Option<RunId>,
+    Option<FailureCause>,
+    OccurredAt,
+);
+
 /// Appends one immutable event within `tx`.
 fn append_event(
     tx: &Transaction<'_>,
     during: &'static str,
     kind: &str,
-    (id, operation, run, failed_run, at): (EventId, OperationId, RunId, Option<RunId>, OccurredAt),
+    (id, operation, run, failed_run, cause, at): Event,
 ) -> Result<(), LedgerError> {
     tx.execute(
-        "INSERT INTO operation_events (id, kind, operation, run, failed_run, occurred_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO operation_events (id, kind, operation, run, failed_run, cause, occurred_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         (
             id.to_bytes(),
             kind,
             operation.to_bytes(),
             run.to_bytes(),
             failed_run.map(RunId::to_bytes),
+            cause.map(FailureCause::as_str),
             millis(at)?,
         ),
     )
@@ -189,7 +311,7 @@ impl OperationLedger for SqliteLedger {
             .map_err(storage(during))?;
         {
             let mut statement = tx
-                .prepare("SELECT run, state FROM operations WHERE id = ?1")
+                .prepare("SELECT run, state, cause FROM operations WHERE id = ?1")
                 .map_err(storage(during))?;
             let mut rows = statement
                 .query([accepted.operation.to_bytes()])
@@ -198,7 +320,7 @@ impl OperationLedger for SqliteLedger {
                 let column = |i| row.get_ref(i).map_err(storage(during));
                 return Ok(Registration::Existing {
                     run: id(column(0)?, RunId::from_bytes, "run id")?,
-                    state: state(text(column(1)?, "operation state")?)?,
+                    state: state(column(1)?, column(2)?)?,
                 });
             }
         }
@@ -217,7 +339,12 @@ impl OperationLedger for SqliteLedger {
             run,
             at,
         } = *accepted;
-        append_event(&tx, during, "accepted", (id, operation, run, None, at))?;
+        append_event(
+            &tx,
+            during,
+            "accepted",
+            (id, operation, run, None, None, at),
+        )?;
         tx.commit().map_err(storage(during))?;
         Ok(Registration::Accepted { run: accepted.run })
     }
@@ -226,19 +353,14 @@ impl OperationLedger for SqliteLedger {
         let during = "list pending runs";
         let connection = self.connection();
         let mut statement = connection
-            .prepare("SELECT id, run, name FROM operations WHERE state = 'pending' ORDER BY rowid")
+            .prepare("SELECT run, id, name FROM operations WHERE state = 'pending' ORDER BY rowid")
             .map_err(storage(during))?;
         let mut rows = statement.query([]).map_err(storage(during))?;
         let mut pending = Vec::new();
         while let Some(row) = rows.next().map_err(storage(during))? {
             let column = |i| row.get_ref(i).map_err(storage(during));
-            let operation = id(column(0)?, OperationId::from_bytes, "operation id")?;
-            let run = id(column(1)?, RunId::from_bytes, "run id")?;
-            let name = OperationName::parse(text(column(2)?, "operation name")?)
-                .map_err(|_| LedgerError::Corrupt("operation name"))?;
-            if OperationId::derive(&name) != operation {
-                return Err(LedgerError::Corrupt("operation id"));
-            }
+            let run = id(column(0)?, RunId::from_bytes, "run id")?;
+            let (operation, name) = operation(row, 1, during)?;
             pending.push(PendingRun {
                 operation,
                 run,
@@ -270,7 +392,12 @@ impl OperationLedger for SqliteLedger {
             run,
             at,
         } = *succeeded;
-        append_event(&tx, during, "succeeded", (id, operation, run, None, at))?;
+        append_event(
+            &tx,
+            during,
+            "succeeded",
+            (id, operation, run, None, None, at),
+        )?;
         tx.commit().map_err(storage(during))
     }
 
@@ -301,9 +428,112 @@ impl OperationLedger for SqliteLedger {
             &tx,
             during,
             "retried",
-            (id, operation, run, Some(failed), at),
+            (id, operation, run, Some(failed), None, at),
         )?;
         tx.commit().map_err(storage(during))
+    }
+
+    fn record_failure(&self, failed: &OperationFailed) -> Result<(), LedgerError> {
+        let during = "record the failure";
+        let OperationFailed {
+            id,
+            operation,
+            run,
+            cause,
+            at,
+        } = *failed;
+        let mut connection = self.connection();
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage(during))?;
+        let changed = tx
+            .execute(
+                "UPDATE operations SET state = 'failed', cause = ?3
+                 WHERE id = ?1 AND run = ?2 AND state = 'pending'",
+                (operation.to_bytes(), run.to_bytes(), cause.as_str()),
+            )
+            .map_err(storage(during))?;
+        if changed != 1 {
+            return Err(LedgerError::NotPending);
+        }
+        append_event(
+            &tx,
+            during,
+            "failed",
+            (id, operation, run, None, Some(cause), at),
+        )?;
+        tx.commit().map_err(storage(during))
+    }
+
+    fn failed(&self, after: Option<RunId>, limit: usize) -> Result<Vec<RunView>, LedgerError> {
+        let during = "list failed runs";
+        let connection = self.connection();
+        let mut statement = connection
+            .prepare(
+                "SELECT run, id, name, cause FROM operations
+                 WHERE state = 'failed' AND run > ?1 ORDER BY run LIMIT ?2",
+            )
+            .map_err(storage(during))?;
+        // No run is all zero bytes (a UUIDv7 has version bits), so that bound lists every run.
+        let after = after.map_or([0; 16], RunId::to_bytes);
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut rows = statement.query((after, limit)).map_err(storage(during))?;
+        let mut failed = Vec::new();
+        while let Some(row) = rows.next().map_err(storage(during))? {
+            let column = |i| row.get_ref(i).map_err(storage(during));
+            let run = id(column(0)?, RunId::from_bytes, "run id")?;
+            let (operation, name) = operation(row, 1, during)?;
+            failed.push(RunView {
+                run,
+                operation,
+                name,
+                state: RunState::Failed(cause(column(3)?)?),
+            });
+        }
+        Ok(failed)
+    }
+
+    fn run(&self, run: RunId) -> Result<Option<RunView>, LedgerError> {
+        view(&self.connection(), run, "inspect the run")
+    }
+
+    fn retry_failed(&self, failed: RunId, next: &NewAttempt) -> Result<Retry, LedgerError> {
+        let during = "retry the failed run";
+        let mut connection = self.connection();
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage(during))?;
+        let Some(found) = view(&tx, failed, during)? else {
+            return Ok(Retry::Unknown);
+        };
+        let operation = found.operation;
+        match found.state {
+            RunState::Retried { next, .. } => {
+                return Ok(Retry::AlreadyRetried {
+                    operation,
+                    run: next,
+                });
+            }
+            RunState::Pending => return Ok(Retry::Pending),
+            RunState::Succeeded => return Ok(Retry::Succeeded),
+            RunState::Failed(_) => {}
+        }
+        tx.execute(
+            "UPDATE operations SET run = ?2, state = 'pending', cause = NULL WHERE id = ?1",
+            (operation.to_bytes(), next.run.to_bytes()),
+        )
+        .map_err(storage(during))?;
+        append_event(
+            &tx,
+            during,
+            "retried",
+            (next.id, operation, next.run, Some(failed), None, next.at),
+        )?;
+        tx.commit().map_err(storage(during))?;
+        Ok(Retry::Accepted {
+            operation,
+            run: next.run,
+        })
     }
 }
 
