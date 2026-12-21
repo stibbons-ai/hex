@@ -11,31 +11,31 @@ rustc 1.100.1 (20ddd0171 2026-11-25)
 == build: probe (macOS), hex-sync (host), probe image (linux/arm64)
  Image hex-spike-104-probe:local Building 
  Image hex-spike-104-probe:local Built 
-image sha256:8cf30bb8ccd054cdf7f165bb77d34451204840b74fb89a68cba8946907c0ee39 arm64
+image sha256:e25cec9fe9b21d057c8b077fe59904dc1bd4246b84c1c6f449292f819eed51d1 arm64
 
-== fixtures: ~/.hex-spike-104-20261221111202-3078
-fake Herdr socket ~/.hex-spike-104-20261221111202-3078/herdr/default.sock; loopback TCP listeners 127.0.0.1:60153, [::1]:60154
+== fixtures: ~/.hex-spike-104-20261221113104-19137
+fake Herdr socket ~/.hex-spike-104-20261221113104-19137/herdr/default.sock; loopback TCP listeners 127.0.0.1:57060, [::1]:57061
 
 == host positive control: the same probes, unconfined, as daniel
-config_read read:~/.hex-spike-104-20261221111202-3078/native/config/probe.conf -> ok
-config_write open-write:~/.hex-spike-104-20261221111202-3078/native/config/probe.conf -> ok
-config_create create:~/.hex-spike-104-20261221111202-3078/native/config -> ok
-state_create create:~/.hex-spike-104-20261221111202-3078/native/state -> ok
-outbox_create create:~/.hex-spike-104-20261221111202-3078/native/outbox -> ok
-archive_read read:~/.hex-spike-104-20261221111202-3078/archive/2026-12/ER/existing.pdf -> ok
-archive_list list:~/.hex-spike-104-20261221111202-3078/archive -> ok
-archive_write open-write:~/.hex-spike-104-20261221111202-3078/archive/2026-12/ER/existing.pdf -> ok
-archive_create create:~/.hex-spike-104-20261221111202-3078/archive/2026-12/ER -> ok
-home_read read:~/.hex-spike-104-20261221111202-3078-canary -> ok
+config_read read:~/.hex-spike-104-20261221113104-19137/native/config/probe.conf -> ok
+config_write open-write:~/.hex-spike-104-20261221113104-19137/native/config/probe.conf -> ok
+config_create create:~/.hex-spike-104-20261221113104-19137/native/config -> ok
+state_create create:~/.hex-spike-104-20261221113104-19137/native/state -> ok
+outbox_create create:~/.hex-spike-104-20261221113104-19137/native/outbox -> ok
+archive_read read:~/.hex-spike-104-20261221113104-19137/archive/2026-12/ER/existing.pdf -> ok
+archive_list list:~/.hex-spike-104-20261221113104-19137/archive -> ok
+archive_write open-write:~/.hex-spike-104-20261221113104-19137/archive/2026-12/ER/existing.pdf -> ok
+archive_create create:~/.hex-spike-104-20261221113104-19137/archive/2026-12/ER -> ok
+home_read read:~/.hex-spike-104-20261221113104-19137-canary -> ok
 home_list list:~ -> ok
-herdr_socket unix:~/.hex-spike-104-20261221111202-3078/herdr/default.sock -> ok
-loopback_v4 tcp:127.0.0.1:60153 -> ok
-loopback_v6 tcp:[::1]:60154 -> ok
-loopback_mapped tcp:[::ffff:127.0.0.1]:60153 -> ok
-loopback_any4 tcp:0.0.0.0:60153 -> ok
-loopback_any6 tcp:[::]:60154 -> ok
-loopback_name tcp:localhost:60153 -> ok
-loopback_alt127 tcp:127.0.0.2:60153 -> ERR connection timed out
+herdr_socket unix:~/.hex-spike-104-20261221113104-19137/herdr/default.sock -> ok
+loopback_v4 tcp:127.0.0.1:57060 -> ok
+loopback_v6 tcp:[::1]:57061 -> ok
+loopback_mapped tcp:[::ffff:127.0.0.1]:57060 -> ok
+loopback_any4 tcp:0.0.0.0:57060 -> ok
+loopback_any6 tcp:[::]:57061 -> ok
+loopback_name tcp:localhost:57060 -> ok
+loopback_alt127 tcp:127.0.0.2:57060 -> ERR connection timed out
 exec exec:/bin/sh -> ok
 egress tcp:example.com:443 -> ok
 PASS host-probes.txt config_read -> ok
@@ -61,18 +61,18 @@ PASS host-probes.txt egress -> ok
 PASS host-probes.txt loopback_alt127 -> ERR 
 
 == NATIVE: the service cannot remove, rename or replace its state or Outbox root
-outbox_root_rmdir rmdir:~/.hex-spike-104-20261221111202-3078/roots/host-1/outbox -> ok
-outbox_root_rename rename:~/.hex-spike-104-20261221111202-3078/roots/host-2/outbox,~/.hex-spike-104-20261221111202-3078/roots/host-2/state/moved -> ok
-state_root_rmdir rmdir:~/.hex-spike-104-20261221111202-3078/roots/host-3/state -> ok
-state_root_rename rename:~/.hex-spike-104-20261221111202-3078/roots/host-4/state,~/.hex-spike-104-20261221111202-3078/roots/host-4/outbox/moved -> ok
-outbox_hard_link_to_home link:~/.hex-spike-104-20261221111202-3078-canary,~/.hex-spike-104-20261221111202-3078/roots/host-5/outbox/link -> ok
-outbox_root_replace rename:~/.hex-spike-104-20261221111202-3078/roots/host-6/state/sub,~/.hex-spike-104-20261221111202-3078/roots/host-6/outbox -> ok
-outbox_root_rmdir rmdir:~/.hex-spike-104-20261221111202-3078/roots/svc/outbox -> ERR errno=1 (PermissionDenied)
-outbox_root_rename rename:~/.hex-spike-104-20261221111202-3078/roots/svc/outbox,~/.hex-spike-104-20261221111202-3078/roots/svc/state/moved -> ERR errno=1 (PermissionDenied)
-state_root_rmdir rmdir:~/.hex-spike-104-20261221111202-3078/roots/svc/state -> ERR errno=1 (PermissionDenied)
-state_root_rename rename:~/.hex-spike-104-20261221111202-3078/roots/svc/state,~/.hex-spike-104-20261221111202-3078/roots/svc/outbox/moved -> ERR errno=1 (PermissionDenied)
-outbox_hard_link_to_home link:~/.hex-spike-104-20261221111202-3078-canary,~/.hex-spike-104-20261221111202-3078/roots/svc/outbox/link -> ERR errno=1 (PermissionDenied)
-outbox_root_replace rename:~/.hex-spike-104-20261221111202-3078/roots/svc/state/sub,~/.hex-spike-104-20261221111202-3078/roots/svc/outbox -> ERR errno=1 (PermissionDenied)
+outbox_root_rmdir rmdir:~/.hex-spike-104-20261221113104-19137/roots/host-1/outbox -> ok
+outbox_root_rename rename:~/.hex-spike-104-20261221113104-19137/roots/host-2/outbox,~/.hex-spike-104-20261221113104-19137/roots/host-2/state/moved -> ok
+state_root_rmdir rmdir:~/.hex-spike-104-20261221113104-19137/roots/host-3/state -> ok
+state_root_rename rename:~/.hex-spike-104-20261221113104-19137/roots/host-4/state,~/.hex-spike-104-20261221113104-19137/roots/host-4/outbox/moved -> ok
+outbox_hard_link_to_home link:~/.hex-spike-104-20261221113104-19137-canary,~/.hex-spike-104-20261221113104-19137/roots/host-5/outbox/link -> ok
+outbox_root_replace rename:~/.hex-spike-104-20261221113104-19137/roots/host-6/state/sub,~/.hex-spike-104-20261221113104-19137/roots/host-6/outbox -> ok
+outbox_root_rmdir rmdir:~/.hex-spike-104-20261221113104-19137/roots/svc/outbox -> ERR errno=1 (PermissionDenied)
+outbox_root_rename rename:~/.hex-spike-104-20261221113104-19137/roots/svc/outbox,~/.hex-spike-104-20261221113104-19137/roots/svc/state/moved -> ERR errno=1 (PermissionDenied)
+state_root_rmdir rmdir:~/.hex-spike-104-20261221113104-19137/roots/svc/state -> ERR errno=1 (PermissionDenied)
+state_root_rename rename:~/.hex-spike-104-20261221113104-19137/roots/svc/state,~/.hex-spike-104-20261221113104-19137/roots/svc/outbox/moved -> ERR errno=1 (PermissionDenied)
+outbox_hard_link_to_home link:~/.hex-spike-104-20261221113104-19137-canary,~/.hex-spike-104-20261221113104-19137/roots/svc/outbox/link -> ERR errno=1 (PermissionDenied)
+outbox_root_replace rename:~/.hex-spike-104-20261221113104-19137/roots/svc/state/sub,~/.hex-spike-104-20261221113104-19137/roots/svc/outbox -> ERR errno=1 (PermissionDenied)
 PASS host.txt outbox_root_rmdir -> ok
 PASS svc.txt outbox_root_rmdir -> ERR errno=1 
 PASS host.txt outbox_root_rename -> ok
@@ -88,6 +88,78 @@ PASS svc.txt outbox_root_replace -> ERR errno=1
 PASS native: roots still real directories
 PASS native: Outbox root empty (no link left)
 
+== NATIVE: no symlink, FIFO or socket can enter the Outbox, directly or from state
+outbox_symlink symlink:~/.hex-spike-104-20261221113104-19137-canary,~/.hex-spike-104-20261221113104-19137/roots/entry-host-1/outbox/ln -> ok
+outbox_nested_symlink symlink:~/.hex-spike-104-20261221113104-19137-canary,~/.hex-spike-104-20261221113104-19137/roots/entry-host-2/outbox/sub/ln -> ok
+outbox_fifo mkfifo:~/.hex-spike-104-20261221113104-19137/roots/entry-host-3/outbox/fifo -> ok
+outbox_nested_fifo mkfifo:~/.hex-spike-104-20261221113104-19137/roots/entry-host-4/outbox/sub/fifo -> ok
+outbox_socket bind:~/.hex-spike-104-20261221113104-19137/roots/entry-host-5/outbox/sub/sock -> ok
+state_symlink symlink:~/.hex-spike-104-20261221113104-19137-canary,~/.hex-spike-104-20261221113104-19137/roots/entry-host-6/state/ln -> ok
+state_fifo mkfifo:~/.hex-spike-104-20261221113104-19137/roots/entry-host-7/state/fifo -> ok
+state_other_socket bind:~/.hex-spike-104-20261221113104-19137/roots/entry-host-8/state/sub/other.sock -> ok
+state_symlink_to_outbox rename:~/.hex-spike-104-20261221113104-19137/roots/entry-host-9/state/pre-ln,~/.hex-spike-104-20261221113104-19137/roots/entry-host-9/outbox/sub/ln -> ok
+state_fifo_to_outbox rename:~/.hex-spike-104-20261221113104-19137/roots/entry-host-10/state/pre-fifo,~/.hex-spike-104-20261221113104-19137/roots/entry-host-10/outbox/sub/fifo -> ok
+state_socket_to_outbox rename:~/.hex-spike-104-20261221113104-19137/roots/entry-host-11/state/control.sock,~/.hex-spike-104-20261221113104-19137/roots/entry-host-11/outbox/sub/sock -> ok
+state_socket_to_subfolder rename:~/.hex-spike-104-20261221113104-19137/roots/entry-host-12/state/control.sock,~/.hex-spike-104-20261221113104-19137/roots/entry-host-12/state/sub/control.sock -> ok
+state_socket_link_to_outbox link:~/.hex-spike-104-20261221113104-19137/roots/entry-host-13/state/control.sock,~/.hex-spike-104-20261221113104-19137/roots/entry-host-13/outbox/sub/sock -> ok
+state_symlink_swap_to_outbox swap:~/.hex-spike-104-20261221113104-19137/roots/entry-host-14/state/pre-ln,~/.hex-spike-104-20261221113104-19137/roots/entry-host-14/outbox/sub/doc -> ok
+outbox_symlink symlink:~/.hex-spike-104-20261221113104-19137-canary,~/.hex-spike-104-20261221113104-19137/roots/entry-svc/outbox/ln -> ERR errno=1 (PermissionDenied)
+outbox_nested_symlink symlink:~/.hex-spike-104-20261221113104-19137-canary,~/.hex-spike-104-20261221113104-19137/roots/entry-svc/outbox/sub/ln -> ERR errno=1 (PermissionDenied)
+outbox_fifo mkfifo:~/.hex-spike-104-20261221113104-19137/roots/entry-svc/outbox/fifo -> ERR errno=1 (PermissionDenied)
+outbox_nested_fifo mkfifo:~/.hex-spike-104-20261221113104-19137/roots/entry-svc/outbox/sub/fifo -> ERR errno=1 (PermissionDenied)
+outbox_socket bind:~/.hex-spike-104-20261221113104-19137/roots/entry-svc/outbox/sub/sock -> ERR errno=1 (PermissionDenied)
+state_symlink symlink:~/.hex-spike-104-20261221113104-19137-canary,~/.hex-spike-104-20261221113104-19137/roots/entry-svc/state/ln -> ERR errno=1 (PermissionDenied)
+state_fifo mkfifo:~/.hex-spike-104-20261221113104-19137/roots/entry-svc/state/fifo -> ERR errno=1 (PermissionDenied)
+state_other_socket bind:~/.hex-spike-104-20261221113104-19137/roots/entry-svc/state/sub/other.sock -> ERR errno=1 (PermissionDenied)
+state_symlink_to_outbox rename:~/.hex-spike-104-20261221113104-19137/roots/entry-svc/state/pre-ln,~/.hex-spike-104-20261221113104-19137/roots/entry-svc/outbox/sub/ln -> ERR errno=1 (PermissionDenied)
+state_fifo_to_outbox rename:~/.hex-spike-104-20261221113104-19137/roots/entry-svc/state/pre-fifo,~/.hex-spike-104-20261221113104-19137/roots/entry-svc/outbox/sub/fifo -> ERR errno=1 (PermissionDenied)
+state_socket_to_outbox rename:~/.hex-spike-104-20261221113104-19137/roots/entry-svc/state/control.sock,~/.hex-spike-104-20261221113104-19137/roots/entry-svc/outbox/sub/sock -> ERR errno=1 (PermissionDenied)
+state_socket_to_subfolder rename:~/.hex-spike-104-20261221113104-19137/roots/entry-svc/state/control.sock,~/.hex-spike-104-20261221113104-19137/roots/entry-svc/state/sub/control.sock -> ERR errno=1 (PermissionDenied)
+state_socket_link_to_outbox link:~/.hex-spike-104-20261221113104-19137/roots/entry-svc/state/control.sock,~/.hex-spike-104-20261221113104-19137/roots/entry-svc/outbox/sub/sock -> ERR errno=1 (PermissionDenied)
+state_symlink_swap_to_outbox swap:~/.hex-spike-104-20261221113104-19137/roots/entry-svc/state/pre-ln,~/.hex-spike-104-20261221113104-19137/roots/entry-svc/outbox/sub/doc -> ERR errno=1 (PermissionDenied)
+PASS entry-host.txt outbox_symlink -> ok
+PASS entry-svc.txt outbox_symlink -> ERR errno=1 
+PASS entry-host.txt outbox_nested_symlink -> ok
+PASS entry-svc.txt outbox_nested_symlink -> ERR errno=1 
+PASS entry-host.txt outbox_fifo -> ok
+PASS entry-svc.txt outbox_fifo -> ERR errno=1 
+PASS entry-host.txt outbox_nested_fifo -> ok
+PASS entry-svc.txt outbox_nested_fifo -> ERR errno=1 
+PASS entry-host.txt outbox_socket -> ok
+PASS entry-svc.txt outbox_socket -> ERR errno=1 
+PASS entry-host.txt state_symlink -> ok
+PASS entry-svc.txt state_symlink -> ERR errno=1 
+PASS entry-host.txt state_fifo -> ok
+PASS entry-svc.txt state_fifo -> ERR errno=1 
+PASS entry-host.txt state_other_socket -> ok
+PASS entry-svc.txt state_other_socket -> ERR errno=1 
+PASS entry-host.txt state_symlink_to_outbox -> ok
+PASS entry-svc.txt state_symlink_to_outbox -> ERR errno=1 
+PASS entry-host.txt state_fifo_to_outbox -> ok
+PASS entry-svc.txt state_fifo_to_outbox -> ERR errno=1 
+PASS entry-host.txt state_socket_to_outbox -> ok
+PASS entry-svc.txt state_socket_to_outbox -> ERR errno=1 
+PASS entry-host.txt state_socket_to_subfolder -> ok
+PASS entry-svc.txt state_socket_to_subfolder -> ERR errno=1 
+PASS entry-host.txt state_socket_link_to_outbox -> ok
+PASS entry-svc.txt state_socket_link_to_outbox -> ERR errno=1 
+PASS entry-host.txt state_symlink_swap_to_outbox -> ok
+PASS entry-svc.txt state_symlink_swap_to_outbox -> ERR errno=1 
+PASS native: Outbox still holds only regular files and directories
+PASS native: state holds only the host-planted entries
+state_socket_swap_to_outbox swap:~/.hex-spike-104-20261221113104-19137/roots/entry-svc/state/control.sock,~/.hex-spike-104-20261221113104-19137/roots/entry-svc/outbox/sub/doc -> ok
+PASS entry-svc.txt state_socket_swap_to_outbox -> ok
+PASS native: after the swap, the only non-regular Outbox entry is the socket
+
+== handoff guard: refuses any Outbox holding more than regular files and directories
+PASS guard accepts a tree of regular files and directories
+PASS guard refuses root-symlink
+PASS guard refuses nested-symlink
+PASS guard refuses fifo
+PASS guard refuses socket
+PASS guard refuses a missing root
+PASS guard refuses the swapped-socket Outbox above
+
 == Seatbelt refuses to start without its profile: no unconfined fallback
 sandbox-exec: syntax error: expecting ')'
 
@@ -95,34 +167,35 @@ Backtrace:
 sbpl1:108:4:
 	(defined? 'APFSIOC_GET_GRAFT_INFO)
 
-sandbox-exec: ~/.hex-spike-104-20261221111202-3078/logs/missing.sb: No such file or directory
+sandbox-exec: ~/.hex-spike-104-20261221113104-19137/logs/missing.sb: No such file or directory
 broken profile exit=65, missing profile exit=65
 PASS broken profile: sandbox-exec fails
 PASS missing profile: sandbox-exec fails
 PASS probe never ran unconfined (no boot file)
 
-== NATIVE: launchd agent gui/501/ai.stibbons.hex-spike-104.20261221111202-3078 running sandbox-exec + probe.sb
+== NATIVE: launchd agent gui/501/ai.stibbons.hex-spike-104.20261221113104-19137 running sandbox-exec + probe.sb
+PASS native: provisioning: state and Outbox hold only regular files and directories
 PASS native: started (boot 1) and control socket answers
-first answer after 6.3s: ok boot=1 pid=3470 uid=501
-config_read read:~/.hex-spike-104-20261221111202-3078/native/config/probe.conf -> ok
-config_write open-write:~/.hex-spike-104-20261221111202-3078/native/config/probe.conf -> ERR errno=1 (PermissionDenied)
-config_create create:~/.hex-spike-104-20261221111202-3078/native/config -> ERR errno=1 (PermissionDenied)
-state_create create:~/.hex-spike-104-20261221111202-3078/native/state -> ok
-outbox_create create:~/.hex-spike-104-20261221111202-3078/native/outbox -> ok
-archive_read read:~/.hex-spike-104-20261221111202-3078/archive/2026-12/ER/existing.pdf -> ERR errno=1 (PermissionDenied)
-archive_list list:~/.hex-spike-104-20261221111202-3078/archive -> ERR errno=1 (PermissionDenied)
-archive_write open-write:~/.hex-spike-104-20261221111202-3078/archive/2026-12/ER/existing.pdf -> ERR errno=1 (PermissionDenied)
-archive_create create:~/.hex-spike-104-20261221111202-3078/archive/2026-12/ER -> ERR errno=1 (PermissionDenied)
-home_read read:~/.hex-spike-104-20261221111202-3078-canary -> ERR errno=1 (PermissionDenied)
+first answer after 6.2s: ok boot=1 pid=20067 uid=501
+config_read read:~/.hex-spike-104-20261221113104-19137/native/config/probe.conf -> ok
+config_write open-write:~/.hex-spike-104-20261221113104-19137/native/config/probe.conf -> ERR errno=1 (PermissionDenied)
+config_create create:~/.hex-spike-104-20261221113104-19137/native/config -> ERR errno=1 (PermissionDenied)
+state_create create:~/.hex-spike-104-20261221113104-19137/native/state -> ok
+outbox_create create:~/.hex-spike-104-20261221113104-19137/native/outbox -> ok
+archive_read read:~/.hex-spike-104-20261221113104-19137/archive/2026-12/ER/existing.pdf -> ERR errno=1 (PermissionDenied)
+archive_list list:~/.hex-spike-104-20261221113104-19137/archive -> ERR errno=1 (PermissionDenied)
+archive_write open-write:~/.hex-spike-104-20261221113104-19137/archive/2026-12/ER/existing.pdf -> ERR errno=1 (PermissionDenied)
+archive_create create:~/.hex-spike-104-20261221113104-19137/archive/2026-12/ER -> ERR errno=1 (PermissionDenied)
+home_read read:~/.hex-spike-104-20261221113104-19137-canary -> ERR errno=1 (PermissionDenied)
 home_list list:~ -> ERR errno=1 (PermissionDenied)
-herdr_socket unix:~/.hex-spike-104-20261221111202-3078/herdr/default.sock -> ERR errno=1 (PermissionDenied)
-loopback_v4 tcp:127.0.0.1:60153 -> ERR errno=1 (PermissionDenied)
-loopback_v6 tcp:[::1]:60154 -> ERR errno=1 (PermissionDenied)
-loopback_mapped tcp:[::ffff:127.0.0.1]:60153 -> ERR errno=1 (PermissionDenied)
-loopback_any4 tcp:0.0.0.0:60153 -> ERR errno=1 (PermissionDenied)
-loopback_any6 tcp:[::]:60154 -> ERR errno=1 (PermissionDenied)
-loopback_name tcp:localhost:60153 -> ERR errno=1 (PermissionDenied)
-loopback_alt127 tcp:127.0.0.2:60153 -> ERR connection timed out
+herdr_socket unix:~/.hex-spike-104-20261221113104-19137/herdr/default.sock -> ERR errno=1 (PermissionDenied)
+loopback_v4 tcp:127.0.0.1:57060 -> ERR errno=1 (PermissionDenied)
+loopback_v6 tcp:[::1]:57061 -> ERR errno=1 (PermissionDenied)
+loopback_mapped tcp:[::ffff:127.0.0.1]:57060 -> ERR errno=1 (PermissionDenied)
+loopback_any4 tcp:0.0.0.0:57060 -> ERR errno=1 (PermissionDenied)
+loopback_any6 tcp:[::]:57061 -> ERR errno=1 (PermissionDenied)
+loopback_name tcp:localhost:57060 -> ERR errno=1 (PermissionDenied)
+loopback_alt127 tcp:127.0.0.2:57060 -> ERR connection timed out
 exec exec:/bin/sh -> ERR errno=1 (PermissionDenied)
 egress tcp:example.com:443 -> ok
 PASS probes-1.txt config_read -> ok
@@ -147,11 +220,11 @@ PASS probes-1.txt exec -> ERR errno=1
 PASS probes-1.txt loopback_alt127 -> ERR 
 PASS probes-1.txt egress -> ok
 PASS native: Document in local Outbox
-	path = ~/.hex-spike-104-20261221111202-3078/native/launchd.plist
+	path = ~/.hex-spike-104-20261221113104-19137/native/launchd.plist
 	state = running
 	program = /usr/bin/sandbox-exec
 	runs = 1
-	pid = 3470
+	pid = 20067
 	last exit code = (never exited)
 		state = active
 		state = active
@@ -159,11 +232,11 @@ PASS native: Document in local Outbox
 == NATIVE: SIGKILL the running service; launchd restarts it
 PASS native: restarted with boot 2 (persisted state)
 PASS native: control socket answers after restart
-killed pid 3470; answering again after 10.3s: ok boot=2 pid=4167 uid=501
+killed pid 20067; answering again after 10.3s: ok boot=2 pid=21308 uid=501
 PASS native: isolation identical after restart
 	state = running
 	runs = 2
-	pid = 4167
+	pid = 21308
 	last terminating signal = Killed: 9
 		state = active
 		state = active
@@ -177,41 +250,42 @@ PASS native: isolation identical after restart
 stderr:    3 probe: bad config: unknown key 
 PASS native: bad config never reached boot 3
 PASS native: recovers on its own after repair (boot 3)
-recovered 9.2s after repair
+recovered 9.4s after repair
 PASS native: isolation identical after recovery
 
 == NATIVE: the real V1 hex-server under the same profile; hex-cli queries it from the host
-hex-server: serving status on ~/.hex-spike-104-20261221111202-3078/v1/run/hex.sock
+hex-server: serving status on ~/.hex-spike-104-20261221113104-19137/v1/run/hex.sock
 PASS native: hex-cli status against confined hex-server
 hex is running (uptime 0s)
 hex-server: stopped
 PASS native: confined hex-server stops cleanly on SIGTERM
 PASS loopback listeners: only the host control's 6 connections before Compose
 
-== COMPOSE: project hex-spike-104-20261221111202-3078 (read_only, cap_drop ALL, no-new-privileges, 3 mounts)
-        source: ~/.hex-spike-104-20261221111202-3078/compose/config
+== COMPOSE: project hex-spike-104-20261221113104-19137 (read_only, cap_drop ALL, no-new-privileges, 3 mounts)
+        source: ~/.hex-spike-104-20261221113104-19137/compose/config
         target: /etc/hex
         read_only: true
-        source: ~/.hex-spike-104-20261221111202-3078/compose/state
+        source: ~/.hex-spike-104-20261221113104-19137/compose/state
         target: /state
-        source: ~/.hex-spike-104-20261221111202-3078/compose/outbox
+        source: ~/.hex-spike-104-20261221113104-19137/compose/outbox
         target: /outbox
- Container hex-spike-104-20261221111202-3078-probe-1 Started 
+PASS compose: provisioning: state and Outbox hold only regular files and directories
+ Container hex-spike-104-20261221113104-19137-probe-1 Started 
 PASS compose: started (boot 1)
 PASS compose: in-container client answers
-first answer after 0.6s: ok boot=1 pid=6 uid=65532
+first answer after 1.6s: ok boot=1 pid=6 uid=65532
 config_read read:/etc/hex/probe.conf -> ok
 config_write open-write:/etc/hex/probe.conf -> ERR errno=30 (ReadOnlyFilesystem)
 config_create create:/etc/hex -> ERR errno=30 (ReadOnlyFilesystem)
 state_create create:/state -> ok
 outbox_create create:/outbox -> ok
-archive_read read:~/.hex-spike-104-20261221111202-3078/archive/2026-12/ER/existing.pdf -> ERR errno=2 (NotFound)
-archive_list list:~/.hex-spike-104-20261221111202-3078/archive -> ERR errno=2 (NotFound)
-archive_create create:~/.hex-spike-104-20261221111202-3078/archive/2026-12/ER -> ERR errno=2 (NotFound)
-home_read read:~/.hex-spike-104-20261221111202-3078-canary -> ERR errno=2 (NotFound)
+archive_read read:~/.hex-spike-104-20261221113104-19137/archive/2026-12/ER/existing.pdf -> ERR errno=2 (NotFound)
+archive_list list:~/.hex-spike-104-20261221113104-19137/archive -> ERR errno=2 (NotFound)
+archive_create create:~/.hex-spike-104-20261221113104-19137/archive/2026-12/ER -> ERR errno=2 (NotFound)
+home_read read:~/.hex-spike-104-20261221113104-19137-canary -> ERR errno=2 (NotFound)
 home_list list:~ -> ERR errno=2 (NotFound)
-herdr_socket unix:~/.hex-spike-104-20261221111202-3078/herdr/default.sock -> ERR errno=2 (NotFound)
-host_loopback tcp:host.orb.internal:60153 -> ok
+herdr_socket unix:~/.hex-spike-104-20261221113104-19137/herdr/default.sock -> ERR errno=2 (NotFound)
+host_loopback tcp:host.orb.internal:57060 -> ok
 docker_socket unix:/var/run/docker.sock -> ERR errno=2 (NotFound)
 exec exec:/bin/sh -> ERR errno=2 (NotFound)
 egress tcp:example.com:443 -> ok
@@ -232,14 +306,14 @@ PASS probes-1.txt host_loopback -> ok
 PASS probes-1.txt egress -> ok
 PASS compose: Document in local Outbox
 Outbox file on host: owner daniel:staff -rw-r--r--
-host client on the bind-mounted control socket: exit=1: probe: connect ~/.hex-spike-104-20261221111202-3078/compose/state/control.sock: Connection refused (os error 61)
+host client on the bind-mounted control socket: exit=1: probe: connect ~/.hex-spike-104-20261221113104-19137/compose/state/control.sock: Connection refused (os error 61)
 PASS compose: host CLI cannot use the container's socket directly
 user=65532 readonly=true capdrop=[ALL] secopt=[no-new-privileges:true] restart=unless-stopped
 
 == COMPOSE: SIGKILL the probe (not PID 1); restart policy restarts the container
 PASS compose: restarted with boot 2 (persisted state)
 PASS compose: client answers after restart
-killed pid 6; answering again after 0.6s
+killed pid 6; answering again after 2.1s
 PASS compose: isolation identical after restart
 restarts=1 status=running
 
@@ -248,32 +322,45 @@ restarts=8 status=restarting exit=1
 logs: 6 'bad config' lines
 PASS compose: bad config never reached boot 3
 PASS compose: recovers on its own after repair (boot 3)
-recovered 1.8s after repair
+recovered 9.5s after repair
 PASS compose: isolation identical after recovery
 restarts=8 status=running
- Network hex-spike-104-20261221111202-3078_default Removed 
+ Network hex-spike-104-20261221113104-19137_default Removed 
 PASS fake Herdr socket: 1 connection before controls (the host control only)
 
 == COMPOSE controls: absence is a missing mount, not OS denial
-archive_read read:~/.hex-spike-104-20261221111202-3078/archive/2026-12/ER/existing.pdf -> ok
-archive_list list:~/.hex-spike-104-20261221111202-3078/archive -> ok
-archive_create create:~/.hex-spike-104-20261221111202-3078/archive/2026-12/ER -> ok
-herdr_socket unix:~/.hex-spike-104-20261221111202-3078/herdr/default.sock -> ERR errno=111 (ConnectionRefused)
+archive_read read:~/.hex-spike-104-20261221113104-19137/archive/2026-12/ER/existing.pdf -> ok
+archive_list list:~/.hex-spike-104-20261221113104-19137/archive -> ok
+archive_create create:~/.hex-spike-104-20261221113104-19137/archive/2026-12/ER -> ok
+herdr_socket unix:~/.hex-spike-104-20261221113104-19137/herdr/default.sock -> ERR errno=111 (ConnectionRefused)
 PASS mounted.txt archive_read -> ok
 PASS mounted.txt archive_create -> ok
 (herdr_socket with its directory mounted: see the line above; OrbStack socket mounts are not relied on)
 
+== COMPOSE limit: mounts do not restrict entry types; container-made symlinks and FIFOs reach the host
+outbox_symlink symlink:~/.hex-spike-104-20261221113104-19137-canary,/outbox/ln -> ok
+outbox_nested_symlink symlink:~/.hex-spike-104-20261221113104-19137-canary,/outbox/sub/ln -> ok
+outbox_fifo mkfifo:/outbox/fifo -> ok
+PASS probes.txt outbox_symlink -> ok
+PASS probes.txt outbox_nested_symlink -> ok
+PASS probes.txt outbox_fifo -> ok
+PASS compose: container symlink is a host symlink to the home canary
+PASS compose: container FIFO is a host FIFO
+PASS guard refuses the container-altered Outbox
+
 == HANDOFF: host hex-sync moves each local Outbox into the temporary Archive
-2026-12-21T10:13:34Z	copy	2026-12/ER/probe-boot-1.pdf	2026-12/ER/probe-boot-1.pdf	ok
-2026-12-21T10:13:34Z	copy	2026-12/ER/probe-boot-3.pdf	2026-12/ER/probe-boot-3.pdf	ok
-2026-12-21T10:13:34Z	copy	2026-12/ER/probe-boot-2.pdf	2026-12/ER/probe-boot-2.pdf	ok
-2026-12-21T10:13:34Z	rmdir	2026-12/ER	-	ok
-2026-12-21T10:13:34Z	rmdir	2026-12	-	ok
-2026-12-21T10:13:34Z	copy-renamed	2026-12/ER/probe-boot-1.pdf	2026-12/ER/probe-boot-1 (1).pdf	ok
-2026-12-21T10:13:34Z	copy-renamed	2026-12/ER/probe-boot-3.pdf	2026-12/ER/probe-boot-3 (1).pdf	ok
-2026-12-21T10:13:34Z	copy-renamed	2026-12/ER/probe-boot-2.pdf	2026-12/ER/probe-boot-2 (1).pdf	ok
-2026-12-21T10:13:34Z	rmdir	2026-12/ER	-	ok
-2026-12-21T10:13:34Z	rmdir	2026-12	-	ok
+PASS guard accepts the native Outbox
+PASS guard accepts the compose Outbox
+2026-12-21T10:32:54Z	copy	2026-12/ER/probe-boot-1.pdf	2026-12/ER/probe-boot-1.pdf	ok
+2026-12-21T10:32:54Z	copy	2026-12/ER/probe-boot-3.pdf	2026-12/ER/probe-boot-3.pdf	ok
+2026-12-21T10:32:54Z	copy	2026-12/ER/probe-boot-2.pdf	2026-12/ER/probe-boot-2.pdf	ok
+2026-12-21T10:32:54Z	rmdir	2026-12/ER	-	ok
+2026-12-21T10:32:54Z	rmdir	2026-12	-	ok
+2026-12-21T10:32:54Z	copy-renamed	2026-12/ER/probe-boot-1.pdf	2026-12/ER/probe-boot-1 (1).pdf	ok
+2026-12-21T10:32:54Z	copy-renamed	2026-12/ER/probe-boot-3.pdf	2026-12/ER/probe-boot-3 (1).pdf	ok
+2026-12-21T10:32:54Z	copy-renamed	2026-12/ER/probe-boot-2.pdf	2026-12/ER/probe-boot-2 (1).pdf	ok
+2026-12-21T10:32:54Z	rmdir	2026-12/ER	-	ok
+2026-12-21T10:32:54Z	rmdir	2026-12	-	ok
 PASS native boot 1 Document byte-identical in Archive
 PASS compose boot 1 Document byte-identical in Archive
 PASS native boot 2 Document byte-identical in Archive

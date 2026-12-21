@@ -214,7 +214,16 @@ fn probe(op: &str, target: &str) -> io::Result<()> {
                 .ok_or_else(|| io::Error::other("want FROM,TO"))?;
             match op {
                 "rename" => fs::rename(from, to),
-                _ => fs::hard_link(from, to).and_then(|()| fs::remove_file(to)),
+                "symlink" => std::os::unix::fs::symlink(from, to),
+                #[cfg(target_os = "macos")]
+                "swap" => {
+                    match unsafe { renamex_np(c_path(from)?.as_ptr(), c_path(to)?.as_ptr(), 2) } {
+                        0 => Ok(()), // 2 = RENAME_SWAP
+                        _ => Err(io::Error::last_os_error()),
+                    }
+                }
+                "link" => fs::hard_link(from, to).and_then(|()| fs::remove_file(to)),
+                _ => Err(io::Error::other("unsupported op")),
             }
         }
         // Leave the FIFO or socket file in place.
