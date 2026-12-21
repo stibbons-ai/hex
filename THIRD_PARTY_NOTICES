@@ -30,18 +30,15 @@ spikes/composition/Cargo.lock as resolved by
 
   cargo metadata --locked --format-version 1 --manifest-path spikes/composition/Cargo.toml
 
-7 packages, all from crates.io; proc-macro2, quote and unicode-ident are the
-same versions as in the first list, and those three and syn as in the second.
+7 packages, all from crates.io.
 The fourth list holds every external package in spikes/async-boundary/Cargo.lock
 as resolved by
 
   cargo metadata --locked --format-version 1 --manifest-path spikes/async-boundary/Cargo.toml
 
 including target-specific (Windows, WASI) packages: 14 packages, all from
-crates.io; libc, proc-macro2, quote, syn, unicode-ident, windows-link and
-windows-sys are the same versions as in the first list, and all but syn and
-tokio-macros as in the second. Licence is the package's SPDX metadata; "upstream" is its repository, or its
-crates.io page when it declares none. fallible-iterator,
+crates.io. Licence is the package's SPDX metadata; "upstream" is its repository,
+or its crates.io page when it declares none. fallible-iterator,
 fallible-streaming-iterator, filetime, futures-timer, send_wrapper, shaku,
 shaku_derive and vcpkg declare the legacy form "MIT/Apache-2.0", listed here
 as "MIT OR Apache-2.0". Where a package offers a choice, hex makes no election

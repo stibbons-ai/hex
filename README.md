@@ -120,9 +120,17 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
   It also runs the kill-and-recover walkthrough (`crates/hex-server/tests/recovery.rs`): its test
   binary runs itself as a verification-only service, composed by `hex_server::run` with the SQLite
   operation ledger, and as a verification-only CLI that sends every start over the control socket.
-  It SIGKILLs the service after an operation's acceptance is committed and before its dispatch,
-  and restarts it on the same state. The production binaries cannot start operations.
-  Its distinct-user test needs passwordless `sudo`:
+  The walkthrough records one success, accepts another operation, then kills the service after
+  that acceptance commits and before dispatch. Restarting on the same state without a new request
+  runs only the pending attempt. Repeating either start does not rerun recorded successes.
+  This tests process restart, not power-loss survival. The production binaries cannot start
+  operations; [#85](https://github.com/stibbons-ai/hex/issues/85) calls for verification only.
+
+  In the verification service, a recorded effect failure leaves a fresh attempt pending for
+  the next start request or restart. A crash before recording an outcome can replay the
+  original attempt, including an effect that completed before its success was recorded.
+
+  The service walkthrough's distinct-user test needs passwordless `sudo`:
   `cargo build --locked -p hex-cli && cargo test --locked -p hex-server --test walkthrough -- --ignored`.
   [CI](.github/workflows/hex-sync.yml) checks stable Rust on macOS and Linux, plus Linux on the
   minimum supported Rust version ([`rust-version`](Cargo.toml)). Main pushes and same-repository
