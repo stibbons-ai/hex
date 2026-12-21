@@ -179,15 +179,9 @@ pub enum RunState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Retry {
     /// The failed run was replaced by this new pending run.
-    Accepted {
-        operation: OperationId,
-        run: RunId,
-    },
+    Accepted { operation: OperationId, run: RunId },
     /// The run was replaced earlier, by this run; nothing was changed.
-    AlreadyRetried {
-        operation: OperationId,
-        run: RunId,
-    },
+    AlreadyRetried { operation: OperationId, run: RunId },
     /// The run is its operation's current attempt, outstanding.
     Pending,
     /// The run is its operation's current attempt and succeeded.
