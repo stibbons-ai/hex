@@ -375,3 +375,95 @@ fn client(socket: &str) -> Result<(), String> {
         .then_some(())
         .ok_or_else(|| format!("not a positive status reply: {reply:?}"))
 }
+
+/// The server's only positive reply: `ok boot=N pid=N uid=N\n`.
+fn valid_reply(reply: &str) -> bool {
+    let Some(fields) = reply.strip_suffix('\n').and_then(|r| r.strip_prefix("ok ")) else {
+        return false;
+    };
+    let mut fields = fields.split(' ');
+    ["boot", "pid", "uid"].iter().all(|key| {
+        fields
+            .next()
+            .and_then(|f| f.strip_prefix(key)?.strip_prefix('='))
+            .is_some_and(|v| v.parse::<u64>().is_ok())
+    }) && fields.next().is_none()
+}
+
+/// Connect-stage refusal by error kind (ECONNREFUSED), not message text; a missing socket,
+/// any other connect error, or a successful connect fails.
+fn refused(socket: &str) -> Result<(), String> {
+    match UnixStream::connect(socket) {
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => Ok(()),
+        Err(e) => Err(format!("connect {socket}: {e} (not refused)")),
+        Ok(_) => Err(format!("connect {socket}: connected (not refused)")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A disposable socket path and a server thread that answers one connection with `reply`.
+    fn serve_once(name: &str, reply: &'static [u8]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("probe-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.write_all(reply).ok(); // a refusal test closes without reading
+        });
+        path
+    }
+
+    fn client_on(name: &str, reply: &'static [u8]) -> Result<(), String> {
+        let path = serve_once(name, reply);
+        let r = client(path.to_str().unwrap());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        r
+    }
+
+    #[test]
+    fn client_accepts_only_positive_status() {
+        assert!(client_on("valid", b"ok boot=3 pid=42 uid=501\n").is_ok());
+        assert!(client_on("denied", b"denied peer_uid=Some(0)\n").is_err());
+        assert!(client_on("denied-none", b"denied peer_uid=None\n").is_err());
+        assert!(client_on("empty", b"").is_err());
+        for bad in [
+            &b"ok\n"[..],
+            b"ok boot=3 pid=42 uid=501",
+            b"ok boot=x pid=42 uid=501\n",
+            b"ok boot=3 pid=42 uid=501 extra=1\n",
+            b"okboot=3 pid=42 uid=501\n",
+            b"\xff\n",
+        ] {
+            assert!(!valid_reply(&String::from_utf8_lossy(bad)), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn refused_only_on_connect_refusal() {
+        let dir = std::env::temp_dir().join(format!("probe-test-{}-refused", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // A socket file with no listener behind it: connect is refused.
+        let stale = dir.join("stale.sock");
+        drop(UnixListener::bind(&stale).unwrap());
+        assert!(refused(stale.to_str().unwrap()).is_ok());
+        assert!(refused(dir.join("missing.sock").to_str().unwrap()).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+
+        // Accepted, then denied / empty (read-stage or protocol failure), and a valid server.
+        for (name, reply) in [
+            ("r-denied", &b"denied peer_uid=None\n"[..]),
+            ("r-empty", b""),
+            ("r-valid", b"ok boot=1 pid=1 uid=1\n"),
+        ] {
+            let path = serve_once(name, reply);
+            assert!(refused(path.to_str().unwrap()).is_err(), "{name}");
+            fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+    }
+}
