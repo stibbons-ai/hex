@@ -10,8 +10,14 @@ publish.workspace = true
 [dependencies]
 hex-adapters = { path = "../hex-adapters" }
 hex-application = { path = "../hex-application" }
+hex-domain = { path = "../hex-domain" }
 
 [dev-dependencies]
 libc = "0.2.191"
 tempfile = "3.27.0"
 toml = "1.1.8"
+
+# Runs itself as the verification service, so it needs its own `main`.
+[[test]]
+name = "recovery"
+harness = false

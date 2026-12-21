@@ -121,6 +121,7 @@ fn usage_errors_exit_2() {
         &[][..],
         &["status"],
         &["--socket", "/x", "stop"],
+        &["--socket", "/x", "start", "alpha"],
         &["--sock", "/x", "status"],
     ] {
         let out = Command::new(CLI).args(args).output().unwrap();

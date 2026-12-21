@@ -1,6 +1,6 @@
 //! Dependency direction between the workspace crates, read from their manifests: Domain
-//! depends on nothing, Application on Domain, Adapters on Application and Domain, and only
-//! the Server composes them. The CLI has no dependencies at all, so it cannot reach service
+//! depends on no workspace crate and only on UUID and serialization support, Application on
+//! Domain alone, Adapters on Application and Domain, and only the Server composes them. The CLI has no dependencies at all, so it cannot reach service
 //! state or the network except through the control socket.
 
 use std::fs;
@@ -70,6 +70,13 @@ fn renamed_dependencies_resolve_to_their_package() {
     );
 }
 
+/// (crate, workspace crates it may depend on, external crates allowed: `None` for any)
+type Rule = (
+    &'static str,
+    &'static [&'static str],
+    Option<&'static [&'static str]>,
+);
+
 #[test]
 fn workspace_crates_depend_only_inwards() {
     let workspace = parse(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml"));
@@ -84,18 +91,18 @@ fn workspace_crates_depend_only_inwards() {
         .collect();
     crates.sort();
 
-    // (crate, workspace crates it may depend on, external crates allowed)
-    let rules: [(&str, &[&str], bool); 6] = [
-        ("hex-adapters", &["hex-application", "hex-domain"], true),
-        ("hex-application", &["hex-domain"], false),
-        ("hex-cli", &[], false),
-        ("hex-domain", &[], false),
+    let rules: [Rule; 6] = [
+        ("hex-adapters", &["hex-application", "hex-domain"], None),
+        ("hex-application", &["hex-domain"], Some(&[])),
+        ("hex-cli", &[], Some(&[])),
+        // toml only to test serde.
+        ("hex-domain", &[], Some(&["serde", "toml", "uuid"])),
         (
             "hex-server",
             &["hex-adapters", "hex-application", "hex-domain"],
-            true,
+            None,
         ),
-        ("hex-sync", &[], true),
+        ("hex-sync", &[], None),
     ];
     assert_eq!(
         crates,
@@ -111,7 +118,7 @@ fn workspace_crates_depend_only_inwards() {
             let allowed = if crates.contains(&dep) {
                 inner.contains(&dep.as_str())
             } else {
-                externals
+                externals.is_none_or(|allowed| allowed.contains(&dep.as_str()))
             };
             assert!(allowed, "{name} must not depend on {dep}");
         }

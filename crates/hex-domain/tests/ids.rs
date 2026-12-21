@@ -1,0 +1,169 @@
+//! Identity contracts: wire form, strict decoding, stable derivation, distinct attempts.
+
+use std::collections::HashSet;
+use std::str::FromStr;
+
+use hex_domain::{EventId, IdError, OperationId, OperationName, PREFIXES, RunId};
+
+const RUN: &str = "run_01890a5d-ac96-774b-bcce-b302099a8057";
+const EVENT: &str = "evt_01890a5d-ac96-774b-bcce-b302099a8057";
+/// UUIDv5 of `alpha` in the operation namespace, computed with Python's `uuid.uuid5`.
+const ALPHA: &str = "op_7e479047-84fc-5480-930c-4e12f87d4658";
+const BRAVO: &str = "op_38be927e-152a-50ac-8e7d-023a761a7236";
+
+fn name(text: &str) -> OperationName {
+    OperationName::parse(text).unwrap()
+}
+
+#[test]
+fn prefixes_are_fixed_and_unique() {
+    assert_eq!(
+        [OperationId::PREFIX, RunId::PREFIX, EventId::PREFIX],
+        ["op", "run", "evt"]
+    );
+    assert_eq!(
+        PREFIXES.iter().collect::<HashSet<_>>().len(),
+        PREFIXES.len()
+    );
+}
+
+#[test]
+fn text_round_trips_and_debug_shows_the_wire_form() {
+    let run = RunId::from_str(RUN).unwrap();
+    assert_eq!(run.to_string(), RUN);
+    assert_eq!(format!("{run:?}"), format!("RunId({RUN})"));
+    let event = EventId::from_str(EVENT).unwrap();
+    assert_eq!(event.to_string(), EVENT);
+    let op = OperationId::from_str(ALPHA).unwrap();
+    assert_eq!(op.to_string(), ALPHA);
+    assert_eq!(format!("{op:?}"), format!("OperationId({ALPHA})"));
+}
+
+#[test]
+fn serde_round_trips_the_wire_form() {
+    let run = RunId::from_str(RUN).unwrap();
+    let value = toml::Value::try_from(run).unwrap();
+    assert_eq!(value, toml::Value::String(RUN.into()));
+    assert_eq!(value.try_into::<RunId>().unwrap(), run);
+    let op = OperationId::from_str(ALPHA).unwrap();
+    let value = toml::Value::try_from(op).unwrap();
+    assert_eq!(value, toml::Value::String(ALPHA.into()));
+    assert_eq!(value.try_into::<OperationId>().unwrap(), op);
+}
+
+#[test]
+fn both_decoders_reject_bare_malformed_foreign_and_invalid_forms() {
+    let uuid = &RUN["run_".len()..];
+    let wrong_prefix = IdError::WrongPrefix { expected: "run" };
+    let cases = [
+        (uuid.to_owned(), wrong_prefix),
+        (format!("_{uuid}"), wrong_prefix),
+        (format!("run{uuid}"), wrong_prefix),
+        (format!("run-{uuid}"), wrong_prefix),
+        (format!("RUN_{uuid}"), wrong_prefix),
+        (format!("runx_{uuid}"), wrong_prefix),
+        (format!(" run_{uuid}"), wrong_prefix),
+        // Another type's prefix around a valid UUID of this type's version.
+        (EVENT.to_owned(), wrong_prefix),
+        (format!("op_{uuid}"), wrong_prefix),
+        (
+            format!("run_{}", uuid.to_uppercase()),
+            IdError::NotCanonical,
+        ),
+        (
+            format!("run_{}", uuid.replace('-', "")),
+            IdError::NotCanonical,
+        ),
+        (format!("run_{{{uuid}}}"), IdError::NotCanonical),
+        (format!("run_urn:uuid:{uuid}"), IdError::NotCanonical),
+        (format!("{RUN} "), IdError::NotCanonical),
+        (format!("{RUN}0"), IdError::NotCanonical),
+        (
+            "run_01890a5d-ac96-774b-bcce-b302099a805g".into(),
+            IdError::NotCanonical,
+        ),
+        ("run_".into(), IdError::NotCanonical),
+        // Valid UUIDs of the wrong version or variant.
+        (
+            "run_00000000-0000-0000-0000-000000000000".into(),
+            IdError::WrongVersion { expected: 7 },
+        ),
+        (
+            "run_01890a5d-ac96-474b-bcce-b302099a8057".into(),
+            IdError::WrongVersion { expected: 7 },
+        ),
+        (
+            "run_01890a5d-ac96-774b-7cce-b302099a8057".into(),
+            IdError::WrongVersion { expected: 7 },
+        ),
+    ];
+    for (text, want) in cases {
+        assert_eq!(RunId::from_str(&text), Err(want), "{text:?}");
+        let decoded = toml::Value::String(text.clone()).try_into::<RunId>();
+        let message = decoded.unwrap_err().to_string();
+        assert!(message.contains(&want.to_string()), "{text:?}: {message}");
+    }
+    // A run's UUID under the operation prefix: right prefix, wrong version.
+    assert_eq!(
+        OperationId::from_str(&format!("op_{uuid}")),
+        Err(IdError::WrongVersion { expected: 5 })
+    );
+    assert_eq!(
+        OperationId::from_str(RUN),
+        Err(IdError::WrongPrefix { expected: "op" })
+    );
+    assert!(toml::Value::Integer(7).try_into::<RunId>().is_err());
+}
+
+#[test]
+fn stored_bytes_round_trip_and_are_version_checked() {
+    let run = RunId::from_str(RUN).unwrap();
+    let bytes = run.to_bytes();
+    assert_eq!(bytes[..4], [0x01, 0x89, 0x0a, 0x5d]);
+    assert_eq!(RunId::from_bytes(bytes), Ok(run));
+    assert_eq!(
+        EventId::from_bytes(bytes).unwrap().to_string(),
+        EVENT,
+        "storage context, not the bytes, decides the type"
+    );
+    assert_eq!(
+        OperationId::from_bytes(bytes),
+        Err(IdError::WrongVersion { expected: 5 })
+    );
+    assert_eq!(
+        RunId::from_bytes([0; 16]),
+        Err(IdError::WrongVersion { expected: 7 })
+    );
+}
+
+#[test]
+fn operation_identity_is_a_fixed_vector_of_its_canonical_name() {
+    assert_eq!(OperationId::derive(&name("alpha")).to_string(), ALPHA);
+    assert_eq!(OperationId::derive(&name("bravo")).to_string(), BRAVO);
+    // Neither the wire prefix nor another spelling feeds the derivation: other spellings are
+    // not names at all.
+    for text in [
+        "",
+        "Alpha",
+        " alpha",
+        "alpha ",
+        "op_alpha",
+        "al_pha",
+        &"a".repeat(33),
+    ] {
+        assert!(OperationName::parse(text).is_err(), "{text:?}");
+    }
+    assert!(OperationName::parse(&"a".repeat(32)).is_ok());
+}
+
+#[test]
+fn each_attempt_is_a_fresh_version_7_identity_of_the_same_operation() {
+    let op = OperationId::derive(&name("alpha"));
+    let (first, second) = (RunId::generate(), RunId::generate());
+    assert_ne!(first, second);
+    for run in [first, second] {
+        assert_eq!(RunId::from_str(&run.to_string()), Ok(run));
+    }
+    assert_eq!(OperationId::derive(&name("alpha")), op);
+    assert_ne!(EventId::generate(), EventId::generate());
+}

@@ -187,6 +187,11 @@ fn status_round_trip_shutdown_and_restart() {
         exchange(&home.socket(), b"version\n"),
         "error unknown-request\n"
     );
+    // The production service composes no operations: starting one is not a command.
+    assert_eq!(
+        exchange(&home.socket(), b"start alpha\n"),
+        "error unknown-request\n"
+    );
     assert_eq!(
         exchange(&home.socket(), &[b'x'; 200]),
         "error request-too-long\n"

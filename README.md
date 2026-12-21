@@ -117,6 +117,10 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
   ```
 
   `cargo test --workspace` builds both binaries for the service walkthrough (`crates/hex-server/tests/walkthrough.rs`).
+  It also runs the kill-and-recover walkthrough (`crates/hex-server/tests/recovery.rs`): its test
+  binary runs itself as a verification-only service, composed by `hex_server::run` with the SQLite
+  operation ledger, SIGKILLs it between an operation's acceptance and its effect, and restarts it
+  on the same state. The production binaries cannot start operations.
   Its distinct-user test needs passwordless `sudo`:
   `cargo build --locked -p hex-cli && cargo test --locked -p hex-server --test walkthrough -- --ignored`.
   [CI](.github/workflows/hex-sync.yml) checks stable Rust on macOS and Linux, plus Linux on the
