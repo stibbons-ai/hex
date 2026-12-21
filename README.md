@@ -221,8 +221,9 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
   `crates/hex-server/tests/fixtures/tls`, valid until 2126) with isolated state. It observes
   placement and flags of read, unread and oversized mail, delivery by IDLE and by polling, a
   server without `MOVE`, a refused move, an untrusted certificate, a stalled email beside
-  another and a slow one, mail announced during a move or before IDLE starts, an email larger
-  than listed, an oversized literal of another email, a missing or changed UIDVALIDITY, and a
+  another and a slow one, an email trickled within one TLS record, mail announced during a
+  move or before IDLE starts, an email larger than listed, an oversized literal of another
+  email, literals too large only together, a missing or changed UIDVALIDITY, and a
   kill while the peer holds the `MOVE`: the email's bytes and Intake are read back through the
   intake store, and the restart moves it without fetching it again or adding a second Intake. The Application tests cover a failed commit, which moves nothing.
 

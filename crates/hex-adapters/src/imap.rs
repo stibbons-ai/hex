@@ -419,32 +419,53 @@ impl Conn<'_> {
         sent.map_err(|e| self.fail(during, &e))
     }
 
-    /// Reads more bytes into the buffer within the time bounds.
+    /// Reads more plaintext into the buffer within the time bounds. TLS is driven one socket
+    /// read at a time, so the bounds hold even while a single record trickles in.
     fn fill(&mut self, during: &'static str) -> Result<(), MailError> {
-        let remaining = self.budget.wait(Instant::now());
-        if remaining.is_zero() {
-            self.broken = true;
-            return Err(connection(during, ConnectionCause::TimedOut));
-        }
-        let timeout = self.stream.sock.set_read_timeout(Some(remaining));
-        timeout.map_err(|e| self.fail(during, &e))?;
         let mut chunk = [0u8; 16 * 1024];
-        match self.stream.read(&mut chunk) {
-            Ok(0) => {
+        loop {
+            match self.stream.conn.reader().read(&mut chunk) {
+                Ok(0) => return Err(self.closed(during)),
+                Ok(n) => {
+                    self.buf.extend_from_slice(&chunk[..n]);
+                    return Ok(());
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(self.fail(during, &e)),
+            }
+            // Handshake messages, alerts and key updates.
+            while self.stream.conn.wants_write() {
+                let written = self.stream.conn.write_tls(&mut self.stream.sock);
+                written.map_err(|e| self.fail(during, &e))?;
+            }
+            let remaining = self.budget.wait(Instant::now());
+            if remaining.is_zero() {
                 self.broken = true;
-                Err(if self.stop.is_stopped() {
-                    MailError::Stopped
-                } else {
-                    connection(during, ConnectionCause::Closed)
-                })
+                return Err(connection(during, ConnectionCause::TimedOut));
             }
-            Ok(n) => {
-                self.buf.extend_from_slice(&chunk[..n]);
-                self.budget.received(n);
-                Ok(())
+            let timeout = self.stream.sock.set_read_timeout(Some(remaining));
+            timeout.map_err(|e| self.fail(during, &e))?;
+            match self.stream.conn.read_tls(&mut self.stream.sock) {
+                Ok(0) => return Err(self.closed(during)),
+                Ok(n) => self.budget.received(n),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(self.fail(during, &e)),
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(()),
-            Err(e) => Err(self.fail(during, &e)),
+            if self.stream.conn.process_new_packets().is_err() {
+                // Tell the server why, as rustls's own stream does.
+                let _ = self.stream.conn.write_tls(&mut self.stream.sock);
+                let e = io::Error::from(io::ErrorKind::InvalidData);
+                return Err(self.fail(during, &e));
+            }
+        }
+    }
+
+    fn closed(&mut self, during: &'static str) -> MailError {
+        self.broken = true;
+        if self.stop.is_stopped() {
+            MailError::Stopped
+        } else {
+            connection(during, ConnectionCause::Closed)
         }
     }
 
@@ -486,11 +507,13 @@ impl Conn<'_> {
             if size > limit || total > limit.saturating_add(MAX_LITERAL) {
                 self.broken = true;
                 let partial = Line { line, literals };
-                return Err(if body.is_some_and(|uid| partial.announces_body(uid)) {
-                    MailError::TooLarge { size }
-                } else {
-                    connection(during, ConnectionCause::Protocol)
-                });
+                return Err(
+                    if size > limit && body.is_some_and(|uid| partial.announces_body(uid)) {
+                        MailError::TooLarge { size }
+                    } else {
+                        connection(during, ConnectionCause::Protocol)
+                    },
+                );
             }
             let size = usize::try_from(size).expect("bounded by limit");
             self.buf.reserve(size.saturating_sub(self.buf.len()));

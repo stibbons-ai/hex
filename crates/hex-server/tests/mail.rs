@@ -84,14 +84,18 @@ struct State {
     revalidate_on_fetch: Option<u32>,
     /// `RFC822.SIZE` reports 1 byte for every email.
     underreport_sizes: bool,
-    /// Body fetches first announce a huge `BODY[]` of another UID.
-    unrelated_oversize: bool,
+    /// Body fetches send this instead of a reply, then hold the connection.
+    fetch_prelude: Option<Vec<u8>>,
     /// Delivered while the next MOVE runs, announced in its reply.
     deliver_on_move: Option<Vec<u8>>,
     /// Delivered at the next IDLE, announced before its continuation.
     deliver_before_idle: Option<Vec<u8>>,
     /// The body of this UID trickles out in small chunks.
     slow_fetch: Option<u32>,
+    /// The whole reply to this UID's body fetch is one TLS record, trickled out in pieces.
+    trickle_record: Option<u32>,
+    /// The trickled record was sent in full.
+    trickled: bool,
 }
 
 impl State {
@@ -362,8 +366,9 @@ impl Session {
                         self.changed(|state| state.commands.push(format!("stalled {uid}")));
                         return Err(self.hold());
                     }
-                    if self.lock().unrelated_oversize {
-                        self.send(b"* 99 FETCH (UID 999 BODY[] {100000000}\r\n")?;
+                    let prelude = self.lock().fetch_prelude.clone();
+                    if let Some(prelude) = prelude {
+                        self.send(&prelude)?;
                         return Err(self.hold());
                     }
                     let found = {
@@ -379,6 +384,15 @@ impl Session {
                         self.send(format!("{tag} OK nothing\r\n").as_bytes())?;
                         continue;
                     };
+                    if self.lock().trickle_record == Some(uid) {
+                        let mut reply =
+                            format!("* {seq} FETCH (UID {uid} BODY[] {{{}}}\r\n", raw.len())
+                                .into_bytes();
+                        reply.extend_from_slice(&raw);
+                        reply.extend_from_slice(format!(")\r\n{tag} OK done\r\n").as_bytes());
+                        self.trickle(&reply)?;
+                        continue;
+                    }
                     self.send(
                         format!("* {seq} FETCH (UID {uid} BODY[] {{{}}}\r\n", raw.len()).as_bytes(),
                     )?;
@@ -455,6 +469,28 @@ impl Session {
             };
             self.send(reply.as_bytes())?;
         }
+    }
+
+    /// Sends `plaintext` as one TLS record, its encrypted bytes 40 pieces 250 ms apart: each
+    /// gap well within a 1 s timeout, the whole far beyond it.
+    fn trickle(&mut self, plaintext: &[u8]) -> Result<(), End> {
+        let conn = &mut self.stream.conn;
+        conn.writer().write_all(plaintext).unwrap();
+        let mut record = Vec::new();
+        while conn.wants_write() {
+            conn.write_tls(&mut record).unwrap();
+        }
+        // One record: a 5-byte header whose length covers everything after it.
+        assert_eq!(
+            usize::from(u16::from_be_bytes([record[3], record[4]])) + 5,
+            record.len()
+        );
+        for piece in record.chunks(record.len().div_ceil(40)) {
+            sleep(Duration::from_millis(250));
+            self.stream.sock.write_all(piece).map_err(|_| End::Closed)?;
+        }
+        self.changed(|state| state.trickled = true);
+        Ok(())
     }
 
     /// Announces new INBOX mail with EXISTS until the client sends DONE.
@@ -822,6 +858,34 @@ fn a_stalled_email_blocks_neither_other_mail_nor_status_nor_shutdown() {
 }
 
 #[test]
+fn an_email_trickled_within_one_tls_record_times_out_while_other_mail_passes() {
+    let trickled = email("trickled", 5);
+    let other = email("other", 5);
+    let peer = Peer::start(
+        "IMAP4rev1 MOVE IDLE",
+        vec![
+            message(1, vec![], trickled.clone()),
+            message(2, vec![], other.clone()),
+        ],
+    );
+    peer.state().trickle_record = Some(1);
+    let home = Home::new(&peer, "timeout_secs = 1\n");
+    let server = home.spawn();
+    peer.wait_for("the other email", |s| s.folder(ACCEPTED).len() == 1);
+    {
+        let state = peer.state();
+        // The record never finished, yet its fetch was given up and the next one served.
+        assert!(!state.trickled, "the worker waited for the whole record");
+        assert_eq!(state.folder(ACCEPTED)[0].raw, other);
+        assert_eq!(state.inbox(), [message(1, vec![], trickled)]);
+    }
+    assert!(home.status().starts_with("status running"));
+    let log = server.stop();
+    assert!(log.contains("INBOX 3857529045/1 stays in INBOX"), "{log}");
+    assert!(log.contains("cannot fetch the email: timed out"), "{log}");
+}
+
+#[test]
 fn mail_announced_during_a_move_or_before_idle_starts_is_taken_at_once() {
     let first = email("first", 5);
     let during_move = email("during-move", 5);
@@ -898,10 +962,25 @@ fn an_email_larger_than_listed_is_refused_then_moved_to_failed_on_reconnecting()
 
 #[test]
 fn an_oversized_literal_of_another_email_refuses_nothing() {
+    // A huge BODY[] of another UID.
+    refuses_nothing(b"* 99 FETCH (UID 999 BODY[] {100000000}\r\n".to_vec());
+}
+
+#[test]
+fn literals_too_large_only_together_refuse_nothing() {
+    // Each literal within the 100000-byte limit, both together beyond it plus 64 KiB.
+    let mut prelude = b"* 1 FETCH (UID 1 X {90000}\r\n".to_vec();
+    prelude.resize(prelude.len() + 90_000, b'x');
+    prelude.extend_from_slice(b" BODY[] {90000}\r\n");
+    refuses_nothing(prelude);
+}
+
+/// The fetch of UID 1 is answered by `prelude` only: the email stays transient, never refused.
+fn refuses_nothing(prelude: Vec<u8>) {
     let raw = email("innocent", 5);
     let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(1, vec![], raw.clone())]);
-    peer.state().unrelated_oversize = true;
-    let home = Home::new(&peer, "max_message_bytes = 2048\n");
+    peer.state().fetch_prelude = Some(prelude);
+    let home = Home::new(&peer, "max_message_bytes = 100000\n");
     let server = home.spawn();
     // The session ends unread, and the next one finds the email deferred.
     peer.wait_for("a second session", |s| s.logins >= 2 && s.idling == 1);
@@ -924,7 +1003,7 @@ fn an_oversized_literal_of_another_email_refuses_nothing() {
         assert!(store.failures(&source).unwrap().is_empty());
         assert!(store.intakes(&source).unwrap().is_empty());
     }
-    peer.state().unrelated_oversize = false;
+    peer.state().fetch_prelude = None;
     let server = home.spawn();
     peer.wait_for("the email after restart", |s| s.folder(ACCEPTED).len() == 1);
     server.stop();
