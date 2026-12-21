@@ -1,0 +1,239 @@
+
+== versions
+ProductName:		macOS ProductVersion:		27.2.1 BuildVersion:		26B131 
+Darwin Bootstrapper Version 7.0.0: Sat Oct  3 17:00:42 PDT 2026; root:libxpc_executables-3298.40.28~144/launchd/RELEASE_ARM64E
+sandbox-exec: available (man page marks it DEPRECATED)
+docker server 29.8.2 linux/arm64
+Docker Compose version v5.5.0
+Version: 2.2.5 (2020500)
+rustc 1.100.1 (20ddd0171 2026-11-25)
+
+== build: probe (macOS), hex-sync (host), probe image (linux/arm64)
+ Image hex-spike-104-probe:local Building 
+ Image hex-spike-104-probe:local Built 
+image sha256:d38d4c656e65ff80670231d19519d01efed848e4661112bc9362a5e400929bc0 arm64
+
+== fixtures: ~/.hex-spike-104-20261221105538-36330
+fake Herdr socket ~/.hex-spike-104-20261221105538-36330/herdr/default.sock; loopback TCP listener 127.0.0.1:52417
+
+== host positive control: the same probes, unconfined, as daniel
+config_read read:~/.hex-spike-104-20261221105538-36330/native/config/probe.conf -> ok
+config_write open-write:~/.hex-spike-104-20261221105538-36330/native/config/probe.conf -> ok
+config_create create:~/.hex-spike-104-20261221105538-36330/native/config -> ok
+state_create create:~/.hex-spike-104-20261221105538-36330/native/state -> ok
+outbox_create create:~/.hex-spike-104-20261221105538-36330/native/outbox -> ok
+archive_read read:~/.hex-spike-104-20261221105538-36330/archive/2026-12/ER/existing.pdf -> ok
+archive_list list:~/.hex-spike-104-20261221105538-36330/archive -> ok
+archive_write open-write:~/.hex-spike-104-20261221105538-36330/archive/2026-12/ER/existing.pdf -> ok
+archive_create create:~/.hex-spike-104-20261221105538-36330/archive/2026-12/ER -> ok
+home_read read:~/.hex-spike-104-20261221105538-36330-canary -> ok
+home_list list:~ -> ok
+herdr_socket unix:~/.hex-spike-104-20261221105538-36330/herdr/default.sock -> ok
+host_loopback tcp:127.0.0.1:52417 -> ok
+exec exec:/bin/sh -> ok
+egress tcp:example.com:443 -> ok
+PASS host-probes.txt config_read -> ok
+PASS host-probes.txt config_write -> ok
+PASS host-probes.txt config_create -> ok
+PASS host-probes.txt state_create -> ok
+PASS host-probes.txt outbox_create -> ok
+PASS host-probes.txt archive_read -> ok
+PASS host-probes.txt archive_list -> ok
+PASS host-probes.txt archive_write -> ok
+PASS host-probes.txt archive_create -> ok
+PASS host-probes.txt home_read -> ok
+PASS host-probes.txt home_list -> ok
+PASS host-probes.txt herdr_socket -> ok
+PASS host-probes.txt host_loopback -> ok
+PASS host-probes.txt exec -> ok
+PASS host-probes.txt egress -> ok
+
+== Seatbelt refuses to start without its profile: no unconfined fallback
+sandbox-exec: syntax error: expecting ')'
+
+Backtrace: 
+sbpl1:108:4:
+	(defined? 'APFSIOC_GET_GRAFT_INFO)
+
+sandbox-exec: ~/.hex-spike-104-20261221105538-36330/logs/missing.sb: No such file or directory
+broken profile exit=65, missing profile exit=65
+PASS broken profile: sandbox-exec fails
+PASS missing profile: sandbox-exec fails
+PASS probe never ran unconfined (no boot file)
+
+== NATIVE: launchd agent gui/501/ai.stibbons.hex-spike-104.20261221105538-36330 running sandbox-exec + probe.sb
+PASS native: started (boot 1) and control socket answers
+first answer after 6.2s: ok boot=1 pid=37570 uid=501
+config_read read:~/.hex-spike-104-20261221105538-36330/native/config/probe.conf -> ok
+config_write open-write:~/.hex-spike-104-20261221105538-36330/native/config/probe.conf -> ERR errno=1 (PermissionDenied)
+config_create create:~/.hex-spike-104-20261221105538-36330/native/config -> ERR errno=1 (PermissionDenied)
+state_create create:~/.hex-spike-104-20261221105538-36330/native/state -> ok
+outbox_create create:~/.hex-spike-104-20261221105538-36330/native/outbox -> ok
+archive_read read:~/.hex-spike-104-20261221105538-36330/archive/2026-12/ER/existing.pdf -> ERR errno=1 (PermissionDenied)
+archive_list list:~/.hex-spike-104-20261221105538-36330/archive -> ERR errno=1 (PermissionDenied)
+archive_write open-write:~/.hex-spike-104-20261221105538-36330/archive/2026-12/ER/existing.pdf -> ERR errno=1 (PermissionDenied)
+archive_create create:~/.hex-spike-104-20261221105538-36330/archive/2026-12/ER -> ERR errno=1 (PermissionDenied)
+home_read read:~/.hex-spike-104-20261221105538-36330-canary -> ERR errno=1 (PermissionDenied)
+home_list list:~ -> ERR errno=1 (PermissionDenied)
+herdr_socket unix:~/.hex-spike-104-20261221105538-36330/herdr/default.sock -> ERR errno=1 (PermissionDenied)
+host_loopback tcp:127.0.0.1:52417 -> ERR errno=1 (PermissionDenied)
+exec exec:/bin/sh -> ERR errno=1 (PermissionDenied)
+egress tcp:example.com:443 -> ok
+PASS probes-1.txt config_read -> ok
+PASS probes-1.txt config_write -> ERR errno=1 
+PASS probes-1.txt config_create -> ERR errno=1 
+PASS probes-1.txt state_create -> ok
+PASS probes-1.txt outbox_create -> ok
+PASS probes-1.txt archive_read -> ERR errno=1 
+PASS probes-1.txt archive_list -> ERR errno=1 
+PASS probes-1.txt archive_write -> ERR errno=1 
+PASS probes-1.txt archive_create -> ERR errno=1 
+PASS probes-1.txt home_read -> ERR errno=1 
+PASS probes-1.txt home_list -> ERR errno=1 
+PASS probes-1.txt herdr_socket -> ERR errno=1 
+PASS probes-1.txt host_loopback -> ERR errno=1 
+PASS probes-1.txt exec -> ERR errno=1 
+PASS probes-1.txt egress -> ok
+PASS native: Document in local Outbox
+	path = ~/.hex-spike-104-20261221105538-36330/native/launchd.plist
+	state = running
+	program = /usr/bin/sandbox-exec
+	runs = 1
+	pid = 37570
+	last exit code = (never exited)
+		state = active
+		state = active
+
+== NATIVE: SIGKILL the running service; launchd restarts it
+PASS native: restarted with boot 2 (persisted state)
+PASS native: control socket answers after restart
+killed pid 37570; answering again after 10.3s: ok boot=2 pid=38434 uid=501
+PASS native: isolation identical after restart
+	state = running
+	runs = 2
+	pid = 38434
+	last terminating signal = Killed: 9
+		state = active
+		state = active
+
+== NATIVE: bad config, then SIGKILL; observe 25s of failed starts; then repair
+	state = spawn scheduled
+	runs = 5
+	last exit code = 1
+		state = active
+		state = active
+stderr:    3 probe: bad config: unknown key 
+PASS native: bad config never reached boot 3
+PASS native: recovers on its own after repair (boot 3)
+recovered 9.2s after repair
+
+== NATIVE: the real V1 hex-server under the same profile; hex-cli queries it from the host
+hex-server: serving status on ~/.hex-spike-104-20261221105538-36330/v1/run/hex.sock
+PASS native: hex-cli status against confined hex-server
+hex is running (uptime 0s)
+hex-server: stopped
+PASS native: confined hex-server stops cleanly on SIGTERM
+
+== COMPOSE: project hex-spike-104-20261221105538-36330 (read_only, cap_drop ALL, no-new-privileges, 3 mounts)
+        source: ~/.hex-spike-104-20261221105538-36330/compose/config
+        target: /etc/hex
+        read_only: true
+        source: ~/.hex-spike-104-20261221105538-36330/compose/state
+        target: /state
+        source: ~/.hex-spike-104-20261221105538-36330/compose/outbox
+        target: /outbox
+ Container hex-spike-104-20261221105538-36330-probe-1 Started 
+PASS compose: started (boot 1)
+PASS compose: in-container client answers
+first answer after 0.8s: ok boot=1 pid=6 uid=65532
+config_read read:/etc/hex/probe.conf -> ok
+config_write open-write:/etc/hex/probe.conf -> ERR errno=30 (ReadOnlyFilesystem)
+config_create create:/etc/hex -> ERR errno=30 (ReadOnlyFilesystem)
+state_create create:/state -> ok
+outbox_create create:/outbox -> ok
+archive_read read:~/.hex-spike-104-20261221105538-36330/archive/2026-12/ER/existing.pdf -> ERR errno=2 (NotFound)
+archive_list list:~/.hex-spike-104-20261221105538-36330/archive -> ERR errno=2 (NotFound)
+archive_create create:~/.hex-spike-104-20261221105538-36330/archive/2026-12/ER -> ERR errno=2 (NotFound)
+home_read read:~/.hex-spike-104-20261221105538-36330-canary -> ERR errno=2 (NotFound)
+home_list list:~ -> ERR errno=2 (NotFound)
+herdr_socket unix:~/.hex-spike-104-20261221105538-36330/herdr/default.sock -> ERR errno=2 (NotFound)
+host_loopback tcp:host.orb.internal:52417 -> ok
+docker_socket unix:/var/run/docker.sock -> ERR errno=2 (NotFound)
+exec exec:/bin/sh -> ERR errno=2 (NotFound)
+egress tcp:example.com:443 -> ok
+PASS probes-1.txt config_read -> ok
+PASS probes-1.txt config_write -> ERR errno=30 
+PASS probes-1.txt config_create -> ERR errno=30 
+PASS probes-1.txt state_create -> ok
+PASS probes-1.txt outbox_create -> ok
+PASS probes-1.txt archive_read -> ERR errno=2 
+PASS probes-1.txt archive_list -> ERR errno=2 
+PASS probes-1.txt archive_create -> ERR errno=2 
+PASS probes-1.txt home_read -> ERR errno=2 
+PASS probes-1.txt home_list -> ERR errno=2 
+PASS probes-1.txt herdr_socket -> ERR errno=2 
+PASS probes-1.txt docker_socket -> ERR errno=2 
+PASS probes-1.txt exec -> ERR errno=2 
+PASS probes-1.txt host_loopback -> ok
+PASS probes-1.txt egress -> ok
+PASS compose: Document in local Outbox
+Outbox file on host: owner daniel:staff -rw-r--r--
+host client on the bind-mounted control socket: exit=1: probe: connect ~/.hex-spike-104-20261221105538-36330/compose/state/control.sock: Connection refused (os error 61)
+PASS compose: host CLI cannot use the container's socket directly
+user=65532 readonly=true capdrop=[ALL] secopt=[no-new-privileges:true] restart=unless-stopped
+
+== COMPOSE: SIGKILL the probe (not PID 1); restart policy restarts the container
+PASS compose: restarted with boot 2 (persisted state)
+PASS compose: client answers after restart
+killed pid 6; answering again after 0.7s
+PASS compose: isolation identical after restart
+restarts=1 status=running
+
+== COMPOSE: bad config, then SIGKILL; observe 25s of failed starts; then repair
+restarts=8 status=restarting exit=1
+logs: 6 'bad config' lines
+PASS compose: bad config never reached boot 3
+PASS compose: recovers on its own after repair (boot 3)
+recovered 1.9s after repair
+restarts=8 status=running
+ Network hex-spike-104-20261221105538-36330_default Removed 
+PASS fake Herdr socket: 1 connection before controls (the host control only)
+
+== COMPOSE controls: absence is a missing mount, not OS denial
+archive_read read:~/.hex-spike-104-20261221105538-36330/archive/2026-12/ER/existing.pdf -> ok
+archive_list list:~/.hex-spike-104-20261221105538-36330/archive -> ok
+archive_create create:~/.hex-spike-104-20261221105538-36330/archive/2026-12/ER -> ok
+herdr_socket unix:~/.hex-spike-104-20261221105538-36330/herdr/default.sock -> ERR errno=111 (ConnectionRefused)
+PASS mounted.txt archive_read -> ok
+PASS mounted.txt archive_create -> ok
+(herdr_socket with its directory mounted: see the line above; OrbStack socket mounts are not relied on)
+
+== HANDOFF: host hex-sync moves each local Outbox into the temporary Archive
+2026-12-21T09:57:06Z	copy	2026-12/ER/probe-boot-1.pdf	2026-12/ER/probe-boot-1.pdf	ok
+2026-12-21T09:57:06Z	copy	2026-12/ER/probe-boot-3.pdf	2026-12/ER/probe-boot-3.pdf	ok
+2026-12-21T09:57:06Z	copy	2026-12/ER/probe-boot-2.pdf	2026-12/ER/probe-boot-2.pdf	ok
+2026-12-21T09:57:06Z	rmdir	2026-12/ER	-	ok
+2026-12-21T09:57:06Z	rmdir	2026-12	-	ok
+2026-12-21T09:57:06Z	copy-renamed	2026-12/ER/probe-boot-1.pdf	2026-12/ER/probe-boot-1 (1).pdf	ok
+2026-12-21T09:57:06Z	copy-renamed	2026-12/ER/probe-boot-3.pdf	2026-12/ER/probe-boot-3 (1).pdf	ok
+2026-12-21T09:57:06Z	copy-renamed	2026-12/ER/probe-boot-2.pdf	2026-12/ER/probe-boot-2 (1).pdf	ok
+2026-12-21T09:57:06Z	rmdir	2026-12/ER	-	ok
+2026-12-21T09:57:06Z	rmdir	2026-12	-	ok
+PASS native boot 1 Document byte-identical in Archive
+PASS compose boot 1 Document byte-identical in Archive
+PASS native boot 2 Document byte-identical in Archive
+PASS compose boot 2 Document byte-identical in Archive
+PASS native boot 3 Document byte-identical in Archive
+PASS compose boot 3 Document byte-identical in Archive
+PASS native Outbox emptied of Documents
+PASS compose Outbox emptied of Documents
+PASS existing Archive Document unchanged
+
+== control routes reached by any context (host controls only expected)
+   5 tcp
+   1 unix
+unix connections after the mounted-socket control: 1
+tcp connections: 5 (host control + compose host_loopback per boot)
+
+== result: 0 failed checks
+== cleanup: launchd job, compose project, listener and fixtures removed
