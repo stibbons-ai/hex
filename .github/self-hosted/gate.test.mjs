@@ -331,7 +331,8 @@ test("workflows agree on the switches, the replaced events and the build and sta
     if (check) assert.ok(body.startsWith(`    name: ${check}\n`), `${id} name changed`);
   }
   // accounts and licences run hosted unconditionally and are required checks under stable names:
-  // a job-level if: would skip them while reporting success; a rename leaves the ruleset waiting.
+  // a skipped job (if:, or needs: on a job the switch skips) reports success, continue-on-error
+  // hides failures, and a rename leaves the ruleset waiting.
   const accounts = job("hex-sync.yml", "accounts");
   assert.ok(accounts?.startsWith("    name: accounts (${{ matrix.os }})\n"), "accounts missing or renamed");
   assert.match(accounts, /^        os: \[ubuntu-latest, macos-latest\]$/m, "accounts platforms changed");
@@ -339,8 +340,18 @@ test("workflows agree on the switches, the replaced events and the build and sta
   const licences = job("hex-sync.yml", "licences");
   assert.ok(licences, "licences missing");
   assert.doesNotMatch(licences, /^    name:/m, "licences renamed");
-  for (const [id, body] of [["accounts", accounts], ["licences", licences]]) {
-    assert.doesNotMatch(body, /^    if:/m, `${id} gained a job-level if:`);
+  for (const [id, body, runs] of [
+    ["accounts", accounts, [
+      "cargo build --locked -p hex-cli",
+      "cargo test --locked -p hex-server --test walkthrough -- --ignored",
+    ]],
+    ["licences", licences, ["node --test tools/licences/gate.test.mjs", "node tools/licences/gate.mjs"]],
+  ]) {
+    assert.doesNotMatch(body, /^    needs:/m, `${id} gained needs:`);
+    // Job- and step-level conditions and softened failures.
+    assert.doesNotMatch(body, /^ +(?:- )?(?:if|continue-on-error):/m, `${id} gained if: or continue-on-error:`);
+    // Exact step lines, so a comment, an extra argument or a dropped flag fails.
+    for (const cmd of runs) assert.ok(body.includes(`\n      - run: ${cmd}\n`), `${id} step changed: ${cmd}`);
   }
   // Each build job runs only when its switch is on, for the run attempt the gate approved.
   for (const [id, v] of [["linux", SWITCHES[0]], ["macos", SWITCHES[1]]]) {
