@@ -165,9 +165,9 @@ confined process's own process group; the host does not probe the Docker socket 
 | Case | Native (launchd `KeepAlive`) | Compose (`unless-stopped`) |
 | --- | --- | --- |
 | First start to answering | 6.1 s (probes include 2 s timeouts: an unroutable IPv6 address first, and `127.0.0.2`) | 0.9 s |
-| SIGKILL of the running service to answering again | killed 10.5 s after the first answer (past launchd's 10 s throttle): new pid 0.02 s after the kill (the 09f291168 run: 0.01 s), new pid to answering 6.10 s (the probes' own startup), 6.12 s in total | 0.9 s |
+| SIGKILL of the running service to answering again | killed 10.5 s after the first answer (past launchd's 10 s throttle): new pid 0.02 s after the kill (the 09f291168 log: 0.01 s), new pid to answering 6.10 s (the probes' own startup), 6.12 s in total | 0.9 s |
 | State after restart | boot count 2, written by the new pid; earlier Outbox Document kept | same |
-| Bad config + SIGKILL, observed 25 s | `runs = 5`, `last exit code = 1`, 3× `bad config: unknown key` on stderr (the 612ea5843 run: 3×; the 09f291168 run: 2×): an early exit waits out the rest of the ~10 s since the last start, so about one retry every 10 s within the window; where the window falls in that cycle decides the count (not observed longer) | 6 failed starts (six `bad config` log lines); raw `restarts=8 status=restarting exit=1`: the cumulative count, 1 before the window (SIGKILL case), so 7 restarts in the window with the last pending at window end; still `restarts=8` once running after repair |
+| Bad config + SIGKILL, observed 25 s | cumulative `runs` 2 → 5, `last exit code = 1`, 3× `bad config: unknown key` on stderr (the 612ea5843 log: 3×; the 09f291168 log: 2×): an early exit waits out the rest of the ~10 s since the last start, so about one retry every 10 s within the window; where the window falls in that cycle decides the count (not observed longer) | 6 failed starts (six `bad config` log lines); raw `restarts=8 status=restarting exit=1`: the cumulative count, 1 before the window (SIGKILL case), so 7 restarts in the window with the last pending at window end; still `restarts=8` once running after repair |
 | Config repaired, to running again (boot count written, before the probes) | 9.3 s (the 612ea5843 log: 9.3 s; the 09f291168 log: 0.1 s, with a start already under way at window end); no operator step after repair | 2.0 s (the 612ea5843 log: 2.0 s; the 09f291168 log: 6.8 s); no operator step after repair. Docker documents a restart delay that doubles per failure from 100 ms ([`docker run` restart policies](https://docs.docker.com/reference/cli/docker/container/run/#restart)); the spike did not measure individual retry delays |
 
 Compose mounts the config directory, not the file: a file bind mount keeps the old inode when
@@ -210,9 +210,10 @@ container, only its mounts do.
   not probed. The denial is limited: the process table stays visible to the service, and
   under the same profile a `sysctl` `KERN_PROCARGS2` read of a same-user process returned
   its full command line; no rule appended to the profile was seen to stop it. Both are
-  supplied evidence from outside the walkthrough, which neither lists processes nor reads
-  argv. V1 accepts this process list and same-user argv visibility under the rule "no
-  secrets in argv" (ADR 0011). A separate macOS user account would hide the argv (another
+  observations from [review evidence](https://github.com/stibbons-ai/hex/pull/131#issuecomment-7911010841),
+  not the walkthrough, which neither lists processes nor reads argv.
+  [Daniel accepted](https://github.com/stibbons-ai/hex/pull/131#issuecomment-7912410206)
+  this visibility for V1 under the rule "no secrets in argv". A separate macOS user account would hide the argv (another
   uid's argv is not returned) at the cost of administrator setup and a shared Outbox; a
   Compose container sees no host processes, with the trade-offs above.
 - Trust assumptions of the root denies: the program, config, profile and the parents of the
@@ -221,8 +222,8 @@ container, only its mounts do.
   directories when the agent is first installed (the rule refuses new entries; it does not
   remove ones already there). The entry-type rule covers vnode types; it says nothing about
   file contents.
-- hex-sync's path-based traversal (no `O_NOFOLLOW`, `openat` or `fstat` check on what it
-  opened) is not safe against a hostile Outbox writer. Native relies on the profile to keep
+- hex-sync's path-based traversal is not safe against a hostile Outbox writer: the copy
+  opens by path without `O_NOFOLLOW`. Native relies on the profile to keep
   symlinks and FIFOs out; Compose has no such rule. Making hex-sync fd-relative (open folders
   `O_DIRECTORY|O_NOFOLLOW` relative to their parent, open claims `O_NOFOLLOW|O_NONBLOCK`,
   check `fstat` type and identity against the scan, hash and copy from that descriptor) is
