@@ -20,8 +20,9 @@ lowest free `invoice (n).pdf`). Nothing in the Archive is ever deleted or overwr
 - A file is eligible once it was last modified at least `min_age_secs` ago (default 60
   seconds). `*.partial` files and symlinks are skipped.
 
-Mail intake, Filing, Forwarding, Slack and the recovery service are planned in
-[#76](https://github.com/stibbons-ai/hex/issues/76) and not available.
+Mail intake, Filing, Forwarding and Slack are planned in
+[#76](https://github.com/stibbons-ai/hex/issues/76) and not available. Local recovery commands
+are exercised in the verification service; the shipped server has no operations to recover.
 
 ## Setup
 
@@ -97,13 +98,18 @@ hex-cli --socket <path> inspect <run>            # a run's operation, state and 
 hex-cli --socket <path> retry <run>              # a new attempt at the failed run's work
 ```
 
-`retry` refuses unknown, pending and succeeded runs. It retries a run at most once: repeating
-it, also after a restart or a lost reply, prints the attempt the first request created. If the
-service can no longer dispatch work, the retry and every repeat fail and its log calls for a
-restart; after it, a repeat prints that attempt. A later
-failure of that attempt has its own Run ID to retry. Output carries only IDs, operation names
-and the cause; never dependency messages. The production `hex-server` runs no operations yet,
-so these commands say there is nothing to recover.
+`failed` lists current failures in Run ID order, not failure time. If it prints a continuation,
+use that Run ID with `--after`. Start again without `--after` to see failures that appeared
+behind the cursor.
+
+`retry` refuses unknown, pending and succeeded runs. If a reply is lost or the CLI says the
+retry may have been accepted, repeat the same command with the original Run ID. A run is
+replaced at most once; a repeat returns its existing successor, even after restart. If
+repeats stay unavailable, check the service log for restart guidance. Inspect the returned
+Run ID before another retry: if that attempt failed, it has its own Run ID to retry.
+Recovery replies contain only safe Run and operation context, never raw dependency messages.
+The production `hex-server` runs no operations yet, so these commands say there is nothing
+to recover.
 
 Exit codes: `0` stopped by signal (`hex-server`) or success (`hex-cli`), `1` failure or refusal,
 `2` usage.
@@ -149,8 +155,9 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
   operations; [#85](https://github.com/stibbons-ai/hex/issues/85) calls for verification only.
 
   In the verification service, a recorded transient effect failure leaves a fresh attempt
-  pending for the next start request or restart; a terminal one leaves the run failed. The
-  walkthrough lists, inspects and retries failed runs through the real `hex-cli`, including a
+  pending until the next dispatcher wake-up (such as a `start` or `retry` request) or
+  service restart; a terminal one leaves the run failed. The walkthrough lists, inspects
+  and retries failed runs through the real `hex-cli`, including a
   retry repeated after a lost reply and across restarts, and a committed retry recovered after
   a kill. An outcome that cannot be recorded, or a crash before
   recording it, leaves the original attempt pending: the next start request or restart replays
@@ -158,6 +165,9 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
   checks that the worker logs a failed pending scan, an effect failure with a committed retry,
   and a failed success write, then continues on later wakes. The ledger tests also check that
   a failed retry write leaves the original attempt pending.
+
+  The verification ledger uses schema v2 and does not migrate v1 state. Use a fresh state
+  file for v2; keep a v1 file separately if you still need it with the older code.
 
   The service walkthrough's distinct-user test needs passwordless `sudo`:
   `cargo build --locked -p hex-cli && cargo test --locked -p hex-server --test walkthrough -- --ignored`.
