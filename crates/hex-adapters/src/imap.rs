@@ -34,6 +34,9 @@ const MAX_LITERAL: u64 = 64 * 1024;
 const MAX_FILE: u64 = 1024 * 1024;
 /// An IDLE is renewed this often (RFC 2177 asks for less than 29 minutes), which also rescans.
 const IDLE_RENEWAL: Duration = Duration::from_secs(5 * 60);
+/// Least average transfer rate, in bytes per second, a command must keep once its
+/// `timeout_secs` are spent: each byte received extends its deadline by `1 / MIN_RATE` s.
+const MIN_RATE: u64 = 16 * 1024;
 
 /// Ends the mail worker: wakes its sleeps and shuts down its open connection.
 #[derive(Default)]
@@ -214,11 +217,11 @@ impl<'a> ImapMailbox<'a> {
         let mut conn = Conn {
             stream: StreamOwned::new(tls, socket),
             buf: Vec::new(),
-            deadline: Instant::now() + self.settings.timeout,
+            budget: Budget::new(Instant::now(), self.settings.timeout, 0),
             stop: self.stop,
             broken: false,
         };
-        let greeting = conn.response("connect", MAX_LITERAL)?;
+        let greeting = conn.response("connect", MAX_LITERAL, None)?;
         if !greeting.line.starts_with(b"* OK") {
             return Err(connection("connect", ConnectionCause::Protocol));
         }
@@ -228,6 +231,8 @@ impl<'a> ImapMailbox<'a> {
             tag: 0,
             validity: None,
             idle: false,
+            exists: 0,
+            new_mail: false,
         };
         let capabilities = session.capabilities()?;
         if capabilities.contains("LOGINDISABLED") {
@@ -238,7 +243,7 @@ impl<'a> ImapMailbox<'a> {
             quoted(&self.settings.user),
             quoted(&self.password.0)
         );
-        match session.command("log in", &login, MAX_LITERAL)?.status {
+        match session.command("log in", &login, MAX_LITERAL, None)?.status {
             Status::Ok => {}
             Status::No => return Err(MailError::Authentication),
             Status::Bad => return Err(connection("log in", ConnectionCause::Protocol)),
@@ -249,7 +254,7 @@ impl<'a> ImapMailbox<'a> {
             return Err(MailError::Unsupported("MOVE"));
         }
         session.idle = capabilities.contains("IDLE");
-        let selected = session.command("select INBOX", "SELECT INBOX", MAX_LITERAL)?;
+        let selected = session.command("select INBOX", "SELECT INBOX", MAX_LITERAL, None)?;
         selected.ok("select INBOX")?;
         session.validity = selected
             .untagged
@@ -327,10 +332,11 @@ enum Status {
     Bad,
 }
 
-/// One untagged or continuation line, its literals in order.
+/// One untagged or continuation line with its literals in order, each with the offset in
+/// `line` just past its `{n}`.
 struct Line {
     line: Vec<u8>,
-    literals: Vec<Vec<u8>>,
+    literals: Vec<(usize, Vec<u8>)>,
 }
 
 /// A command's untagged lines and tagged status.
@@ -349,11 +355,47 @@ impl Reply {
     }
 }
 
-/// The TLS connection with a read buffer and the current command's deadline.
+/// A command's time bounds: it fails after `quiet` without a byte, or at `deadline`, which
+/// starts `timeout` ahead and moves on by `1 / MIN_RATE` s per byte received, up to `cap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Budget {
+    quiet: Duration,
+    deadline: Instant,
+    cap: Instant,
+}
+
+impl Budget {
+    /// From `now`: `timeout` of silence or in total, extended for up to `bytes` received.
+    fn new(now: Instant, timeout: Duration, bytes: u64) -> Self {
+        let deadline = now + timeout;
+        Self {
+            quiet: timeout,
+            deadline,
+            cap: deadline + earned(bytes),
+        }
+    }
+
+    fn received(&mut self, bytes: usize) {
+        self.deadline = (self.deadline + earned(bytes as u64)).min(self.cap);
+    }
+
+    /// How long the next read may wait from `now`; zero once the deadline passed.
+    fn wait(&self, now: Instant) -> Duration {
+        self.deadline.saturating_duration_since(now).min(self.quiet)
+    }
+}
+
+/// The time `bytes` earn at [`MIN_RATE`].
+fn earned(bytes: u64) -> Duration {
+    Duration::from_secs(bytes / MIN_RATE)
+        + Duration::from_micros((bytes % MIN_RATE) * 1_000_000 / MIN_RATE)
+}
+
+/// The TLS connection with a read buffer and the current command's time bounds.
 struct Conn<'a> {
     stream: StreamOwned<ClientConnection, TcpStream>,
     buf: Vec<u8>,
-    deadline: Instant,
+    budget: Budget,
     stop: &'a Stop,
     /// A read was cut short; the stream position is unknown.
     broken: bool,
@@ -377,9 +419,9 @@ impl Conn<'_> {
         sent.map_err(|e| self.fail(during, &e))
     }
 
-    /// Reads more bytes into the buffer before the deadline.
+    /// Reads more bytes into the buffer within the time bounds.
     fn fill(&mut self, during: &'static str) -> Result<(), MailError> {
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        let remaining = self.budget.wait(Instant::now());
         if remaining.is_zero() {
             self.broken = true;
             return Err(connection(during, ConnectionCause::TimedOut));
@@ -398,6 +440,7 @@ impl Conn<'_> {
             }
             Ok(n) => {
                 self.buf.extend_from_slice(&chunk[..n]);
+                self.budget.received(n);
                 Ok(())
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(()),
@@ -424,14 +467,30 @@ impl Conn<'_> {
         }
     }
 
-    /// One response line with its literals; a literal over `limit` ends the connection.
-    fn response(&mut self, during: &'static str, limit: u64) -> Result<Line, MailError> {
+    /// One response line with its literals, each at most `limit` bytes and all together at
+    /// most `limit + MAX_LITERAL`; anything larger ends the connection unread. Only when the
+    /// larger literal is certainly the `BODY[]` of UID `body` is that [`MailError::TooLarge`];
+    /// otherwise its framing is unexpected, which is no verdict on any email.
+    fn response(
+        &mut self,
+        during: &'static str,
+        limit: u64,
+        body: Option<Uid>,
+    ) -> Result<Line, MailError> {
         let mut line = self.line(during)?;
         let mut literals = Vec::new();
+        let mut total: u64 = 0;
         while let Some(size) = literal_size(&line) {
-            if size > limit {
+            literals.push((line.len(), Vec::new()));
+            total = total.saturating_add(size);
+            if size > limit || total > limit.saturating_add(MAX_LITERAL) {
                 self.broken = true;
-                return Err(MailError::TooLarge { size });
+                let partial = Line { line, literals };
+                return Err(if body.is_some_and(|uid| partial.announces_body(uid)) {
+                    MailError::TooLarge { size }
+                } else {
+                    connection(during, ConnectionCause::Protocol)
+                });
             }
             let size = usize::try_from(size).expect("bounded by limit");
             self.buf.reserve(size.saturating_sub(self.buf.len()));
@@ -439,10 +498,25 @@ impl Conn<'_> {
                 self.fill(during)?;
             }
             let rest = self.buf.split_off(size);
-            literals.push(std::mem::replace(&mut self.buf, rest));
+            literals.last_mut().expect("pushed").1 = std::mem::replace(&mut self.buf, rest);
             line.extend_from_slice(&self.line(during)?);
         }
         Ok(Line { line, literals })
+    }
+}
+
+impl Line {
+    /// Whether this FETCH line, cut at its last literal, says that literal is the `BODY[]`
+    /// of `uid`: its UID item came first.
+    fn announces_body(&self, uid: Uid) -> bool {
+        let Some(pairs) = fetch_pairs(&self.line, &self.literals, true) else {
+            return false;
+        };
+        number(item(&pairs, "UID")) == Some(u64::from(uid.get()))
+            && pairs.last().is_some_and(|(name, value)| {
+                name.eq_ignore_ascii_case(b"BODY[]")
+                    && *value == Value::Literal(self.literals.len() - 1)
+            })
     }
 }
 
@@ -460,42 +534,73 @@ pub struct ImapSession<'a> {
     tag: u32,
     validity: Option<UidValidity>,
     idle: bool,
+    /// INBOX's message count as last announced, less expunges since.
+    exists: u32,
+    /// INBOX grew since the last scan began.
+    new_mail: bool,
 }
 
 impl ImapSession<'_> {
-    /// Sends `command` and collects the reply, all within the time bound.
+    /// Sends `command` and collects the reply, all within the time bounds; `limit` and `body`
+    /// as for [`Conn::response`].
     fn command(
         &mut self,
         during: &'static str,
         command: &str,
         limit: u64,
+        body: Option<Uid>,
     ) -> Result<Reply, MailError> {
         let tag = self.begin(during, command)?;
-        self.finish(during, &tag, limit)
+        self.finish(during, &tag, limit, body)
     }
 
-    /// Sends `command` under a fresh tag, which it returns, and starts its time bound.
+    /// Sends `command` under a fresh tag, which it returns, and starts its time bounds.
     fn begin(&mut self, during: &'static str, command: &str) -> Result<String, MailError> {
         if self.conn.broken {
             return Err(connection(during, ConnectionCause::Closed));
         }
         self.tag += 1;
         let tag = format!("h{}", self.tag);
-        self.conn.deadline = Instant::now() + self.mailbox.settings.timeout;
+        let settings = self.mailbox.settings;
+        self.conn.budget = Budget::new(Instant::now(), settings.timeout, settings.max_bytes);
         self.conn
             .send(during, format!("{tag} {command}\r\n").as_bytes())?;
         Ok(tag)
     }
 
+    /// Notes an untagged line, whenever the server sends it: a growth of INBOX, or a new
+    /// UIDVALIDITY, which voids the selected UIDs and so ends the session.
+    fn notice(&mut self, line: &[u8], during: &'static str) -> Result<(), MailError> {
+        if let Some(validity) = response_code(line, b"* OK [UIDVALIDITY ")
+            && self.validity.is_some_and(|v| v.get() != validity)
+        {
+            self.conn.broken = true;
+            return Err(connection(during, ConnectionCause::Protocol));
+        }
+        if let Some(count) = untagged_count(line, b"EXISTS") {
+            self.new_mail |= count > self.exists;
+            self.exists = count;
+        } else if untagged_count(line, b"EXPUNGE").is_some() {
+            self.exists = self.exists.saturating_sub(1);
+        }
+        Ok(())
+    }
+
     /// Reads until the tagged status of `tag`.
-    fn finish(&mut self, during: &'static str, tag: &str, limit: u64) -> Result<Reply, MailError> {
+    fn finish(
+        &mut self,
+        during: &'static str,
+        tag: &str,
+        limit: u64,
+        body: Option<Uid>,
+    ) -> Result<Reply, MailError> {
         let mut reply = Reply {
             untagged: Vec::new(),
             fetched: Vec::new(),
             status: Status::Ok,
         };
         loop {
-            let response = self.conn.response(during, limit)?;
+            let response = self.conn.response(during, limit, body)?;
             let line = &response.line;
             if let Some(rest) = line
                 .strip_prefix(tag.as_bytes())
@@ -517,13 +622,7 @@ impl ImapSession<'_> {
                 self.conn.broken = true;
                 return Err(connection(during, ConnectionCause::Closed));
             }
-            if let Some(validity) = response_code(line, b"* OK [UIDVALIDITY ")
-                && self.validity.is_some_and(|v| v.get() != validity)
-            {
-                // The selected UIDs are void; nothing more may be done with them.
-                self.conn.broken = true;
-                return Err(connection(during, ConnectionCause::Protocol));
-            }
+            self.notice(line, during)?;
             if fetch_items(line).is_some() {
                 reply.fetched.push(response);
             } else {
@@ -533,7 +632,7 @@ impl ImapSession<'_> {
     }
 
     fn capabilities(&mut self) -> Result<HashSet<String>, MailError> {
-        let reply = self.command("read capabilities", "CAPABILITY", MAX_LITERAL)?;
+        let reply = self.command("read capabilities", "CAPABILITY", MAX_LITERAL, None)?;
         reply.ok("read capabilities")?;
         Ok(reply
             .untagged
@@ -569,6 +668,16 @@ fn fetch_items(line: &[u8]) -> Option<&[u8]> {
     rest[space + 1..].strip_prefix(b"FETCH (")
 }
 
+/// `n` of `* <n> <kind>`, such as `* 3 EXISTS`.
+fn untagged_count(line: &[u8], kind: &[u8]) -> Option<u32> {
+    let rest = line.strip_prefix(b"* ")?;
+    let (count, rest) = rest.split_at(rest.iter().position(|&b| b == b' ')?);
+    if !rest[1..].eq_ignore_ascii_case(kind) || !count.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(count).ok()?.parse().ok()
+}
+
 /// A FETCH item value: an atom or number, a literal (by index), or a parenthesized list.
 #[derive(Debug, PartialEq)]
 enum Value<'a> {
@@ -577,11 +686,18 @@ enum Value<'a> {
     List,
 }
 
-/// The FETCH items as `(name, value)` pairs. Quoted strings are not expected in the items hex
-/// requests and end the parse.
-fn fetch_pairs(items: &[u8]) -> Option<Vec<(&[u8], Value<'_>)>> {
+/// The FETCH items of `line` as `(name, value)` pairs. A value is a literal only where
+/// `literals` places one, so a `{…}` atom or a literal inside a list never shifts the others.
+/// Quoted strings are not expected in the items hex requests and end the parse. With `open`,
+/// the line may end after any whole pair instead of with `)`.
+fn fetch_pairs<'a>(
+    line: &'a [u8],
+    literals: &[(usize, Vec<u8>)],
+    open: bool,
+) -> Option<Vec<(&'a [u8], Value<'a>)>> {
+    let items = fetch_items(line)?;
+    let base = line.len() - items.len();
     let mut pairs = Vec::new();
-    let mut literal = 0;
     let mut i = 0;
     let token = |i: &mut usize| -> Option<&[u8]> {
         while items.get(*i) == Some(&b' ') {
@@ -604,7 +720,7 @@ fn fetch_pairs(items: &[u8]) -> Option<Vec<(&[u8], Value<'_>)>> {
         while items.get(i) == Some(&b' ') {
             i += 1;
         }
-        if items.get(i) == Some(&b')') {
+        if items.get(i) == Some(&b')') || (open && i == items.len()) {
             return Some(pairs);
         }
         let name = token(&mut i)?;
@@ -631,11 +747,9 @@ fn fetch_pairs(items: &[u8]) -> Option<Vec<(&[u8], Value<'_>)>> {
             b'"' => return None,
             _ => {
                 let atom = token(&mut i)?;
-                if atom.first() == Some(&b'{') {
-                    literal += 1;
-                    Value::Literal(literal - 1)
-                } else {
-                    Value::Atom(atom)
+                match literals.iter().position(|&(end, _)| end == base + i) {
+                    Some(index) => Value::Literal(index),
+                    None => Value::Atom(atom),
                 }
             }
         };
@@ -662,7 +776,9 @@ impl InboxSession for ImapSession<'_> {
     fn list(&mut self) -> Result<Vec<Listed>, MailError> {
         let during = "list INBOX";
         let validity = self.validity.expect("selected on open");
-        let search = self.command(during, "UID SEARCH ALL", MAX_LITERAL)?;
+        // This scan covers any mail announced so far.
+        self.new_mail = false;
+        let search = self.command(during, "UID SEARCH ALL", MAX_LITERAL, None)?;
         search.ok(during)?;
         // `UID FETCH 1:*` on an empty INBOX is an error on some servers.
         let empty = !search
@@ -673,13 +789,13 @@ impl InboxSession for ImapSession<'_> {
         if empty {
             return Ok(Vec::new());
         }
-        let sizes = self.command(during, "UID FETCH 1:* (UID RFC822.SIZE)", MAX_LITERAL)?;
+        let sizes = self.command(during, "UID FETCH 1:* (UID RFC822.SIZE)", MAX_LITERAL, None)?;
         sizes.ok(during)?;
         let mut listed: Vec<Listed> = sizes
             .fetched
             .iter()
             .filter_map(|response| {
-                let pairs = fetch_pairs(fetch_items(&response.line)?)?;
+                let pairs = fetch_pairs(&response.line, &response.literals, false)?;
                 let uid = u32::try_from(number(item(&pairs, "UID"))?).ok()?;
                 let size = number(item(&pairs, "RFC822.SIZE"))?;
                 Some(Listed {
@@ -700,18 +816,23 @@ impl InboxSession for ImapSession<'_> {
         let during = "fetch the email";
         self.selected(delivery, during)?;
         let command = format!("UID FETCH {} (UID BODY.PEEK[])", delivery.uid);
-        let mut reply = self.command(during, &command, limit)?;
+        let mut reply = self.command(during, &command, limit, Some(delivery.uid))?;
         reply.ok(during)?;
         let uid = u64::from(delivery.uid.get());
         for response in &mut reply.fetched {
-            let Some(pairs) = fetch_items(&response.line).and_then(fetch_pairs) else {
-                continue;
-            };
-            if number(item(&pairs, "UID")) != Some(uid) {
-                continue;
-            }
-            if let Some(&Value::Literal(index)) = item(&pairs, "BODY[]") {
-                return Ok(std::mem::take(&mut response.literals[index]));
+            let body =
+                fetch_pairs(&response.line, &response.literals, false).and_then(
+                    |pairs| match item(&pairs, "BODY[]") {
+                        Some(&Value::Literal(index))
+                            if number(item(&pairs, "UID")) == Some(uid) =>
+                        {
+                            Some(index)
+                        }
+                        _ => None,
+                    },
+                );
+            if let Some(index) = body {
+                return Ok(std::mem::take(&mut response.literals[index].1));
             }
         }
         // Expunged meanwhile, or the server answered without the body.
@@ -726,19 +847,24 @@ impl InboxSession for ImapSession<'_> {
             Placement::Failed => &self.mailbox.settings.failed,
         };
         let command = format!("UID MOVE {} {}", delivery.uid, quoted(folder));
-        self.command(during, &command, MAX_LITERAL)?.ok(during)
+        self.command(during, &command, MAX_LITERAL, None)?
+            .ok(during)
     }
 
     fn wait(&mut self) -> Result<(), MailError> {
+        // Announced during the last scan: rescan at once.
+        if self.new_mail {
+            return Ok(());
+        }
         if !self.idle {
             return self.poll();
         }
         let during = "wait for new mail";
         let tag = self.begin(during, "IDLE")?;
         let mut started = false;
-        self.conn.deadline = Instant::now() + IDLE_RENEWAL;
+        self.conn.budget = Budget::new(Instant::now(), IDLE_RENEWAL, 0);
         loop {
-            let line = match self.conn.response(during, MAX_LITERAL) {
+            let line = match self.conn.response(during, MAX_LITERAL, None) {
                 Ok(response) => response.line,
                 // Renewal is due: end this IDLE and rescan.
                 Err(MailError::Connection {
@@ -747,24 +873,29 @@ impl InboxSession for ImapSession<'_> {
                 }) if started => break,
                 Err(e) => return Err(e),
             };
+            self.notice(&line, during)?;
             if line.starts_with(b"+") {
                 started = true;
-                self.conn.deadline = Instant::now() + IDLE_RENEWAL;
+                // Mail announced before the continuation ends the IDLE at once.
+                if self.new_mail {
+                    break;
+                }
+                self.conn.budget = Budget::new(Instant::now(), IDLE_RENEWAL, 0);
             } else if line.starts_with(tag.as_bytes()) {
                 // The server ended or refused the IDLE; poll rather than rescan at once.
                 return self.poll();
             } else if line.starts_with(b"* BYE") {
                 self.conn.broken = true;
                 return Err(connection(during, ConnectionCause::Closed));
-            } else if started && line.ends_with(b" EXISTS") {
+            } else if started && self.new_mail {
                 break;
             }
         }
         // A renewal timeout leaves any partial line buffered; the stream itself is intact.
         self.conn.broken = false;
-        self.conn.deadline = Instant::now() + self.mailbox.settings.timeout;
+        self.conn.budget = Budget::new(Instant::now(), self.mailbox.settings.timeout, 0);
         self.conn.send(during, b"DONE\r\n")?;
-        self.finish(during, &tag, MAX_LITERAL)?.ok(during)
+        self.finish(during, &tag, MAX_LITERAL, None)?.ok(during)
     }
 }
 
@@ -772,10 +903,27 @@ impl InboxSession for ImapSession<'_> {
 mod tests {
     use super::*;
 
+    /// A line as [`Conn::response`] joins it: `parts` are the line's pieces, each but the last
+    /// ending in a literal, here `literal`.
+    fn joined(parts: &[&[u8]]) -> Line {
+        let mut line = Vec::new();
+        let mut literals = Vec::new();
+        for (i, part) in parts.iter().enumerate() {
+            line.extend_from_slice(part);
+            if i + 1 < parts.len() {
+                literals.push((line.len(), format!("literal {i}").into_bytes()));
+            }
+        }
+        Line { line, literals }
+    }
+
     #[test]
     fn fetch_items_are_read_by_name() {
-        let line = b"* 3 FETCH (UID 17 FLAGS (\\Seen \\Flagged) RFC822.SIZE 42 BODY[] {5})";
-        let pairs = fetch_pairs(fetch_items(line).unwrap()).unwrap();
+        let line = joined(&[
+            b"* 3 FETCH (UID 17 FLAGS (\\Seen \\Flagged) RFC822.SIZE 42 BODY[] {5}",
+            b")",
+        ]);
+        let pairs = fetch_pairs(&line.line, &line.literals, false).unwrap();
         assert_eq!(number(item(&pairs, "UID")), Some(17));
         assert_eq!(number(item(&pairs, "RFC822.SIZE")), Some(42));
         assert_eq!(item(&pairs, "FLAGS"), Some(&Value::List));
@@ -783,6 +931,77 @@ mod tests {
         assert!(fetch_items(b"* OK [UIDVALIDITY 3] ok").is_none());
         assert_eq!(literal_size(b"* 1 FETCH (BODY[] {123}"), Some(123));
         assert_eq!(literal_size(b"* OK done"), None);
+    }
+
+    #[test]
+    fn only_a_real_literal_is_a_literal_wherever_others_appear() {
+        // A `{…}` atom that is no literal: BODY[] is still the only literal.
+        let atom = joined(&[b"* 1 FETCH (UID 7 X {foo} BODY[] {5}", b")"]);
+        let pairs = fetch_pairs(&atom.line, &atom.literals, false).unwrap();
+        assert_eq!(item(&pairs, "X"), Some(&Value::Atom(b"{foo}")));
+        assert_eq!(item(&pairs, "BODY[]"), Some(&Value::Literal(0)));
+        // A literal inside a list comes first, yet BODY[] keeps its own.
+        let nested = joined(&[b"* 1 FETCH (UID 7 X ({3}", b") BODY[] {5}", b")"]);
+        let pairs = fetch_pairs(&nested.line, &nested.literals, false).unwrap();
+        assert_eq!(item(&pairs, "X"), Some(&Value::List));
+        assert_eq!(item(&pairs, "BODY[]"), Some(&Value::Literal(1)));
+        assert_eq!(nested.literals[1].1, b"literal 1");
+        // `{5}` mid-line is no literal, so BODY[] has none.
+        let inline = joined(&[b"* 1 FETCH (UID 7 BODY[] {5} X {3}", b")"]);
+        let pairs = fetch_pairs(&inline.line, &inline.literals, false).unwrap();
+        assert_eq!(item(&pairs, "BODY[]"), Some(&Value::Atom(b"{5}")));
+        assert_eq!(item(&pairs, "X"), Some(&Value::Literal(0)));
+    }
+
+    #[test]
+    fn only_the_announced_body_of_the_fetched_uid_is_too_large() {
+        let uid = Uid::new(7).unwrap();
+        let cut = |line: &[u8]| Line {
+            line: line.to_vec(),
+            literals: vec![(line.len(), Vec::new())],
+        };
+        assert!(cut(b"* 1 FETCH (UID 7 BODY[] {9999}").announces_body(uid));
+        assert!(cut(b"* 1 FETCH (uid 7 FLAGS (\\Seen) body[] {9999}").announces_body(uid));
+        // Another UID, no UID yet, another item or no FETCH: nothing is known of UID 7.
+        for line in [
+            &b"* 2 FETCH (UID 8 BODY[] {9999}"[..],
+            b"* 1 FETCH (BODY[] {9999}",
+            b"* 1 FETCH (UID 7 BODY[HEADER] {9999}",
+            b"* 1 FETCH (UID 7 X ({9999}",
+            b"* OK [ALERT] {9999}",
+        ] {
+            assert!(!cut(line).announces_body(uid), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn untagged_counts_are_read_by_kind() {
+        assert_eq!(untagged_count(b"* 4 EXISTS", b"EXISTS"), Some(4));
+        assert_eq!(untagged_count(b"* 4 exists", b"EXISTS"), Some(4));
+        assert_eq!(untagged_count(b"* 4 EXPUNGE", b"EXISTS"), None);
+        assert_eq!(untagged_count(b"* OK EXISTS", b"EXISTS"), None);
+        assert_eq!(untagged_count(b"* 4 FETCH (UID 1)", b"EXISTS"), None);
+    }
+
+    #[test]
+    fn a_command_may_run_long_while_bytes_arrive_but_not_past_its_cap() {
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        let mut budget = Budget::new(start, second, 4 * MIN_RATE);
+        assert_eq!(budget.wait(start), second);
+        // Silence ends a command after `timeout`, however much it may still earn.
+        assert_eq!(budget.wait(start + second), Duration::ZERO);
+        // Each MIN_RATE bytes earn a second: the deadline moves to 4 s, but each read may
+        // still be silent for 1 s at most.
+        budget.received(MIN_RATE as usize * 3);
+        assert_eq!(budget.wait(start + 2 * second), second);
+        assert_eq!(budget.wait(start + 3 * second + second / 2), second / 2);
+        assert_eq!(budget.wait(start + 4 * second), Duration::ZERO);
+        // The cap: 1 s plus 4 s earned at most, however much arrives.
+        budget.received(MIN_RATE as usize * 10);
+        assert_eq!(budget.deadline, start + 5 * second);
+        assert_eq!(budget.wait(start + 5 * second), Duration::ZERO);
+        assert_eq!(earned(MIN_RATE / 2), second / 2);
     }
 
     #[test]

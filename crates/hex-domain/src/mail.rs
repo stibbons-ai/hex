@@ -4,7 +4,7 @@
 use std::fmt;
 use std::num::NonZeroU32;
 
-use crate::id::{EventId, RunId};
+use crate::id::{EventId, IntakeId, RunId};
 use crate::operation::OccurredAt;
 
 /// The bookkeeping bucket a Document is filed under. It comes from the mailbox an Intake
@@ -140,6 +140,8 @@ impl fmt::Display for Refusal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IntakeAccepted {
     pub id: EventId,
+    /// The Intake's logical work, distinct from the delivery that brought it.
+    pub intake: IntakeId,
     /// The Intake work's first run.
     pub run: RunId,
     pub delivery: MailDelivery,

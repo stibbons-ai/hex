@@ -6,7 +6,7 @@ mod id;
 mod mail;
 mod operation;
 
-pub use id::{EventId, IdError, OperationId, PREFIXES, RunId};
+pub use id::{EventId, IdError, IntakeId, OperationId, PREFIXES, RunId};
 pub use mail::{
     AcceptanceFailed, Category, IntakeAccepted, MailDelivery, MailSource, Placement, Refusal, Uid,
     UidValidity, UnknownCategory,

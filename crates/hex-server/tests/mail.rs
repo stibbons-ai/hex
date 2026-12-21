@@ -76,6 +76,22 @@ struct State {
     held_moves: Vec<u32>,
     /// This many MOVEs are refused with `NO`.
     refuse_moves: usize,
+    /// The UIDVALIDITY `SELECT` reports.
+    validity: u32,
+    /// `SELECT` reports no UIDVALIDITY.
+    omit_validity: bool,
+    /// The next body fetch is followed by a new UIDVALIDITY, as if INBOX were recreated.
+    revalidate_on_fetch: Option<u32>,
+    /// `RFC822.SIZE` reports 1 byte for every email.
+    underreport_sizes: bool,
+    /// Body fetches first announce a huge `BODY[]` of another UID.
+    unrelated_oversize: bool,
+    /// Delivered while the next MOVE runs, announced in its reply.
+    deliver_on_move: Option<Vec<u8>>,
+    /// Delivered at the next IDLE, announced before its continuation.
+    deliver_before_idle: Option<Vec<u8>>,
+    /// The body of this UID trickles out in small chunks.
+    slow_fetch: Option<u32>,
 }
 
 impl State {
@@ -120,6 +136,7 @@ impl Peer {
             ]
             .into(),
             next_uid,
+            validity: VALIDITY,
             ..State::default()
         };
         let shared = Arc::new((Mutex::new(state), Condvar::new()));
@@ -169,15 +186,21 @@ impl Peer {
 
     /// Delivers a new email to INBOX, as an MTA would.
     fn deliver(&self, raw: Vec<u8>, flags: Vec<&'static str>) -> u32 {
-        let mut state = self.state();
-        let uid = state.next_uid;
-        state.next_uid += 1;
-        state
-            .folders
+        let uid = self.state().deliver(raw, flags);
+        self.shared.1.notify_all();
+        uid
+    }
+}
+
+impl State {
+    /// Adds an email to INBOX; returns its UID.
+    fn deliver(&mut self, raw: Vec<u8>, flags: Vec<&'static str>) -> u32 {
+        let uid = self.next_uid;
+        self.next_uid += 1;
+        self.folders
             .get_mut("INBOX")
             .unwrap()
             .push(Message { uid, flags, raw });
-        self.shared.1.notify_all();
         uid
     }
 }
@@ -293,10 +316,16 @@ impl Session {
                 }
                 ["SELECT", "INBOX"] => {
                     self.selected = true;
-                    let exists = self.lock().inbox().len();
+                    let state = self.lock();
+                    let exists = state.inbox().len();
+                    let validity = if state.omit_validity {
+                        String::new()
+                    } else {
+                        format!("* OK [UIDVALIDITY {}] UIDs valid\r\n", state.validity)
+                    };
                     format!(
                         "* {exists} EXISTS\r\n* FLAGS (\\Seen \\Flagged)\r\n\
-                         * OK [UIDVALIDITY {VALIDITY}] UIDs valid\r\n{tag} OK [READ-WRITE] selected\r\n"
+                         {validity}{tag} OK [READ-WRITE] selected\r\n"
                     )
                 }
                 ["UID", "SEARCH", "ALL"] if self.selected => {
@@ -310,21 +339,31 @@ impl Session {
                 }
                 ["UID", "FETCH", "1:*", "(UID", "RFC822.SIZE)"] if self.selected => {
                     let mut reply = String::new();
-                    for (i, m) in self.lock().inbox().iter().enumerate() {
+                    let state = self.lock();
+                    for (i, m) in state.inbox().iter().enumerate() {
                         reply.push_str(&format!(
                             "* {} FETCH (UID {} RFC822.SIZE {} FLAGS ({}))\r\n",
                             i + 1,
                             m.uid,
-                            m.raw.len(),
+                            if state.underreport_sizes {
+                                1
+                            } else {
+                                m.raw.len()
+                            },
                             m.flags.join(" ")
                         ));
                     }
+                    drop(state);
                     format!("{reply}{tag} OK done\r\n")
                 }
                 ["UID", "FETCH", uid, "(UID", "BODY.PEEK[])"] if self.selected => {
                     let uid: u32 = uid.parse().unwrap();
                     if self.lock().stall_fetch == Some(uid) {
                         self.changed(|state| state.commands.push(format!("stalled {uid}")));
+                        return Err(self.hold());
+                    }
+                    if self.lock().unrelated_oversize {
+                        self.send(b"* 99 FETCH (UID 999 BODY[] {100000000}\r\n")?;
                         return Err(self.hold());
                     }
                     let found = {
@@ -343,8 +382,25 @@ impl Session {
                     self.send(
                         format!("* {seq} FETCH (UID {uid} BODY[] {{{}}}\r\n", raw.len()).as_bytes(),
                     )?;
-                    self.send(&raw)?;
-                    format!(")\r\n{tag} OK done\r\n")
+                    if self.lock().slow_fetch == Some(uid) {
+                        for chunk in raw.chunks(raw.len().div_ceil(10)) {
+                            sleep(Duration::from_millis(250));
+                            self.send(chunk)?;
+                        }
+                    } else {
+                        self.send(&raw)?;
+                    }
+                    let revalidated = self.lock().revalidate_on_fetch.take();
+                    match revalidated {
+                        Some(validity) => {
+                            self.changed(|state| state.validity = validity);
+                            format!(
+                                ")\r\n* OK [UIDVALIDITY {validity}] INBOX recreated\r\n\
+                                 {tag} OK done\r\n"
+                            )
+                        }
+                        None => format!(")\r\n{tag} OK done\r\n"),
+                    }
                 }
                 ["UID", "MOVE", uid, folder] if self.selected => {
                     let uid: u32 = uid.parse().unwrap();
@@ -368,9 +424,17 @@ impl Session {
                             .get_mut(&folder)
                             .expect("known folder")
                             .push(message);
+                        let announced = state.deliver_on_move.take().map(|raw| {
+                            state.deliver(raw, vec![]);
+                            format!("* {} EXISTS\r\n", state.inbox().len())
+                        });
                         drop(state);
                         self.shared.1.notify_all();
-                        format!("* {} EXPUNGE\r\n{tag} OK moved\r\n", i + 1)
+                        format!(
+                            "* {} EXPUNGE\r\n{}{tag} OK moved\r\n",
+                            i + 1,
+                            announced.unwrap_or_default()
+                        )
                     } else {
                         format!("{tag} OK nothing to move\r\n")
                     }
@@ -395,6 +459,16 @@ impl Session {
 
     /// Announces new INBOX mail with EXISTS until the client sends DONE.
     fn idle(&mut self, tag: &str) -> Result<(), End> {
+        let early = {
+            let mut state = self.lock();
+            state.deliver_before_idle.take().map(|raw| {
+                state.deliver(raw, vec![]);
+                state.inbox().len()
+            })
+        };
+        if let Some(now) = early {
+            self.send(format!("* {now} EXISTS\r\n").as_bytes())?;
+        }
         let mut known = self.lock().inbox().len();
         self.send(b"+ idling\r\n")?;
         self.changed(|state| state.idling += 1);
@@ -678,9 +752,8 @@ fn without_move_no_email_is_read_or_touched() {
     let peer = Peer::start("IMAP4rev1 IDLE", vec![message(1, vec![], raw.clone())]);
     let home = Home::new(&peer, "");
     let server = home.spawn();
-    peer.wait_for("a login", |s| {
-        s.logins >= 1 && s.commands.iter().filter(|c| *c == "CAPABILITY").count() >= 2
-    });
+    // A second login follows the first session's logged end.
+    peer.wait_for("a second login", |s| s.logins >= 2);
     assert!(home.status().starts_with("status running"));
     let log = server.stop();
     assert!(
@@ -705,23 +778,33 @@ fn without_move_no_email_is_read_or_touched() {
 fn a_stalled_email_blocks_neither_other_mail_nor_status_nor_shutdown() {
     let stalled = email("stalled", 5);
     let other = email("other", 5);
+    // Trickles out over 2.5 s, longer than the timeout, but never silent for as long.
+    let slow = email("slow", 64 * 1024);
     let peer = Peer::start(
         "IMAP4rev1 MOVE IDLE",
         vec![
             message(1, vec![], stalled.clone()),
             message(2, vec!["\\Flagged"], other.clone()),
+            message(3, vec![], slow.clone()),
         ],
     );
     peer.state().stall_fetch = Some(1);
+    peer.state().slow_fetch = Some(3);
     let home = Home::new(&peer, "timeout_secs = 1\n");
     let server = home.spawn();
-    peer.wait_for("the other email", |s| s.folder(ACCEPTED).len() == 1);
+    peer.wait_for("the other emails", |s| s.folder(ACCEPTED).len() == 2);
     assert!(home.status().starts_with("status running"));
     {
         let state = peer.state();
         assert_eq!(state.folder(ACCEPTED)[0].raw, other);
+        assert_eq!(state.folder(ACCEPTED)[1].raw, slow);
         assert_eq!(state.inbox(), [message(1, vec![], stalled)]);
         assert!(state.commands.iter().any(|c| c == "stalled 1"));
+        let fetches = |uid| {
+            let fetch = format!("UID FETCH {uid} (UID BODY.PEEK[])");
+            state.commands.iter().filter(|c| **c == fetch).count()
+        };
+        assert_eq!(fetches(3), 1, "the slow email was fetched again");
     }
     // Shut down while the worker waits in IDLE, renewed only every few minutes.
     peer.wait_for("IDLE", |s| s.idling == 1);
@@ -729,9 +812,235 @@ fn a_stalled_email_blocks_neither_other_mail_nor_status_nor_shutdown() {
     assert!(log.contains("INBOX 3857529045/1 stays in INBOX"), "{log}");
     assert!(log.contains("cannot fetch the email: timed out"), "{log}");
     let (store, source) = home.store(&peer);
+    let raws: Vec<_> = store
+        .intakes(&source)
+        .unwrap()
+        .into_iter()
+        .map(|i| i.raw)
+        .collect();
+    assert_eq!(raws, [other, slow]);
+}
+
+#[test]
+fn mail_announced_during_a_move_or_before_idle_starts_is_taken_at_once() {
+    let first = email("first", 5);
+    let during_move = email("during-move", 5);
+    let before_idle = email("before-idle", 5);
+    let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(1, vec![], first)]);
+    peer.state().deliver_on_move = Some(during_move.clone());
+    peer.state().deliver_before_idle = Some(before_idle.clone());
+    // No polling and no IDLE renewal in time: only the announcements can be noticed.
+    let home = Home::new(&peer, "poll_secs = 3600\n");
+    let server = home.spawn();
+    peer.wait_for("both announced emails", |s| {
+        s.folder(ACCEPTED).len() == 3 && s.idling == 1
+    });
+    server.stop();
+    let state = peer.state();
+    assert_eq!(state.folder(ACCEPTED)[1].raw, during_move);
+    assert_eq!(state.folder(ACCEPTED)[2].raw, before_idle);
+    // One scan at start and one per announcement: neither SELECT's count, nor the
+    // announcement already scanned, causes another.
+    let scans = state
+        .commands
+        .iter()
+        .filter(|c| *c == "UID SEARCH ALL")
+        .count();
+    assert_eq!(scans, 3, "{:?}", state.commands);
+    assert!(state.violations.is_empty(), "{:?}", state.violations);
+}
+
+#[test]
+fn an_email_larger_than_listed_is_refused_then_moved_to_failed_on_reconnecting() {
+    let oversized = email("oversized", 3000);
+    let small = email("small", 5);
+    let peer = Peer::start(
+        "IMAP4rev1 MOVE IDLE",
+        vec![
+            message(1, vec!["\\Seen"], oversized.clone()),
+            message(2, vec![], small.clone()),
+        ],
+    );
+    peer.state().underreport_sizes = true;
+    let home = Home::new(&peer, "max_message_bytes = 2048\n");
+    let server = home.spawn();
+    // Promptly: well before any deferral (a minute) would end.
+    peer.wait_for("both placements", |s| {
+        s.folder(FAILED).len() == 1 && s.folder(ACCEPTED).len() == 1 && s.idling == 1
+    });
+    let log = server.stop();
+    assert!(log.contains("is moved after reconnecting"), "{log}");
+    {
+        let state = peer.state();
+        assert_eq!(state.folder(FAILED)[0].raw, oversized);
+        assert_eq!(state.folder(FAILED)[0].flags, ["\\Seen"]);
+        assert_eq!(state.folder(ACCEPTED)[0].raw, small);
+        let fetches = state
+            .commands
+            .iter()
+            .filter(|c| *c == "UID FETCH 1 (UID BODY.PEEK[])")
+            .count();
+        assert_eq!(fetches, 1, "{:?}", state.commands);
+    }
+    let (store, source) = home.store(&peer);
+    let failures = store.failures(&source).unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].delivery.uid.get(), 1);
+    assert_eq!(
+        failures[0].refusal,
+        Refusal::TooLarge {
+            size: oversized.len() as u64,
+            limit: 2048
+        }
+    );
+    assert_eq!(store.intakes(&source).unwrap().len(), 1);
+}
+
+#[test]
+fn an_oversized_literal_of_another_email_refuses_nothing() {
+    let raw = email("innocent", 5);
+    let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(1, vec![], raw.clone())]);
+    peer.state().unrelated_oversize = true;
+    let home = Home::new(&peer, "max_message_bytes = 2048\n");
+    let server = home.spawn();
+    // The session ends unread, and the next one finds the email deferred.
+    peer.wait_for("a second session", |s| s.logins >= 2 && s.idling == 1);
+    let log = server.stop();
+    assert!(
+        log.contains(
+            "stays in INBOX, retried in 60s or after a restart: cannot fetch the email: \
+             unexpected server response"
+        ),
+        "{log}"
+    );
+    {
+        let state = peer.state();
+        assert_eq!(state.inbox(), [message(1, vec![], raw.clone())]);
+        assert!(state.folder(FAILED).is_empty());
+        assert!(state.commands.iter().all(|c| !c.contains("MOVE")));
+    }
+    {
+        let (store, source) = home.store(&peer);
+        assert!(store.failures(&source).unwrap().is_empty());
+        assert!(store.intakes(&source).unwrap().is_empty());
+    }
+    peer.state().unrelated_oversize = false;
+    let server = home.spawn();
+    peer.wait_for("the email after restart", |s| s.folder(ACCEPTED).len() == 1);
+    server.stop();
+    assert_eq!(peer.state().folder(ACCEPTED)[0].raw, raw);
+}
+
+#[test]
+fn without_a_uidvalidity_no_email_is_read_or_touched() {
+    let raw = email("kept", 5);
+    let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(1, vec![], raw.clone())]);
+    peer.state().omit_validity = true;
+    let home = Home::new(&peer, "");
+    let server = home.spawn();
+    // A second login follows the first session's logged end.
+    peer.wait_for("a second login", |s| s.logins >= 2);
+    let log = server.stop();
+    assert!(
+        log.contains("cannot select INBOX: unexpected server response"),
+        "{log}"
+    );
+    let state = peer.state();
+    assert_eq!(state.inbox(), [message(1, vec![], raw)]);
+    assert!(
+        state
+            .commands
+            .iter()
+            .all(|c| !c.contains("FETCH") && !c.contains("MOVE") && !c.contains("SEARCH")),
+        "{:?}",
+        state.commands
+    );
+}
+
+#[test]
+fn a_new_uidvalidity_mid_session_voids_the_fetched_email_before_any_move() {
+    let raw = email("revalidated", 5);
+    let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(1, vec![], raw.clone())]);
+    const NEW: u32 = 4_000_000_001;
+    peer.state().revalidate_on_fetch = Some(NEW);
+    let home = Home::new(&peer, "");
+    let server = home.spawn();
+    peer.wait_for("the email under the new UIDVALIDITY", |s| {
+        s.folder(ACCEPTED).len() == 1 && s.idling == 1
+    });
+    let log = server.stop();
+    assert!(
+        log.contains(&format!(
+            "INBOX {VALIDITY}/1 stays in INBOX, retried in 60s or after a restart: cannot fetch \
+             the email: unexpected server response"
+        )),
+        "{log}"
+    );
+    {
+        let state = peer.state();
+        // Nothing follows the voided fetch on its session: the next command logs in anew.
+        let fetched = state
+            .commands
+            .iter()
+            .position(|c| c.contains("BODY.PEEK"))
+            .unwrap();
+        assert_eq!(
+            state.commands[fetched + 1],
+            "CAPABILITY",
+            "{:?}",
+            state.commands
+        );
+        assert_eq!(state.folder(ACCEPTED)[0].raw, raw);
+    }
+    let (store, source) = home.store(&peer);
     let intakes = store.intakes(&source).unwrap();
     assert_eq!(intakes.len(), 1);
-    assert_eq!(intakes[0].raw, other);
+    assert_eq!(intakes[0].delivery.validity.get(), NEW);
+}
+
+#[test]
+fn after_a_new_uidvalidity_a_reused_uid_is_never_moved_on_the_old_outcome() {
+    let old = email("old", 5);
+    let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(7, vec![], old.clone())]);
+    peer.state().hold_moves = true;
+    let home = Home::new(&peer, "");
+    let server = home.spawn();
+    peer.wait_for("the held MOVE", |s| s.held_moves == [7]);
+    server.kill();
+
+    // INBOX is recreated: a new UIDVALIDITY, and UID 7 is now another email.
+    const NEW: u32 = 4_000_000_001;
+    let new = email("new", 5);
+    {
+        let mut state = peer.state();
+        state.hold_moves = false;
+        state.validity = NEW;
+        state
+            .folders
+            .insert("INBOX".to_owned(), vec![message(7, vec![], new.clone())]);
+    }
+    let server = home.spawn();
+    peer.wait_for("the new email", |s| {
+        s.folder(ACCEPTED).len() == 1 && s.idling == 1
+    });
+    server.stop();
+    let state = peer.state();
+    assert_eq!(state.folder(ACCEPTED)[0].raw, new);
+    let fetches = state
+        .commands
+        .iter()
+        .filter(|c| *c == "UID FETCH 7 (UID BODY.PEEK[])")
+        .count();
+    assert_eq!(fetches, 2, "moved on the old outcome: {:?}", state.commands);
+    drop(state);
+    let (store, source) = home.store(&peer);
+    let stored: Vec<_> = store
+        .intakes(&source)
+        .unwrap()
+        .into_iter()
+        .map(|i| (i.delivery.validity.get(), i.delivery.uid.get(), i.raw))
+        .collect();
+    assert_eq!(stored, [(VALIDITY, 7, old), (NEW, 7, new)]);
 }
 
 #[test]
@@ -752,7 +1061,7 @@ fn killed_at_the_move_the_email_is_already_durable_and_a_restart_only_moves_it()
         peer.state().inbox(),
         [message(7, vec!["\\Seen"], raw.clone())]
     );
-    let run = {
+    let (intake, run) = {
         let (store, source) = home.store(&peer);
         let intakes = store.intakes(&source).unwrap();
         assert_eq!(intakes.len(), 1);
@@ -761,7 +1070,8 @@ fn killed_at_the_move_the_email_is_already_durable_and_a_restart_only_moves_it()
             (raw.as_slice(), Category::Er)
         );
         assert_eq!(intakes[0].delivery.validity.get(), VALIDITY);
-        intakes[0].run
+        assert_ne!(intakes[0].id.to_string(), intakes[0].run.to_string());
+        (intakes[0].id, intakes[0].run)
     };
 
     let fetches = |s: &State| {
@@ -779,7 +1089,9 @@ fn killed_at_the_move_the_email_is_already_durable_and_a_restart_only_moves_it()
     });
     let log = server.stop();
     assert!(
-        log.contains(&format!("accepted: Intake {run} pending, Category ER")),
+        log.contains(&format!(
+            "accepted: Intake {intake} pending (run {run}), Category ER"
+        )),
         "{log}"
     );
     let state = peer.state();
@@ -791,7 +1103,7 @@ fn killed_at_the_move_the_email_is_already_durable_and_a_restart_only_moves_it()
     let (store, source) = home.store(&peer);
     let intakes = store.intakes(&source).unwrap();
     assert_eq!(intakes.len(), 1, "a second Intake for the same delivery");
-    assert_eq!(intakes[0].run, run);
+    assert_eq!((intakes[0].id, intakes[0].run), (intake, run));
 }
 
 #[test]

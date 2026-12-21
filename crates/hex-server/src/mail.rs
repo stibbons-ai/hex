@@ -70,6 +70,15 @@ fn serve(
                     deferred.remove(&delivery);
                     report(delivery, recorded);
                 }
+                // Refused while fetching, which spent the session: move it on the next one.
+                Err(AcceptFailed::Unmoved {
+                    recorded,
+                    cause: cause @ MailError::TooLarge { .. },
+                }) => {
+                    report(delivery, recorded);
+                    diagnose!("hex-server: {delivery} is moved after reconnecting: {cause}");
+                    return None;
+                }
                 Err(failed) => {
                     let delay = deferred
                         .get(&delivery)
@@ -108,8 +117,15 @@ fn serve(
 
 fn report(delivery: MailDelivery, recorded: Recorded) {
     match recorded {
-        Recorded::Accepted { run, category } => {
-            diagnose!("hex-server: {delivery} accepted: Intake {run} pending, Category {category}");
+        Recorded::Accepted {
+            intake,
+            run,
+            category,
+        } => {
+            diagnose!(
+                "hex-server: {delivery} accepted: Intake {intake} pending (run {run}), \
+                 Category {category}"
+            );
         }
         Recorded::Failed { run, refusal } => {
             diagnose!("hex-server: {delivery} refused, failed run {run}: {refusal}");

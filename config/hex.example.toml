@@ -19,6 +19,6 @@ socket = "/Users/you/.local/state/hex/hex.sock"
 # accepted = "hex/accepted"                    # default; must exist on the server
 # failed = "hex/failed"                        # default; must exist on the server
 # max_message_bytes = 26214400                 # default 25 MiB; larger mail goes to `failed`
-# timeout_secs = 30                            # default; bound of each connection step
+# timeout_secs = 30                            # default; silence bound of each connection step
 # poll_secs = 60                               # default; rescan interval without IMAP IDLE
 # ca_file = "/Users/you/.config/hex/ca.pem"    # optional: trust these PEM CAs, not the system's
