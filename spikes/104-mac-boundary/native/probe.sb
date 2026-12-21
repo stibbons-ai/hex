@@ -1,7 +1,9 @@
 ;; Seatbelt profile for the #104 native workload. Parameters (sandbox-exec -D), all canonical
 ;; paths: PROGRAM (the service binary), CONFIG (read-only config dir), STATE (private writable
-;; state), OUTBOX (writable Outbox). PROGRAM, CONFIG, this profile and the parents of STATE and
-;; OUTBOX must lie outside STATE and OUTBOX, or the service could rewrite its own confinement.
+;; state), OUTBOX (writable Outbox), SOCKET (the control socket, a direct child of STATE).
+;; PROGRAM, CONFIG, this profile and the parents of STATE and OUTBOX must lie outside STATE and
+;; OUTBOX, or the service could rewrite its own confinement. STATE and OUTBOX must hold only
+;; regular files and directories when the service is first started (provisioning check).
 ;; Beyond Apple's system.sb baseline (below), everything not allowed here is denied.
 (version 1)
 (deny default)
@@ -20,6 +22,17 @@
 ;; allow: no hard links to files outside these trees.
 (allow file-read* file-write* (subpath (param "STATE")) (subpath (param "OUTBOX")))
 (deny file-write* (literal (param "STATE")) (literal (param "OUTBOX")))
+;; Below the roots, only regular files and directories may come into being: no symlink, FIFO,
+;; socket or device node that the unconfined, path-based hex-sync could follow or block on. The
+;; check also applies to the destination of a rename, so nothing else can be moved in from STATE;
+;; and STATE itself admits no such entry except the control socket at its fixed path and the
+;; V1 server's `<socket>.bound` hard link to it (stale-socket marker).
+(deny file-write-create
+  (require-all (subpath (param "OUTBOX")) (require-not (vnode-type REGULAR-FILE DIRECTORY))))
+(deny file-write-create
+  (require-all (subpath (param "STATE")) (require-not (vnode-type REGULAR-FILE DIRECTORY))
+    (require-not (require-all (vnode-type SOCKET)
+      (literal (param "SOCKET") (string-append (param "SOCKET") ".bound"))))))
 
 ;; Control socket in STATE; host clients connect to it.
 (allow network-bind network-inbound (local unix-socket (subpath (param "STATE"))))

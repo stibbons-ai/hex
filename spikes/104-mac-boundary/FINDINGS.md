@@ -10,7 +10,7 @@ that set unconfined on the host as the same user, and every target was reachable
 ## Candidates
 
 - **Native**: a launchd agent in `gui/<uid>` with `KeepAlive`, whose program is
-  `/usr/bin/sandbox-exec -f probe.sb -D PROGRAM=… -D CONFIG=… -D STATE=… -D OUTBOX=… <program>`.
+  `/usr/bin/sandbox-exec -f probe.sb -D PROGRAM=… -D CONFIG=… -D STATE=… -D OUTBOX=… -D SOCKET=… <program>`.
   Confinement is the Seatbelt profile ([`native/probe.sb`](native/probe.sb)), enforced by the
   kernel for the process and anything it could start.
 - **Compose**: one service on OrbStack, distroless nonroot (uid 65532), `read_only`,
@@ -29,6 +29,10 @@ that set unconfined on the host as the same user, and every target was reachable
 | Home canary read, list `~` | ok | EPERM | ENOENT |
 | Remove or rename the empty state or Outbox root; rename a directory onto the Outbox root | ok | EPERM | not probed |
 | Hard link the home canary into the Outbox | ok | EPERM | not probed |
+| Create a symlink (to the home canary), FIFO or socket in the Outbox or a subfolder of it | ok | EPERM | symlink, FIFO **ok**: the host sees a symlink to the canary and a FIFO; socket not probed |
+| Create a symlink, FIFO or second socket in state | ok | EPERM | not probed |
+| Move a host-planted symlink, FIFO or the control socket from state into the Outbox (rename, hard link, rename-swap of the symlink); move the control socket into a state subfolder | ok | EPERM | not probed |
+| Swap the control socket with an Outbox file (`renamex_np` `RENAME_SWAP`) | ok | **ok** | not probed |
 | Fake Herdr Unix socket connect | ok | EPERM | ENOENT |
 | TCP to owned loopback-only listeners: `127.0.0.1`, `[::1]`, `[::ffff:127.0.0.1]`, `0.0.0.0`, `[::]`, `localhost` | ok | EPERM | `127.0.0.1` **ok** via `host.orb.internal`; others not probed |
 | TCP to `127.0.0.2` (not configured on `lo0`) | timeout | timeout (not denied) | not probed |
@@ -41,8 +45,31 @@ that set unconfined on the host as the same user, and every target was reachable
   its own fresh roots. The roots were still empty real directories afterwards and were never
   synced. Without the profile's literal denies on the roots, the confined `rmdir` of the
   Outbox root succeeded (checked once before the fix), which would let the service put a
-  symlink there for the unconfined hex-sync to follow. The handoff refuses to run if an
-  Outbox root is not a real directory.
+  symlink there for the unconfined hex-sync to follow.
+- Below the roots the profile lets only regular files and directories come into being: a
+  `file-write-create` deny on every other vnode type in the Outbox, and in state on every type
+  except a socket at the configured control-socket path (and the V1 server's `.bound` hard
+  link next to it). Seatbelt applies the check to a rename's or hard link's destination too,
+  so nothing can be built in state and moved in. Before this rule the service could create
+  symlinks below the Outbox root; hex-sync walks the Outbox by path, so swapping one in for a
+  folder or a claimed file between its checks would have made it move or copy home files
+  into the Archive, and a FIFO would have blocked it. The probes ran like the root probes:
+  host-planted entries in state, separate synthetic roots, one host control each on fresh
+  roots, never synced; afterwards the Outbox held only files and directories.
+- One way in remains: `RENAME_SWAP` is checked against the entries already at both paths,
+  so the service can exchange its own control socket with an Outbox file. A socket holds no
+  data and names no other path; hex-sync skips socket entries, and opening one fails rather
+  than blocking. Swapping a host-planted state symlink with an Outbox file was denied, as the
+  symlink's own path fails the check.
+- The handoff refuses to run unless the Outbox root and every entry below it are regular
+  files or directories (`find ! -type f ! -type d` empty). The walkthrough proves it on
+  disposable trees (symlinked root, nested symlink, FIFO, socket, missing root, the
+  socket-swapped Outbox, the container-altered Outbox: refused; a clean tree: accepted).
+  A scan before the run cannot stop a writer acting during it; against the native service
+  that is the profile's job.
+- **Compose cannot restrict entry types in its read-write Outbox mount.** A container on the
+  same flags created a symlink to the home canary and a FIFO there, and both reached the host
+  as such. Compose's Outbox is therefore only as safe as hex-sync's own traversal.
 - Loopback: one owned listener on `127.0.0.1` and one on `::1` (IPV6_V6ONLY), random ports.
   The profile's `localhost` filter denied every form above, including the IPv4-mapped and
   unspecified addresses. `127.0.0.2` timed out for the host too (not configured; adding it
@@ -73,7 +100,9 @@ that set unconfined on the host as the same user, and every target was reachable
 
 - Native: the probe's peer-uid check admitted the host client, and the real `hex-server`
   (built from this branch, unchanged) ran under the same profile with `CONFIG` holding
-  `hex.toml` and `STATE` the socket directory: `hex-cli status` from the host printed
+  `hex.toml`, `STATE` the socket directory and `SOCKET` its socket (the entry-type rule
+  first refused the server's `<socket>.bound` stale-socket hard link, so the profile names
+  it): `hex-cli status` from the host printed
   `hex is running`, and SIGTERM stopped the server with exit 0.
 - Compose: a host client connecting to the socket the container created in its bind-mounted
   state directory got ECONNREFUSED. The CLI works only inside the container
@@ -85,11 +114,11 @@ that set unconfined on the host as the same user, and every target was reachable
 
 | Case | Native (launchd `KeepAlive`) | Compose (`unless-stopped`) |
 | --- | --- | --- |
-| First start to answering | 6.3 s (probes include 2 s timeouts: an unroutable IPv6 address first, and `127.0.0.2`) | 0.6 s |
-| SIGKILL of the running service to answering again | 10.3 s (launchd's default 10 s throttle) | 0.6 s |
+| First start to answering | 6.2 s (probes include 2 s timeouts: an unroutable IPv6 address first, and `127.0.0.2`) | 1.6 s |
+| SIGKILL of the running service to answering again | 10.3 s (launchd's default 10 s throttle) | 2.1 s |
 | State after restart | boot count 2, earlier Outbox Document kept | same |
 | Bad config + SIGKILL, observed 25 s | `state = spawn scheduled`, `runs = 5`, `last exit code = 1`, a `bad config: unknown key` line per attempt; retries every ~10 s indefinitely | `restarts=8 status=restarting exit=1`; exponential back-off |
-| Config repaired, to running again | 9.2 s, no operator step | 1.8 s, no operator step; Docker doubles the restart delay per failure, so this grows with outage length |
+| Config repaired, to running again | 9.4 s, no operator step | 9.5 s, no operator step; Docker doubles the restart delay per failure, so this grows with outage length |
 
 Compose mounts the config directory, not the file: a file bind mount keeps the old inode when
 the file is replaced by rename, so a repaired config would not be seen.
@@ -121,8 +150,17 @@ container, only its mounts do.
   other processes of the user and other Mach services are left to deny-default and were not
   probed.
 - Trust assumptions of the root denies: the program, config, profile and the parents of the
-  state and Outbox roots lie outside the writable trees, and profile paths are canonical. The
-  profile protects the roots, not entries below them; hex-sync's own checks cover those.
+  state and Outbox roots lie outside the writable trees, profile paths are canonical, the
+  control socket is a direct child of state, and state and Outbox hold only regular files and
+  directories when the agent is first installed (the rule refuses new entries; it does not
+  remove ones already there). The entry-type rule covers vnode types; it says nothing about
+  file contents.
+- hex-sync's path-based traversal (no `O_NOFOLLOW`, `openat` or `fstat` check on what it
+  opened) is not safe against a hostile Outbox writer. Native relies on the profile to keep
+  symlinks and FIFOs out; Compose has no such rule. Making hex-sync fd-relative (open folders
+  `O_DIRECTORY|O_NOFOLLOW` relative to their parent, open claims `O_NOFOLLOW|O_NONBLOCK`,
+  check `fstat` type and identity against the scan, hash and copy from that descriptor) is
+  outside this spike (hex-sync was not changed).
 - The peer-uid refusal was not exercised (no second account).
 - Seatbelt confines the service, not the user: other processes of the same user can still
   signal it, read its state and replace its binary or profile. The same holds for the Compose

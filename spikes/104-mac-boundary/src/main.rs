@@ -8,8 +8,8 @@
 //! `probe client SOCKET` print the service's control reply.
 //! `probe kill PID`      SIGKILL a process (distroless images have no `kill`).
 //!
-//! Probe ops: read, list, open-write, create, rmdir, rename:FROM,TO, link:EXISTING,NEW, unix,
-//! tcp, exec.
+//! Probe ops: read, list, open-write, create, rmdir, rename:FROM,TO, link:EXISTING,NEW,
+//! symlink:TARGET,NEW, mkfifo:PATH, bind:PATH, swap:A,B (macOS), unix, tcp, exec.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -27,6 +27,16 @@ unsafe extern "C" {
     fn getsockopt(fd: i32, level: i32, name: i32, val: *mut [u32; 3], len: *mut u32) -> i32;
     fn geteuid() -> u32;
     fn kill(pid: i32, sig: i32) -> i32;
+    #[cfg(target_os = "macos")]
+    fn mkfifo(path: *const std::ffi::c_char, mode: u16) -> i32;
+    #[cfg(target_os = "linux")]
+    fn mkfifo(path: *const std::ffi::c_char, mode: u32) -> i32;
+    #[cfg(target_os = "macos")]
+    fn renamex_np(from: *const std::ffi::c_char, to: *const std::ffi::c_char, flags: u32) -> i32;
+}
+
+fn c_path(p: &str) -> io::Result<std::ffi::CString> {
+    std::ffi::CString::new(p).map_err(io::Error::other)
 }
 
 /// The connecting peer's effective uid, as the kernel reports it.
@@ -197,7 +207,8 @@ fn probe(op: &str, target: &str) -> io::Result<()> {
         }
         "rmdir" => fs::remove_dir(target),
         // `rename:FROM,TO`; `link:EXISTING,NEW` removes the new hard link again on success.
-        "rename" | "link" => {
+        // `symlink:TARGET,NEW` and `swap:A,B` (atomic exchange) leave their result in place.
+        "rename" | "link" | "symlink" | "swap" => {
             let (from, to) = target
                 .split_once(',')
                 .ok_or_else(|| io::Error::other("want FROM,TO"))?;
@@ -206,6 +217,12 @@ fn probe(op: &str, target: &str) -> io::Result<()> {
                 _ => fs::hard_link(from, to).and_then(|()| fs::remove_file(to)),
             }
         }
+        // Leave the FIFO or socket file in place.
+        "mkfifo" => match unsafe { mkfifo(c_path(target)?.as_ptr(), 0o600) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        },
+        "bind" => UnixListener::bind(target).map(drop),
         "unix" => UnixStream::connect(target).map(drop),
         // Tries every resolved address, like a real client: under Seatbelt the resolver
         // lists IPv6 first even when the host has no IPv6 route.

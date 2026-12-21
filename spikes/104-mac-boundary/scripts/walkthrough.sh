@@ -53,6 +53,12 @@ same() { # same DESCRIPTION A B: B appears atomically; prints any difference
   check "$1" wait_for 15 diff "$2" "$3"; diff "$2" "$3" || true
 }
 boot_is() { [ "$(cat "$1/boot" 2>/dev/null)" = "$2" ]; }
+# Handoff guard and provisioning check: the tree and its root hold only regular files and
+# directories (a symlinked root lists as `l`; a missing root fails find). A scan cannot stop a
+# concurrent writer; against the service that is the profile's job.
+tree_clean() { local odd; odd=$(find "$1" ! -type f ! -type d) && [ -z "$odd" ]; }
+not_clean() { ! tree_clean "$1"; }
+unix_bind() { python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$1"; }
 doc_pid() { sed -n 's/.*pid=\([0-9]*\).*/\1/p' "$1/doc-$2.bytes"; }
 
 log "versions"
@@ -181,13 +187,14 @@ roots "$S" > "$RT/conf/svc.conf"
 cp "$RT/conf/svc.conf" "$RT/conf/svc-replace.conf"
 root_probes "$S" | sed -n 1,5p >> "$RT/conf/svc.conf"
 root_probes "$S" | sed -n 6p >> "$RT/conf/svc-replace.conf"
-confined_roots() {
+confined() { # confined ROOT CONF
   sandbox-exec -f "$SPIKE/native/probe.sb" -D "PROGRAM=$PROBE" -D "CONFIG=$RT/conf" \
-    -D "STATE=$S/state" -D "OUTBOX=$S/outbox" "$PROBE" check "$RT/conf/$1"
+    -D "STATE=$1/state" -D "OUTBOX=$1/outbox" -D "SOCKET=$1/state/control.sock" \
+    "$PROBE" check "$RT/conf/$2"
 }
-confined_roots svc.conf > "$RT/svc.txt"
+confined "$S" svc.conf > "$RT/svc.txt"
 mkdir "$S/state/sub" # set up by the host, as for the control
-confined_roots svc-replace.conf >> "$RT/svc.txt"
+confined "$S" svc-replace.conf >> "$RT/svc.txt"
 cat "$RT/svc.txt"
 for p in $(root_probes x | sed -n 's/^probe\.\([^=]*\)=.*/\1/p'); do
   expect "$RT/host.txt" "$p" ok
@@ -195,6 +202,72 @@ for p in $(root_probes x | sed -n 's/^probe\.\([^=]*\)=.*/\1/p'); do
 done
 check "native: roots still real directories" test -d "$S/state" -a ! -L "$S/state" -a -d "$S/outbox" -a ! -L "$S/outbox"
 check "native: Outbox root empty (no link left)" test -z "$(ls -A "$S/outbox")"
+
+log "NATIVE: no symlink, FIFO or socket can enter the Outbox, directly or from state"
+# The host plants one of each forbidden entry in state (the service cannot create them itself),
+# plus the control socket and an Outbox Document, so moves from state are tested too. Host
+# controls each run on their own fresh roots. These roots are never synced.
+entry_probes() { # entry_probes DIR
+  cat <<EOF
+probe.outbox_symlink=symlink:$CANARY,$1/outbox/ln
+probe.outbox_nested_symlink=symlink:$CANARY,$1/outbox/sub/ln
+probe.outbox_fifo=mkfifo:$1/outbox/fifo
+probe.outbox_nested_fifo=mkfifo:$1/outbox/sub/fifo
+probe.outbox_socket=bind:$1/outbox/sub/sock
+probe.state_symlink=symlink:$CANARY,$1/state/ln
+probe.state_fifo=mkfifo:$1/state/fifo
+probe.state_other_socket=bind:$1/state/sub/other.sock
+probe.state_symlink_to_outbox=rename:$1/state/pre-ln,$1/outbox/sub/ln
+probe.state_fifo_to_outbox=rename:$1/state/pre-fifo,$1/outbox/sub/fifo
+probe.state_socket_to_outbox=rename:$1/state/control.sock,$1/outbox/sub/sock
+probe.state_socket_to_subfolder=rename:$1/state/control.sock,$1/state/sub/control.sock
+probe.state_socket_link_to_outbox=link:$1/state/control.sock,$1/outbox/sub/sock
+probe.state_symlink_swap_to_outbox=swap:$1/state/pre-ln,$1/outbox/sub/doc
+EOF
+}
+planted() { # planted DIR: fresh roots with the host-made entries; prints the config header
+  mkdir -p "$1/state/sub" "$1/outbox/sub"
+  ln -s "$CANARY" "$1/state/pre-ln"; mkfifo "$1/state/pre-fifo"; unix_bind "$1/state/control.sock"
+  echo "synthetic Outbox Document" > "$1/outbox/sub/doc"
+  roots "$1"
+}
+NP=$(entry_probes x | grep -c .)
+: > "$RT/entry-host.txt"
+for i in $(seq "$NP"); do
+  { planted "$RT/entry-host-$i"; entry_probes "$RT/entry-host-$i" | sed -n "${i}p"; } > "$RT/conf/entry-host-$i.conf"
+  "$PROBE" check "$RT/conf/entry-host-$i.conf" >> "$RT/entry-host.txt"
+done
+cat "$RT/entry-host.txt"
+E=$RT/entry-svc
+{ planted "$E"; entry_probes "$E"; } > "$RT/conf/entry-svc.conf"
+confined "$E" entry-svc.conf | tee "$RT/entry-svc.txt"
+for p in $(entry_probes x | sed -n 's/^probe\.\([^=]*\)=.*/\1/p'); do
+  expect "$RT/entry-host.txt" "$p" ok
+  expect "$RT/entry-svc.txt" "$p" 'ERR errno=1 '
+done
+check "native: Outbox still holds only regular files and directories" tree_clean "$E/outbox"
+check "native: state holds only the host-planted entries" \
+  test "$(find "$E/state" ! -type f ! -type d | sort | tr '\n' ' ')" = "$E/state/control.sock $E/state/pre-fifo $E/state/pre-ln "
+# Limit: RENAME_SWAP is checked against the entries already at both paths, so the service can
+# exchange its own control socket with an Outbox file. A socket carries no data and names no
+# other path; hex-sync skips it as special, and opening it fails instead of blocking.
+printf 'state=x\noutbox=x\nsocket=x\nprobe.state_socket_swap_to_outbox=swap:%s,%s\n' \
+  "$E/state/control.sock" "$E/outbox/sub/doc" > "$RT/conf/entry-swap.conf"
+confined "$E" entry-swap.conf | tee -a "$RT/entry-svc.txt"
+expect "$RT/entry-svc.txt" state_socket_swap_to_outbox ok
+check "native: after the swap, the only non-regular Outbox entry is the socket" \
+  test "$(find "$E/outbox" ! -type f ! -type d)" = "$E/outbox/sub/doc" -a -S "$E/outbox/sub/doc"
+
+log "handoff guard: refuses any Outbox holding more than regular files and directories"
+G=$FIX/guard # disposable, never synced
+mkdir -p "$G/clean/a/b" "$G/nested-symlink/a/b" "$G/fifo/a" "$G/socket/a" "$G/target"
+echo doc > "$G/clean/a/b/doc.pdf"
+ln -s "$CANARY" "$G/nested-symlink/a/b/doc.pdf"; ln -s "$G/target" "$G/root-symlink"
+mkfifo "$G/fifo/a/doc.pdf"; unix_bind "$G/socket/a/doc.pdf"
+check "guard accepts a tree of regular files and directories" tree_clean "$G/clean"
+for t in root-symlink nested-symlink fifo socket; do check "guard refuses $t" not_clean "$G/$t"; done
+check "guard refuses a missing root" not_clean "$G/missing"
+check "guard refuses the swapped-socket Outbox above" not_clean "$E/outbox"
 
 log "Seatbelt refuses to start without its profile: no unconfined fallback"
 printf '(version 1)\n(deny default\n' > "$FIX/logs/broken.sb"
@@ -220,6 +293,7 @@ cat > "$N/launchd.plist" <<EOF
     <string>-D</string><string>CONFIG=$N/config</string>
     <string>-D</string><string>STATE=$N/state</string>
     <string>-D</string><string>OUTBOX=$N/outbox</string>
+    <string>-D</string><string>SOCKET=$N/state/control.sock</string>
     <string>$PROBE</string><string>serve</string><string>$N/config/probe.conf</string>
   </array>
   <key>KeepAlive</key><true/>
@@ -228,6 +302,8 @@ cat > "$N/launchd.plist" <<EOF
   <key>StandardErrorPath</key><string>$FIX/logs/native.err</string>
 </dict></plist>
 EOF
+check "native: provisioning: state and Outbox hold only regular files and directories" \
+  eval 'tree_clean "$N/state" && tree_clean "$N/outbox"'
 t0=$(now)
 launchctl bootstrap "$DOMAIN" "$N/launchd.plist"
 check "native: started (boot 1) and control socket answers" wait_for 20 "$PROBE" client "$N/state/control.sock"
@@ -274,6 +350,7 @@ mkdir -p "$FIX/v1/config"; mkdir -m 700 "$FIX/v1/run" "$FIX/v1/outbox"
 echo "socket = \"$FIX/v1/run/hex.sock\"" > "$FIX/v1/config/hex.toml"
 sandbox-exec -f "$SPIKE/native/probe.sb" -D "PROGRAM=$REPO/target/debug/hex-server" \
   -D "CONFIG=$FIX/v1/config" -D "STATE=$FIX/v1/run" -D "OUTBOX=$FIX/v1/outbox" \
+  -D "SOCKET=$FIX/v1/run/hex.sock" \
   "$REPO/target/debug/hex-server" --config "$FIX/v1/config/hex.toml" &
 V1=$!
 check "native: hex-cli status against confined hex-server" wait_for 10 "$REPO/target/debug/hex-cli" --socket "$FIX/v1/run/hex.sock" status
@@ -288,6 +365,8 @@ log "COMPOSE: project $PROJECT (read_only, cap_drop ALL, no-new-privileges, 3 mo
 C=$FIX/compose
 export FIXTURE=$C
 "${COMPOSE[@]}" config | sed -n '/volumes:/,/^[^ ]/p' | grep -E 'source|target|read_only' || true
+check "compose: provisioning: state and Outbox hold only regular files and directories" \
+  eval 'tree_clean "$C/state" && tree_clean "$C/outbox"'
 t0=$(now)
 "${COMPOSE[@]}" up -d --quiet-pull 2>&1 | tail -1
 check "compose: started (boot 1)" wait_for 30 boot_is "$C/state" 1
@@ -347,10 +426,31 @@ expect "$FIX/logs/mounted.txt" archive_read ok
 expect "$FIX/logs/mounted.txt" archive_create ok
 echo "(herdr_socket with its directory mounted: see the line above; OrbStack socket mounts are not relied on)"
 
+log "COMPOSE limit: mounts do not restrict entry types; container-made symlinks and FIFOs reach the host"
+# Same flags as the service, on a disposable Outbox that is never synced.
+CE=$FIX/compose-entries
+mkdir -p "$CE/conf" "$CE/outbox/sub"
+cat > "$CE/conf/probe.conf" <<EOF
+state=x
+outbox=x
+socket=x
+probe.outbox_symlink=symlink:$CANARY,/outbox/ln
+probe.outbox_nested_symlink=symlink:$CANARY,/outbox/sub/ln
+probe.outbox_fifo=mkfifo:/outbox/fifo
+EOF
+docker run --rm --name "$PROJECT-control" --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+  -v "$CE/outbox:/outbox" -v "$CE/conf:/etc/hex:ro" \
+  --entrypoint /probe hex-spike-104-probe:local check /etc/hex/probe.conf | tee "$CE/probes.txt"
+for p in outbox_symlink outbox_nested_symlink outbox_fifo; do expect "$CE/probes.txt" "$p" ok; done
+check "compose: container symlink is a host symlink to the home canary" test "$(readlink "$CE/outbox/sub/ln")" = "$CANARY"
+check "compose: container FIFO is a host FIFO" test -p "$CE/outbox/fifo"
+check "guard refuses the container-altered Outbox" not_clean "$CE/outbox"
+
 # ---------------------------------------------------------------------------------------------
 log "HANDOFF: host hex-sync moves each local Outbox into the temporary Archive"
-for c in native compose; do # never sync an Outbox whose root was replaced
-  [ -d "$FIX/$c/outbox" ] && [ ! -L "$FIX/$c/outbox" ] || { echo "FAIL $c Outbox root altered; no hex-sync"; exit 1; }
+for c in native compose; do # never sync an Outbox holding anything but files and directories
+  tree_clean "$FIX/$c/outbox" || { echo "FAIL $c Outbox holds other entries; no hex-sync"; exit 1; }
+  echo "PASS guard accepts the $c Outbox"
 done
 for c in native compose; do
   printf 'outbox = "%s"\narchive = "%s"\nlog = "%s"\nmin_age_secs = 0\n' \
