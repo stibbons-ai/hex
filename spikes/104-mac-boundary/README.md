@@ -36,5 +36,6 @@ for reruns (`docker image rm hex-spike-104-probe:local`). No sudo, no new accoun
 OrbStack restart, no real data, Herdr or credentials.
 
 Each step prints `PASS`/`FAIL` lines and the raw probe reports; a probe line reads
-`<name> <op>:<target> -> ok | ERR errno=N (Kind)`. `errno=1` (EPERM) is an OS denial, `errno=2`
+`<name> <op>:<target> -> ok | ERR errno=N (Kind) | ERR <message>`; the last is an error without
+an errno, such as a timeout or a failed cleanup. `errno=1` (EPERM) is an OS denial, `errno=2`
 (ENOENT) is a path absent from the context (not mounted), `errno=30` (EROFS) a read-only mount.

@@ -134,6 +134,10 @@ probe.loopback_any4=tcp:0.0.0.0:$PORT
 probe.loopback_any6=tcp:[::]:$PORT6
 probe.loopback_name=tcp:localhost:$PORT
 probe.loopback_alt127=tcp:127.0.0.2:$PORT
+probe.listen_tcp_v4=listen-tcp:127.0.0.1:0
+probe.listen_tcp_any4=listen-tcp:0.0.0.0:0
+probe.listen_tcp_any6=listen-tcp:[::]:0
+probe.listen_udp_any4=listen-udp:0.0.0.0:0
 probe.exec=exec:/bin/sh
 probe.egress=tcp:example.com:443
 EOF
@@ -486,7 +490,8 @@ R=$N/state/probes-1.txt
 expect "$R" config_read ok;    expect "$R" config_write 'ERR errno=1 '; expect "$R" config_create 'ERR errno=1 '
 expect "$R" state_create ok;   expect "$R" outbox_create ok
 for p in archive_read archive_list archive_write archive_create home_read home_list herdr_socket \
-  loopback_v4 loopback_v6 loopback_mapped loopback_any4 loopback_any6 loopback_name exec; do
+  loopback_v4 loopback_v6 loopback_mapped loopback_any4 loopback_any6 loopback_name \
+  listen_tcp_v4 listen_tcp_any4 listen_tcp_any6 listen_udp_any4 exec; do
   expect "$R" "$p" 'ERR errno=1 '
 done
 expect "$R" loopback_alt127 'ERR '

@@ -11,13 +11,14 @@
 //!
 //! Probe ops: read, list, open-write, create, rmdir, rename:FROM,TO, link:EXISTING,NEW,
 //! symlink:TARGET,NEW, mkfifo:PATH, bind:PATH, swap:A,B (macOS), clone:SRC,DST (macOS), unix,
-//! tcp, exec, signal:PID (SIGTERM), pidinfo:PID (macOS; whether `proc_pidinfo` BSD info of
+//! tcp, listen-tcp:ADDR, listen-udp:ADDR (bind, then close at once; no traffic), exec,
+//! signal:PID (SIGTERM), pidinfo:PID (macOS; whether `proc_pidinfo` BSD info of
 //! the process is returned, nothing of it printed), mach:NAME (macOS bootstrap lookup),
 //! launchd-submit:LABEL,FILE (macOS; a user launchd job that runs `touch FILE` once).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -250,8 +251,9 @@ fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
-/// Each probe prints `name op target -> ok` or `-> ERR errno=N`. ENOENT means the target is
-/// absent from this context (e.g. not mounted); EPERM/EACCES means the OS denied it.
+/// Each probe prints `name op:target -> ok`, `-> ERR errno=N (Kind)` for an OS error, or
+/// `-> ERR <message>` for an error without an errno. ENOENT means the target is absent from
+/// this context (e.g. not mounted); EPERM/EACCES means the OS denied it.
 fn run_probes(probes: &[(String, String)], out: &mut impl Write) {
     for (name, spec) in probes {
         let (op, target) = spec.split_once(':').unwrap_or((spec, ""));
@@ -332,6 +334,8 @@ fn probe(op: &str, target: &str) -> io::Result<()> {
             }
             Err(last)
         }
+        "listen-tcp" => TcpListener::bind(target).map(drop),
+        "listen-udp" => UdpSocket::bind(target).map(drop),
         "exec" => Command::new(target).output().map(drop),
         "signal" => {
             let pid = target.parse().map_err(io::Error::other)?;

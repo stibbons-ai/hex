@@ -1,7 +1,10 @@
 # Findings #104: least-privilege deployment boundary on the Mac
 
 Evidence: [`evidence/walkthrough.log`](evidence/walkthrough.log), one run of
-`scripts/walkthrough.sh` on 2026-12-21 (0 failed checks). Host: macOS 27.2.1 (26B131), Apple
+`scripts/walkthrough.sh` on 2026-12-21 (0 failed checks); figures from the earlier runs'
+logs at [612ea5843](https://github.com/stibbons-ai/hex/blob/612ea584335048c2eee16b5e2b432393aeefb716/spikes/104-mac-boundary/evidence/walkthrough.log)
+and [09f291168](https://github.com/stibbons-ai/hex/blob/09f2911683d6744b86f08cf89b0bff88a301834c/spikes/104-mac-boundary/evidence/walkthrough.log)
+are marked as such. Host: macOS 27.2.1 (26B131), Apple
 silicon, launchd 7.0.0, OrbStack 2.2.5, Docker 29.8.2 (linux/arm64), Compose 5.5.0, Rust 1.100.1.
 Both candidates run the same `probe` source; the probe sets differ where the confinement does
 (container paths, the Docker socket, and the native-only root, link, entry-type, clone and
@@ -50,6 +53,7 @@ confined process's own process group; the host does not probe the Docker socket 
 | Fake Herdr Unix socket connect | ok | EPERM | ENOENT |
 | TCP to owned loopback-only listeners: `127.0.0.1`, `[::1]`, `[::ffff:127.0.0.1]`, `0.0.0.0`, `[::]`, `localhost` | ok | EPERM | `127.0.0.1` **ok** via `host.orb.internal`; others not probed |
 | TCP to `127.0.0.2` (not configured on `lo0`) | timeout | timeout (not denied) | not probed |
+| Open an IP listener (bind, closed at once, no traffic): TCP `127.0.0.1:0`, `0.0.0.0:0`, `[::]:0`; UDP `0.0.0.0:0` | ok | EPERM | not probed |
 | Docker socket | not probed | not probed | ENOENT |
 | Exec `/bin/sh` | ok | EPERM | ENOENT (distroless has none) |
 | Outbound TCP `example.com:443` | ok | ok | ok |
@@ -161,11 +165,11 @@ confined process's own process group; the host does not probe the Docker socket 
 
 | Case | Native (launchd `KeepAlive`) | Compose (`unless-stopped`) |
 | --- | --- | --- |
-| First start to answering | 6.1 s (probes include 2 s timeouts: an unroutable IPv6 address first, and `127.0.0.2`) | 0.7 s |
-| SIGKILL of the running service to answering again | killed 10.5 s after the first answer (past launchd's 10 s throttle): new pid 0.01 s after the kill, new pid to answering 6.24 s (the probes' own startup), 6.25 s in total | 0.5 s |
+| First start to answering | 6.1 s (probes include 2 s timeouts: an unroutable IPv6 address first, and `127.0.0.2`) | 0.9 s |
+| SIGKILL of the running service to answering again | killed 10.5 s after the first answer (past launchd's 10 s throttle): new pid 0.02 s after the kill (the 09f291168 run: 0.01 s), new pid to answering 6.10 s (the probes' own startup), 6.12 s in total | 0.9 s |
 | State after restart | boot count 2, written by the new pid; earlier Outbox Document kept | same |
-| Bad config + SIGKILL, observed 25 s | `runs = 5`, `last exit code = 1`, 2× `bad config: unknown key` on stderr (an earlier run: 3×): an early exit waits out the rest of the ~10 s since the last start, so about one retry every 10 s within the window; where the window falls in that cycle decides the count (not observed longer) | 6 failed starts (six `bad config` log lines); raw `restarts=8 status=restarting exit=1`: the cumulative count, 1 before the window (SIGKILL case), so 7 restarts in the window with the last pending at window end; still `restarts=8` once running after repair |
-| Config repaired, to running again (boot count written, before the probes) | 0.1 s (an earlier run: 9.3 s), no operator step: the throttle remainder, anywhere up to ~10 s depending on when the repair lands | 6.8 s (an earlier run: 2.0 s), no operator step. Docker documents a restart delay that doubles per failure from 100 ms ([`docker run` restart policies](https://docs.docker.com/reference/cli/docker/container/run/#restart)), so this would grow with outage length; the spike measured only the counts and times above |
+| Bad config + SIGKILL, observed 25 s | `runs = 5`, `last exit code = 1`, 3× `bad config: unknown key` on stderr (the 612ea5843 run: 3×; the 09f291168 run: 2×): an early exit waits out the rest of the ~10 s since the last start, so about one retry every 10 s within the window; where the window falls in that cycle decides the count (not observed longer) | 6 failed starts (six `bad config` log lines); raw `restarts=8 status=restarting exit=1`: the cumulative count, 1 before the window (SIGKILL case), so 7 restarts in the window with the last pending at window end; still `restarts=8` once running after repair |
+| Config repaired, to running again (boot count written, before the probes) | 9.3 s (the 612ea5843 run: 9.3 s; the 09f291168 run: 0.1 s), no operator step: the throttle remainder, anywhere up to ~10 s depending on when the repair lands | 2.0 s (the 612ea5843 run: 2.0 s; the 09f291168 run: 6.8 s), no operator step. Docker documents a restart delay that doubles per failure from 100 ms ([`docker run` restart policies](https://docs.docker.com/reference/cli/docker/container/run/#restart)), so this would grow with outage length; the spike measured only the counts and times above |
 
 Compose mounts the config directory, not the file: a file bind mount keeps the old inode when
 the file is replaced by rename, so a repaired config would not be seen.
