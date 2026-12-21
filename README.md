@@ -3,7 +3,9 @@
 Daniel's personal agentic assistant (see [GLOSSARY.md](GLOSSARY.md) and [docs/adr](docs/adr)).
 What runs today is [hex-sync](crates/hex-sync/README.md): it moves filed Documents from the
 Outbox into the Archive, one way and additively. The V1 service ([#76](https://github.com/stibbons-ai/hex/issues/76))
-starts and answers local status queries ([Run the service](#run-the-service)); it does no work yet.
+starts, answers local status queries and, when configured, answers Daniel's Slack direct
+messages with a language model ([Run the service](#run-the-service),
+[Slack assistant](#slack-assistant)); it does no bookkeeping work yet.
 
 ## What it does
 
@@ -20,8 +22,8 @@ lowest free `invoice (n).pdf`). Nothing in the Archive is ever deleted or overwr
 - A file is eligible once it was last modified at least `min_age_secs` ago (default 60
   seconds). `*.partial` files and symlinks are skipped.
 
-Mail intake, Filing, Forwarding, Slack and the recovery service are planned in
-[#76](https://github.com/stibbons-ai/hex/issues/76) and not available.
+Mail intake, Filing, Forwarding, Conversation history, tools and the recovery service are
+planned in [#76](https://github.com/stibbons-ai/hex/issues/76) and not available.
 
 ## Setup
 
@@ -66,8 +68,9 @@ cargo run --locked -p hex-cli -- --socket ~/.local/state/hex/hex.sock status   #
 gracefully: it stops accepting, waits for in-flight connections and removes its socket and
 `.bound` marker. The `.lock` file stays; do not remove or replace it while the service is running.
 
-- The service validates settings before listening. `socket` is the only setting, and the file
-  must be no larger than 64 KiB. Diagnostics may name `socket` or a TOML line number but do not
+- The service validates settings before listening. `socket` is required; `[slack]` and
+  `[model]` ([Slack assistant](#slack-assistant)) are optional but go together. The file must
+  be no larger than 64 KiB. Diagnostics may name a setting or a TOML line number but do not
   print values or unknown setting names.
 - Only the account running the service can query it: the socket's directory must be a real
   directory owned by that account with no group or other access, the socket is created mode
@@ -85,6 +88,68 @@ gracefully: it stops accepting, waits for in-flight connections and removes its 
   newline. The service allows 2 seconds to read the request and a separate 2 seconds to send a reply.
 
 Exit codes: `0` stopped by signal (`hex-server`) or running (`hex-cli`), `1` failure, `2` usage.
+
+### Slack assistant
+
+With `[slack]` and `[model]` set, the service also answers direct messages from one allowed
+Slack user: each message gets one final answer from the configured model, posted in that
+message's thread. It connects out to Slack over Socket Mode, so nothing listens on the
+network. Each message is answered on its own: there is no Conversation history, tool, retry
+or deduplication yet ([#97](https://github.com/stibbons-ai/hex/issues/97),
+[#98](https://github.com/stibbons-ai/hex/issues/98)).
+
+1. Create a Slack app in the one workspace hex serves ([Using Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode)),
+   from this manifest:
+
+   ```yaml
+   display_information:
+     name: hex
+   features:
+     bot_user:
+       display_name: hex
+     app_home:
+       messages_tab_enabled: true
+       messages_tab_read_only_enabled: false
+   oauth_config:
+     scopes:
+       bot: [chat:write, im:history]
+   settings:
+     event_subscriptions:
+       bot_events: [message.im]
+     socket_mode_enabled: true
+   ```
+
+2. Install it to the workspace (this gives the bot token, `xoxb-…`) and create an app-level
+   token with the `connections:write` scope (`xapp-…`). Send the app one direct message to
+   find its DM's ID (`D…`).
+3. Fill in `[slack]` and `[model]` from [config/hex.example.toml](config/hex.example.toml), and
+   start the service with its credentials in the environment, never in the settings file:
+
+   ```sh
+   export HEX_SLACK_APP_TOKEN=xapp-…  HEX_SLACK_BOT_TOKEN=xoxb-…  HEX_ANTHROPIC_API_KEY=sk-ant-…
+   cargo run --locked -p hex-server -- --config config/hex.toml
+   ```
+
+- Fail closed: missing or invalid settings or credentials stop the service at startup.
+  `allowed_users` must list exactly one user, and `main_channel` must be a direct message.
+- Only a plain message from that user, in a direct message, in the configured workspace
+  reaches the model. Every other event (other users, channels and group DMs, bots including
+  hex itself, edits, deletions, other workspaces, other event types) is acknowledged and
+  dropped before its text is read; the log names only the reason.
+- The log never holds message text, answers, tokens, the Socket Mode URL or provider error
+  bodies.
+- While answering, the service asks Slack to show "is thinking…" in the thread
+  (`assistant.threads.setStatus`), at most 3 seconds; if Slack refuses or stalls, the answer
+  still follows. A failing model gets a fixed apology in the thread instead of an answer.
+- One model call per message, at most 120 seconds, `max_tokens` output (default 1024); a cut-off
+  answer counts as a failure. Requests are answered one at a time; at most 16 wait, and further
+  ones are dropped (logged). Slack Web API calls are bounded to 10 seconds; a silent Socket Mode
+  connection is pinged after 30 seconds and replaced after 60, reconnecting with backoff up to
+  30 seconds.
+- Messages that arrive while the service is down, and requests still waiting at shutdown,
+  are not answered. A reply whose post timed out may still have been posted.
+- Calls use the system's trusted root certificates, no proxy and no redirects. `api_base`
+  overrides exist for local verification peers and accept plain `http` only to loopback.
 
 ## Development
 
@@ -117,6 +182,11 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
   ```
 
   `cargo test --workspace` builds both binaries for the service walkthrough (`crates/hex-server/tests/walkthrough.rs`).
+  It also runs the assistant walkthrough (`crates/hex-server/tests/assistant.rs`): the service
+  against loopback peers playing Socket Mode, the Slack Web API and the model provider. Denied events
+  have no effect and leak nothing, each allowed message gets one answer in its thread, also with
+  a refused or stalled typing indication and a failing model, and the service reconnects when
+  Slack asks.
   It also runs the kill-and-recover walkthrough (`crates/hex-server/tests/recovery.rs`): its test
   binary runs itself as a verification-only service, composed by `hex_server::run` with the SQLite
   operation ledger, and as a verification-only CLI that sends every start over the control socket.

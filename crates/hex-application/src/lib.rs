@@ -2,8 +2,13 @@
 
 use std::time::Instant;
 
+mod assistant;
 mod operations;
 
+pub use assistant::{
+    AnswerChat, Answered, ChannelError, ChatChannel, ChatRequest, FAILURE_REPLY, LanguageModel,
+    ModelError,
+};
 pub use hex_domain::ServiceStatus;
 pub use operations::{
     Clock, DispatchAborted, DispatchPending, Dispatched, LedgerError, OperationLedger, PendingRun,

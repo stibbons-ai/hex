@@ -1,6 +1,20 @@
 # hex service settings (README "Run the service"). Copy to config/hex.toml, which git ignores,
-# or anywhere outside the repository, and replace the path. No secrets belong in this file yet.
+# or anywhere outside the repository, and replace the path and IDs. No secrets belong in this
+# file: credentials come from the environment (README "Slack assistant").
 
 # Control socket for the local CLI. Absolute path; its directory must already exist, belong to
 # the user running hex-server and have mode 700 (`mkdir -m 700 ~/.local/state/hex`).
 socket = "/Users/you/.local/state/hex/hex.sock"
+
+# Optional: the Slack assistant. Set both [slack] and [model], or neither.
+# Needs HEX_SLACK_APP_TOKEN (xapp-…), HEX_SLACK_BOT_TOKEN (xoxb-…) and HEX_ANTHROPIC_API_KEY.
+
+# [slack]
+# team = "T0123456789"               # the one workspace hex serves
+# allowed_users = ["U0123456789"]    # exactly one user may talk to the assistant
+# main_channel = "D0123456789"       # hex's direct message with that user
+#
+# [model]
+# provider = "anthropic"             # the only provider; never falls back to another
+# name = "claude-sonnet-4-5"         # the model id, used as given
+# max_tokens = 1024                  # optional, 1 to 4096, default 1024

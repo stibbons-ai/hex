@@ -1,20 +1,33 @@
 //! hex service: the composition root. Selects the concrete services, then serves the local
-//! control socket until SIGINT or SIGTERM.
+//! control socket, and the Slack assistant when configured, until SIGINT or SIGTERM.
 
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread;
+use std::time::Duration;
 
-use hex_adapters::config::{self, Settings};
+use hex_adapters::anthropic::Anthropic;
+use hex_adapters::config::{self, AssistantSettings, Settings};
 use hex_adapters::control::Endpoint;
 use hex_adapters::diagnose;
+use hex_adapters::http::Tls;
+use hex_adapters::secret::Secret;
 use hex_adapters::signal::ShutdownSignal;
+use hex_adapters::slack::{SlackSettings, SlackWeb, SocketMode};
 use hex_application::{
-    Clock, DispatchAborted, DispatchPending, Dispatched, OperationLedger, Perform,
-    RegisterOperation, ReportStatus, StartFailed, StartOperation, Started, Unrecorded,
+    AnswerChat, Answered, ChatRequest, Clock, DispatchAborted, DispatchPending, Dispatched,
+    OperationLedger, Perform, RegisterOperation, ReportStatus, StartFailed, StartOperation,
+    Started, Unrecorded,
 };
 use hex_domain::OperationName;
+
+/// Environment variables holding the assistant's credentials.
+const SLACK_APP_TOKEN: &str = "HEX_SLACK_APP_TOKEN";
+const SLACK_BOT_TOKEN: &str = "HEX_SLACK_BOT_TOKEN";
+const ANTHROPIC_API_KEY: &str = "HEX_ANTHROPIC_API_KEY";
+/// Admitted requests waiting for an answer; further ones are dropped until one is answered.
+const QUEUE: usize = 16;
 
 /// Durable operations: started over the control socket and dispatched on a worker thread,
 /// first every run left pending by an earlier process. `Sync` because the control
@@ -34,7 +47,17 @@ pub fn run(config_path: &Path, operations: Option<Operations<'_>>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match serve(&settings, operations) {
+    let assistant = match &settings.assistant {
+        None => None,
+        Some(assistant) => match Assistant::compose(assistant) {
+            Ok(assistant) => Some(assistant),
+            Err(e) => {
+                diagnose!("hex-server: assistant: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    match serve(&settings, assistant.as_ref(), operations) {
         Ok(()) => {
             diagnose!("hex-server: stopped");
             ExitCode::SUCCESS
@@ -43,7 +66,86 @@ pub fn run(config_path: &Path, operations: Option<Operations<'_>>) -> ExitCode {
     }
 }
 
-fn serve(settings: &Settings, operations: Option<Operations<'_>>) -> Result<(), ()> {
+/// The Slack assistant's services, composed before anything is served.
+struct Assistant<'a> {
+    slack_settings: &'a SlackSettings,
+    app: Secret,
+    tls: Option<Tls>,
+    slack: SlackWeb,
+    model: Anthropic,
+}
+
+impl<'a> Assistant<'a> {
+    fn compose(settings: &'a AssistantSettings) -> Result<Self, Box<dyn std::error::Error>> {
+        let app = Secret::from_env(SLACK_APP_TOKEN, "xapp-")?;
+        let bot = Secret::from_env(SLACK_BOT_TOKEN, "xoxb-")?;
+        let key = Secret::from_env(ANTHROPIC_API_KEY, "sk-ant-")?;
+        // Only local verification peers use plain HTTP, so they need no trusted roots.
+        let tls = if settings.slack.api.is_secure() || settings.model.api.is_secure() {
+            Some(Tls::load()?)
+        } else {
+            None
+        };
+        Ok(Self {
+            slack: SlackWeb::new(&settings.slack.api, bot, tls.as_ref()),
+            model: Anthropic::new(&settings.model, key, tls.as_ref()),
+            slack_settings: &settings.slack,
+            app,
+            tls,
+        })
+    }
+
+    /// Receives Slack events on this thread until shutdown, queueing admitted requests.
+    fn receive(&self, queue: SyncSender<ChatRequest>, shutdown: &ShutdownSignal) {
+        let socket_mode = SocketMode {
+            settings: self.slack_settings,
+            app: &self.app,
+            tls: self.tls.as_ref(),
+            shutdown,
+        };
+        diagnose!("hex-server: slack: connecting over Socket Mode");
+        socket_mode.run(&|request| match queue.try_send(request) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                diagnose!("hex-server: assistant: request dropped: {QUEUE} already waiting");
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                diagnose!("hex-server: assistant: request dropped: not answering");
+            }
+        });
+    }
+
+    /// Answers queued requests one at a time until the queue closes or shutdown.
+    fn answer(&self, requests: Receiver<ChatRequest>, shutdown: &ShutdownSignal) {
+        let answer = AnswerChat::new(&self.model, &self.slack);
+        while let Ok(request) = requests.recv() {
+            if shutdown.wait(Duration::ZERO) {
+                break;
+            }
+            report_answer(answer.answer(&request));
+        }
+    }
+}
+
+/// Logs what answering a request did, without its content.
+fn report_answer(answered: Answered) {
+    if let Err(e) = answered.typing {
+        diagnose!("hex-server: assistant: typing indication failed: {e}");
+    }
+    if let Err(e) = answered.answer {
+        diagnose!("hex-server: assistant: no answer, explained in the conversation: {e}");
+    }
+    match answered.reply {
+        Ok(()) => diagnose!("hex-server: assistant: reply posted"),
+        Err(e) => diagnose!("hex-server: assistant: reply not posted: {e}"),
+    }
+}
+
+fn serve(
+    settings: &Settings,
+    assistant: Option<&Assistant<'_>>,
+    operations: Option<Operations<'_>>,
+) -> Result<(), ()> {
     let socket = settings.socket.as_path().display();
     // Before binding, so a signal as soon as the socket exists still shuts down cleanly.
     let shutdown = ShutdownSignal::install()
@@ -52,8 +154,31 @@ fn serve(settings: &Settings, operations: Option<Operations<'_>>) -> Result<(), 
         .map_err(|e| diagnose!("hex-server: control socket {socket}: {e}"))?;
     let status = ReportStatus::start();
     diagnose!("hex-server: serving status on {socket}");
-    let served = match operations {
-        None => endpoint.serve(&status, None, &shutdown),
+    let served = thread::scope(|scope| {
+        if let Some(assistant) = assistant {
+            let (queue, requests) = mpsc::sync_channel(QUEUE);
+            let shutdown = &shutdown;
+            scope.spawn(move || assistant.receive(queue, shutdown));
+            scope.spawn(move || assistant.answer(requests, shutdown));
+        }
+        let served = serve_control(&endpoint, &status, operations, &shutdown);
+        // Also when the control socket failed: the assistant's threads stop on this signal.
+        shutdown.raise();
+        served
+    });
+    drop(endpoint);
+    served.map_err(|e| diagnose!("hex-server: control socket {socket} failed: {e}"))
+}
+
+/// Serves the control socket until shutdown, with the operations worker when composed.
+fn serve_control(
+    endpoint: &Endpoint,
+    status: &ReportStatus,
+    operations: Option<Operations<'_>>,
+    shutdown: &ShutdownSignal,
+) -> std::io::Result<()> {
+    match operations {
+        None => endpoint.serve(status, None, shutdown),
         Some(operations) => thread::scope(|scope| {
             // One pending wake-up suffices: each pass reads every pending run.
             let (wake, woken) = mpsc::sync_channel(1);
@@ -72,11 +197,9 @@ fn serve(settings: &Settings, operations: Option<Operations<'_>>) -> Result<(), 
                 operations: &operations,
                 wake,
             };
-            endpoint.serve(&status, Some(&starts), &shutdown)
+            endpoint.serve(status, Some(&starts), shutdown)
         }),
-    };
-    drop(endpoint);
-    served.map_err(|e| diagnose!("hex-server: control socket {socket} failed: {e}"))
+    }
 }
 
 /// Logs every failure of a dispatch pass once.
