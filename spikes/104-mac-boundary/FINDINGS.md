@@ -6,9 +6,8 @@ logs at [612ea5843](https://github.com/stibbons-ai/hex/blob/612ea584335048c2eee1
 and [09f291168](https://github.com/stibbons-ai/hex/blob/09f2911683d6744b86f08cf89b0bff88a301834c/spikes/104-mac-boundary/evidence/walkthrough.log)
 are marked as such. Host: macOS 27.2.1 (26B131), Apple
 silicon, launchd 7.0.0, OrbStack 2.2.5, Docker 29.8.2 (linux/arm64), Compose 5.5.0, Rust 1.100.1.
-Both candidates run the same `probe` source; the probe sets differ where the confinement does
-(container paths, the Docker socket, and the native-only root, link, entry-type, clone and
-control-route probes). Nearly every probe also runs unconfined on the host as the same user
+Both candidates run the same `probe` source; the table below identifies which candidate ran
+each probe. Nearly every probe also runs unconfined on the host as the same user
 (positive control); every target run there was reachable except `127.0.0.2`, which timed out on
 the host too (not configured). Rows without a host control are marked "not run": the
 control-socket swap, the reads of the link sources and process info of a process in the
@@ -169,7 +168,7 @@ confined process's own process group; the host does not probe the Docker socket 
 | SIGKILL of the running service to answering again | killed 10.5 s after the first answer (past launchd's 10 s throttle): new pid 0.02 s after the kill (the 09f291168 run: 0.01 s), new pid to answering 6.10 s (the probes' own startup), 6.12 s in total | 0.9 s |
 | State after restart | boot count 2, written by the new pid; earlier Outbox Document kept | same |
 | Bad config + SIGKILL, observed 25 s | `runs = 5`, `last exit code = 1`, 3× `bad config: unknown key` on stderr (the 612ea5843 run: 3×; the 09f291168 run: 2×): an early exit waits out the rest of the ~10 s since the last start, so about one retry every 10 s within the window; where the window falls in that cycle decides the count (not observed longer) | 6 failed starts (six `bad config` log lines); raw `restarts=8 status=restarting exit=1`: the cumulative count, 1 before the window (SIGKILL case), so 7 restarts in the window with the last pending at window end; still `restarts=8` once running after repair |
-| Config repaired, to running again (boot count written, before the probes) | 9.3 s (the 612ea5843 run: 9.3 s; the 09f291168 run: 0.1 s), no operator step: the throttle remainder, anywhere up to ~10 s depending on when the repair lands | 2.0 s (the 612ea5843 run: 2.0 s; the 09f291168 run: 6.8 s), no operator step. Docker documents a restart delay that doubles per failure from 100 ms ([`docker run` restart policies](https://docs.docker.com/reference/cli/docker/container/run/#restart)), so this would grow with outage length; the spike measured only the counts and times above |
+| Config repaired, to running again (boot count written, before the probes) | 9.3 s (the 612ea5843 log: 9.3 s; the 09f291168 log: 0.1 s, with a start already under way at window end); no operator step after repair | 2.0 s (the 612ea5843 log: 2.0 s; the 09f291168 log: 6.8 s); no operator step after repair. Docker documents a restart delay that doubles per failure from 100 ms ([`docker run` restart policies](https://docs.docker.com/reference/cli/docker/container/run/#restart)); the spike did not measure individual retry delays |
 
 Compose mounts the config directory, not the file: a file bind mount keeps the old inode when
 the file is replaced by rename, so a repaired config would not be seen.

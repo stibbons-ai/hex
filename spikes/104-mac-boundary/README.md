@@ -12,10 +12,10 @@ An experiment: nothing here installs or runs a hex deployment.
 | Path | Role |
 | --- | --- |
 | `src/main.rs` | `probe`, a synthetic workload (std only). `serve` behaves like the service: validates its config (an unknown key fails startup), bumps a persistent boot count in its state, writes one Document into the Outbox through a `.partial` rename, runs its configured access probes, then answers on a control socket that admits only its own uid. `check` runs only the probes. |
-| `native/probe.sb` | The Seatbelt profile: deny by default on top of Apple's `system.sb`; read the program and the config directory; read and write inside state and Outbox but never their root directories; below them only regular files and directories, plus the control socket (and its `.bound` marker) at the `SOCKET` path; no hard link or swap of a file from outside those trees (it needs write access to the source); no `clonefile`; no metadata of other processes (argv stays readable, see FINDINGS); Unix and IP sockets only; bind the control socket in state; outbound TCP except to loopback; name resolution through mDNSResponder. |
+| [`native/probe.sb`](native/probe.sb) | Prototype Seatbelt profile for native supervision. See [FINDINGS](FINDINGS.md#limits-not-shown-by-this-spike) for what it permits, what the walkthrough tested and what remains outside its proof. |
 | `compose/Dockerfile`, `compose/compose.yaml` | The same probe source for linux/arm64 on distroless (nonroot), digests pinned; `read_only`, `cap_drop: [ALL]`, `no-new-privileges`, `init`, `restart: unless-stopped`; config mounted read-only, state and Outbox read-write. |
 | `scripts/walkthrough.sh` | The runnable comparison. Writes its observations to `evidence/walkthrough.log` (home folder shown as `~`). |
-| `scripts/listener.py` | Harmless stand-ins: a Unix socket playing Herdr and a TCP listener on 127.0.0.1 playing any loopback-only host service. They count connections and read nothing. |
+| `scripts/listener.py` | Harmless stand-ins: a Unix socket playing Herdr and TCP listeners on `127.0.0.1` and `::1` playing loopback-only host services. They count connections and read nothing. |
 
 ## Run
 
@@ -23,7 +23,7 @@ Requires macOS on Apple silicon, Rust 1.100.1, Python 3, and OrbStack running (D
 Compose 5 were used). From the repository root:
 
 ```sh
-spikes/104-mac-boundary/scripts/walkthrough.sh   # about 2 minutes; exit code = failed checks
+spikes/104-mac-boundary/scripts/walkthrough.sh   # about 2 minutes; exit 0 on success
 (cd spikes/104-mac-boundary && cargo test --locked --offline)   # socket-client regression tests
 ```
 
