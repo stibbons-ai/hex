@@ -8,7 +8,10 @@ use hex_application::{
     Clock, DispatchPending, LedgerError, OperationLedger, PendingRun, Perform, PerformFailed,
     RegisterOperation, Registration, StartOperation,
 };
-use hex_domain::{OccurredAt, OperationId, OperationName, OperationState, RunId};
+use hex_domain::{
+    EventId, OccurredAt, OperationId, OperationName, OperationRetried, OperationState,
+    OperationSucceeded, RunId,
+};
 use rusqlite::Connection;
 use tempfile::TempDir;
 
@@ -171,38 +174,155 @@ fn accepted_work_survives_reopen_and_repeated_starts_never_repeat_success() {
     assert_eq!(kinds, ["accepted", "succeeded"]);
 }
 
+fn succeeded(operation: OperationId, run: RunId) -> OperationSucceeded {
+    OperationSucceeded {
+        id: EventId::generate(),
+        operation,
+        run,
+        at: FixedClock.now(),
+    }
+}
+
+fn retried(id: EventId, operation: OperationId, failed: RunId) -> OperationRetried {
+    OperationRetried {
+        id,
+        operation,
+        failed,
+        run: RunId::generate(),
+        at: FixedClock.now(),
+    }
+}
+
+/// `(kind, run, failed_run)` of each event of `operation`, oldest first.
+fn events(state: &State, operation: OperationId) -> Vec<(String, Vec<u8>, Option<Vec<u8>>)> {
+    state
+        .raw()
+        .prepare(
+            "SELECT kind, run, failed_run FROM operation_events WHERE operation = ?1
+             ORDER BY rowid",
+        )
+        .unwrap()
+        .query_map([operation.to_bytes()], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
 #[test]
-fn a_failed_effect_stays_pending_and_only_its_run_is_dispatched_again() {
+fn a_failed_run_is_replaced_by_a_fresh_attempt_at_the_same_operation() {
     let state = State::new();
     let ledger = state.open();
-    let alpha = accepted_run(start(&ledger, "alpha").1);
+    let (operation, registration) = start(&ledger, "alpha");
+    let failed = accepted_run(registration);
     let bravo = accepted_run(start(&ledger, "bravo").1);
     let effects = Effects {
         failures: RefCell::new(1),
         ..Effects::default()
     };
-    let dispatch = DispatchPending::new(&ledger, &effects, &FixedClock);
 
-    let first = dispatch.dispatch().unwrap();
+    let first = DispatchPending::new(&ledger, &effects, &FixedClock)
+        .dispatch()
+        .unwrap();
     assert_eq!(
         first.failed.iter().map(|(run, _)| *run).collect::<Vec<_>>(),
-        [alpha]
+        [failed]
     );
     assert_eq!(first.succeeded, [bravo]);
-    let second = dispatch.dispatch().unwrap();
-    assert!(second.failed.is_empty());
-    assert_eq!(second.succeeded, [alpha]);
-    let runs: Vec<RunId> = effects.done.borrow().iter().map(|p| p.run).collect();
-    assert_eq!(runs, [bravo, alpha]);
+    drop(ledger);
+
+    // Durable: after reopening, alpha is pending under a new run; the failed one is gone.
+    let ledger = state.open();
+    let [pending] = &ledger.pending().unwrap()[..] else {
+        panic!("not exactly alpha pending");
+    };
+    assert_eq!(
+        (pending.operation, &pending.name),
+        (operation, &name("alpha"))
+    );
+    let attempt = pending.run;
+    assert_ne!(attempt, failed);
     assert!(matches!(
-        ledger.record_success(&hex_domain::OperationSucceeded {
-            id: hex_domain::EventId::generate(),
-            operation: OperationId::derive(&name("alpha")),
-            run: alpha,
-            at: FixedClock.now(),
-        }),
+        ledger.record_success(&succeeded(operation, failed)),
         Err(LedgerError::NotPending)
     ));
+    assert!(matches!(
+        ledger.retry(&retried(EventId::generate(), operation, failed)),
+        Err(LedgerError::NotPending)
+    ));
+    assert_eq!(
+        start(&ledger, "alpha").1,
+        Registration::Existing {
+            run: attempt,
+            state: OperationState::Pending
+        }
+    );
+
+    let second = DispatchPending::new(&ledger, &effects, &FixedClock)
+        .dispatch()
+        .unwrap();
+    assert!(second.failed.is_empty());
+    assert_eq!(second.succeeded, [attempt]);
+    let runs: Vec<RunId> = effects.done.borrow().iter().map(|p| p.run).collect();
+    assert_eq!(runs, [bravo, attempt]);
+    assert_eq!(
+        start(&ledger, "alpha").1,
+        Registration::Existing {
+            run: attempt,
+            state: OperationState::Succeeded
+        }
+    );
+    // A succeeded operation is neither dispatched nor retried again.
+    assert!(matches!(
+        ledger.retry(&retried(EventId::generate(), operation, attempt)),
+        Err(LedgerError::NotPending)
+    ));
+    let third = DispatchPending::new(&ledger, &effects, &FixedClock)
+        .dispatch()
+        .unwrap();
+    assert!(third.succeeded.is_empty() && third.failed.is_empty());
+    assert_eq!(effects.done.borrow().len(), 2);
+    drop(ledger);
+
+    let (failed, attempt) = (failed.to_bytes().to_vec(), attempt.to_bytes().to_vec());
+    assert_eq!(
+        events(&state, operation),
+        [
+            ("accepted".into(), failed.clone(), None),
+            ("retried".into(), attempt.clone(), Some(failed)),
+            ("succeeded".into(), attempt, None),
+        ]
+    );
+}
+
+#[test]
+fn a_retry_that_cannot_record_its_event_changes_nothing() {
+    let state = State::new();
+    let ledger = state.open();
+    let (alpha, registration) = start(&ledger, "alpha");
+    let alpha_run = accepted_run(registration);
+    let (bravo, registration) = start(&ledger, "bravo");
+    let bravo_run = accepted_run(registration);
+    let id = EventId::generate();
+    ledger.retry(&retried(id, alpha, alpha_run)).unwrap();
+
+    // The event id is taken, so the event insert fails after the run was replaced.
+    assert!(matches!(
+        ledger.retry(&retried(id, bravo, bravo_run)),
+        Err(LedgerError::Storage {
+            during: "retry the run",
+            ..
+        })
+    ));
+    let bravo_pending = ledger
+        .pending()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.operation == bravo);
+    assert_eq!(bravo_pending.unwrap().run, bravo_run);
+    drop(ledger);
+    assert_eq!(events(&state, bravo).len(), 1, "only bravo's acceptance");
 }
 
 #[test]
@@ -272,6 +392,25 @@ fn invalid_stored_values_are_rejected_on_read() {
         "UPDATE operations SET state = 'done'",
     ] {
         assert!(raw.execute(corrupt, []).is_err(), "{corrupt}");
+    }
+    // A failed run is recorded exactly on `retried` events, as 16 bytes.
+    let operation = OperationId::derive(&name("alpha")).to_bytes();
+    let insert = |kind: &str, failed_run: &str| {
+        raw.execute(
+            &format!(
+                "INSERT INTO operation_events (id, kind, operation, run, failed_run, occurred_at)
+                 VALUES (randomblob(16), '{kind}', ?1, randomblob(16), {failed_run}, 0)"
+            ),
+            [operation],
+        )
+    };
+    insert("retried", "randomblob(16)").unwrap();
+    for (kind, failed_run) in [
+        ("retried", "NULL"),
+        ("accepted", "X'01890a5dac96774bbcceb302099a8057'"),
+        ("retried", "X'00'"),
+    ] {
+        assert!(insert(kind, failed_run).is_err(), "{kind} {failed_run}");
     }
 }
 

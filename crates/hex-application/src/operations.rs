@@ -3,14 +3,15 @@
 //! An operation is accepted only once its pending run is committed, so a crash between
 //! acceptance and dispatch loses nothing: the next dispatch finds the run still pending. A
 //! success is recorded only after the effect, so a crash between the two repeats the effect
-//! (at least once, not exactly once). A repeated start never resets an accepted operation.
+//! (at least once, not exactly once). A failed effect leaves the operation pending under a
+//! fresh run, the next attempt. A repeated start never resets an accepted operation.
 
 use std::error::Error;
 use std::fmt;
 
 use hex_domain::{
-    EventId, OccurredAt, OperationAccepted, OperationId, OperationName, OperationState,
-    OperationSucceeded, RunId,
+    EventId, OccurredAt, OperationAccepted, OperationId, OperationName, OperationRetried,
+    OperationState, OperationSucceeded, RunId,
 };
 
 /// An accepted run whose success is not recorded yet.
@@ -82,6 +83,10 @@ pub trait OperationLedger {
 
     /// Atomically marks the pending run succeeded and appends `succeeded`.
     fn record_success(&self, succeeded: &OperationSucceeded) -> Result<(), LedgerError>;
+
+    /// Atomically replaces the pending `retried.failed` run with `retried.run` and appends
+    /// `retried`; [`LedgerError::NotPending`] if that run is not pending.
+    fn retry(&self, retried: &OperationRetried) -> Result<(), LedgerError>;
 }
 
 /// Performs a run's effect, within its own time bound.
@@ -89,7 +94,7 @@ pub trait Perform {
     fn perform(&self, run: &PendingRun) -> Result<(), PerformFailed>;
 }
 
-/// The effect did not succeed; the run stays pending.
+/// The effect did not succeed; its operation stays pending under a fresh run.
 #[derive(Debug)]
 pub struct PerformFailed(pub Box<dyn Error + Send + Sync>);
 
@@ -151,11 +156,12 @@ impl StartOperation for RegisterOperation<'_> {
 #[derive(Debug, Default)]
 pub struct Dispatched {
     pub succeeded: Vec<RunId>,
-    /// Runs whose effect failed; they stay pending for the next pass.
+    /// Runs whose effect failed. Each operation stays pending under a fresh run, dispatched
+    /// by a later pass: after the next start or restart.
     pub failed: Vec<(RunId, PerformFailed)>,
 }
 
-/// Performs every pending run once and records each success.
+/// Performs every pending run once, records each success and gives each failure a fresh run.
 pub struct DispatchPending<'a> {
     ledger: &'a dyn OperationLedger,
     perform: &'a dyn Perform,
@@ -188,7 +194,16 @@ impl<'a> DispatchPending<'a> {
                     })?;
                     dispatched.succeeded.push(pending.run);
                 }
-                Err(e) => dispatched.failed.push((pending.run, e)),
+                Err(e) => {
+                    self.ledger.retry(&OperationRetried {
+                        id: EventId::generate(),
+                        operation: pending.operation,
+                        failed: pending.run,
+                        run: RunId::generate(),
+                        at: self.clock.now(),
+                    })?;
+                    dispatched.failed.push((pending.run, e));
+                }
             }
         }
         Ok(dispatched)

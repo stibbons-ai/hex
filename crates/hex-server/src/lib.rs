@@ -65,7 +65,7 @@ fn serve(settings: &Settings, operations: Option<Operations<'_>>) -> Result<(), 
                     match dispatch.dispatch() {
                         Ok(done) => {
                             for (run, e) in done.failed {
-                                diagnose!("hex-server: {run} stays pending: {e}");
+                                diagnose!("hex-server: {run} failed, pending under a new run: {e}");
                             }
                         }
                         Err(e) => diagnose!("hex-server: dispatch failed: {e}"),

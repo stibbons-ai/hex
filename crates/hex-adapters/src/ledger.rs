@@ -11,11 +11,11 @@ use std::time::Duration;
 
 use hex_application::{LedgerError, OperationLedger, PendingRun, Registration};
 use hex_domain::{
-    IdError, OccurredAt, OperationAccepted, OperationId, OperationName, OperationState,
-    OperationSucceeded, RunId,
+    EventId, IdError, OccurredAt, OperationAccepted, OperationId, OperationName, OperationRetried,
+    OperationState, OperationSucceeded, RunId,
 };
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, ErrorCode, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 
 /// Schema version in `PRAGMA user_version`; a file with another version is refused.
 const SCHEMA_VERSION: i64 = 1;
@@ -29,10 +29,13 @@ CREATE TABLE operations (
 ) STRICT;
 CREATE TABLE operation_events (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
-    kind TEXT NOT NULL CHECK (kind IN ('accepted', 'succeeded')),
+    kind TEXT NOT NULL CHECK (kind IN ('accepted', 'retried', 'succeeded')),
     operation BLOB NOT NULL REFERENCES operations (id),
     run BLOB NOT NULL CHECK (length(run) = 16),
-    occurred_at INTEGER NOT NULL CHECK (occurred_at >= 0)
+    -- The failed run a `retried` event replaced; absent for every other kind.
+    failed_run BLOB CHECK (length(failed_run) = 16),
+    occurred_at INTEGER NOT NULL CHECK (occurred_at >= 0),
+    CHECK ((kind = 'retried') = (failed_run IS NOT NULL))
 ) STRICT;
 CREATE TRIGGER operation_events_never_change BEFORE UPDATE ON operation_events
 BEGIN SELECT RAISE(ABORT, 'operation events are immutable'); END;
@@ -135,6 +138,29 @@ fn text<'a>(value: ValueRef<'a>, what: &'static str) -> Result<&'a str, LedgerEr
     value.as_str().map_err(|_| LedgerError::Corrupt(what))
 }
 
+/// Appends one immutable event within `tx`.
+fn append_event(
+    tx: &Transaction<'_>,
+    during: &'static str,
+    kind: &str,
+    (id, operation, run, failed_run, at): (EventId, OperationId, RunId, Option<RunId>, OccurredAt),
+) -> Result<(), LedgerError> {
+    tx.execute(
+        "INSERT INTO operation_events (id, kind, operation, run, failed_run, occurred_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        (
+            id.to_bytes(),
+            kind,
+            operation.to_bytes(),
+            run.to_bytes(),
+            failed_run.map(RunId::to_bytes),
+            millis(at)?,
+        ),
+    )
+    .map_err(storage(during))?;
+    Ok(())
+}
+
 impl OperationLedger for SqliteLedger {
     fn register(
         &self,
@@ -170,17 +196,13 @@ impl OperationLedger for SqliteLedger {
             ),
         )
         .map_err(storage(during))?;
-        tx.execute(
-            "INSERT INTO operation_events (id, kind, operation, run, occurred_at)
-             VALUES (?1, 'accepted', ?2, ?3, ?4)",
-            (
-                accepted.id.to_bytes(),
-                accepted.operation.to_bytes(),
-                accepted.run.to_bytes(),
-                millis(accepted.at)?,
-            ),
-        )
-        .map_err(storage(during))?;
+        let OperationAccepted {
+            id,
+            operation,
+            run,
+            at,
+        } = *accepted;
+        append_event(&tx, during, "accepted", (id, operation, run, None, at))?;
         tx.commit().map_err(storage(during))?;
         Ok(Registration::Accepted { run: accepted.run })
     }
@@ -227,17 +249,45 @@ impl OperationLedger for SqliteLedger {
         if changed != 1 {
             return Err(LedgerError::NotPending);
         }
-        tx.execute(
-            "INSERT INTO operation_events (id, kind, operation, run, occurred_at)
-             VALUES (?1, 'succeeded', ?2, ?3, ?4)",
-            (
-                succeeded.id.to_bytes(),
-                succeeded.operation.to_bytes(),
-                succeeded.run.to_bytes(),
-                millis(succeeded.at)?,
-            ),
-        )
-        .map_err(storage(during))?;
+        let OperationSucceeded {
+            id,
+            operation,
+            run,
+            at,
+        } = *succeeded;
+        append_event(&tx, during, "succeeded", (id, operation, run, None, at))?;
+        tx.commit().map_err(storage(during))
+    }
+
+    fn retry(&self, retried: &OperationRetried) -> Result<(), LedgerError> {
+        let during = "retry the run";
+        let OperationRetried {
+            id,
+            operation,
+            failed,
+            run,
+            at,
+        } = *retried;
+        let mut connection = self.connection();
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage(during))?;
+        let changed = tx
+            .execute(
+                "UPDATE operations SET run = ?3
+                 WHERE id = ?1 AND run = ?2 AND state = 'pending'",
+                (operation.to_bytes(), failed.to_bytes(), run.to_bytes()),
+            )
+            .map_err(storage(during))?;
+        if changed != 1 {
+            return Err(LedgerError::NotPending);
+        }
+        append_event(
+            &tx,
+            during,
+            "retried",
+            (id, operation, run, Some(failed), at),
+        )?;
         tx.commit().map_err(storage(during))
     }
 }

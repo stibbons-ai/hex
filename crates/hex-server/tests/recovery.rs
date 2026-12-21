@@ -27,7 +27,9 @@ use hex_adapters::ledger::SqliteLedger;
 use hex_application::{
     LedgerError, OperationLedger, PendingRun, Perform, PerformFailed, Registration,
 };
-use hex_domain::{OperationAccepted, OperationId, OperationName, OperationSucceeded, RunId};
+use hex_domain::{
+    OperationAccepted, OperationId, OperationName, OperationRetried, OperationSucceeded, RunId,
+};
 use hex_server::Operations;
 use tempfile::TempDir;
 
@@ -54,6 +56,7 @@ fn main() -> ExitCode {
         Some(CLIENT) => return client(&args[1..]),
         _ => {}
     }
+    a_reply_the_service_sent_before_closing_is_read();
     kill_between_acceptance_and_dispatch_then_recover_only_the_pending_operation();
     println!("recovery walkthrough: ok");
     ExitCode::SUCCESS
@@ -101,8 +104,12 @@ impl OperationLedger for VerificationLedger {
         self.inner.pending()
     }
 
+    fn retry(&self, retried: &OperationRetried) -> Result<(), LedgerError> {
+        self.inner.retry(retried)
+    }
+
     fn record_success(&self, succeeded: &OperationSucceeded) -> Result<(), LedgerError> {
-        // Committed, and the ledger's lock released, before the pause.
+        // Committed, and the ledger's mutex released, before the pause.
         self.inner.record_success(succeeded)?;
         if self.pause == Some(succeeded.operation) {
             let tmp = self.paused.with_extension("tmp");
@@ -207,14 +214,38 @@ fn exchange(socket: &Path, request: &str) -> io::Result<String> {
         .map_err(|_| io::ErrorKind::TimedOut)??;
     stream.set_write_timeout(Some(left()?))?;
     stream.write_all(request.as_bytes())?;
+    read_reply(&mut stream, deadline)
+}
+
+/// Reads the reply line from `stream` by `deadline`, also when the service already closed.
+fn read_reply(stream: &mut UnixStream, deadline: Instant) -> io::Result<String> {
     let mut buf = [0u8; MAX_REPLY];
     let mut len = 0;
+    // As in hex-cli: macOS refuses a read timeout once the service closed, so its buffered
+    // reply is drained non-blocking instead, which cannot outlast the deadline.
+    let mut closed = false;
     loop {
-        stream.set_read_timeout(Some(left()?))?;
+        if !closed {
+            let left = Some(deadline.saturating_duration_since(Instant::now()))
+                .filter(|left| !left.is_zero())
+                .ok_or(io::ErrorKind::TimedOut)?;
+            match stream.set_read_timeout(Some(left)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                    stream.set_nonblocking(true)?;
+                    closed = true;
+                }
+                Err(e) => return Err(e),
+            }
+        }
         match stream.read(&mut buf[len..]) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(n) => len += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            // Not closed after all, and the timeout cannot be set: no complete reply.
+            Err(e) if closed && e.kind() == io::ErrorKind::WouldBlock => {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
             Err(e) => return Err(e),
         }
         if let Some(end) = buf[..len].iter().position(|&b| b == b'\n') {
@@ -425,6 +456,33 @@ fn effect(name: &str, operation: OperationId, run: RunId) -> String {
     format!("{name} {operation} {run}")
 }
 
+/// The service may reply and close before the client re-arms its read timeout.
+fn a_reply_the_service_sent_before_closing_is_read() {
+    let deadline = || Instant::now() + CLIENT_DEADLINE;
+    for reply in ["started accepted a b\n", "status running uptime_secs=0\n"] {
+        let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+        theirs.write_all(reply.as_bytes()).unwrap();
+        drop(theirs);
+        assert_eq!(read_reply(&mut ours, deadline()).unwrap(), reply);
+    }
+    // Closed with only part of a line: no reply, promptly, not a hang until the deadline.
+    let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+    theirs.write_all(b"started").unwrap();
+    drop(theirs);
+    let e = read_reply(&mut ours, deadline()).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
+    // An open, silent service still times out at the deadline.
+    let (mut ours, _theirs) = UnixStream::pair().unwrap();
+    let e = read_reply(&mut ours, Instant::now() + Duration::from_millis(50)).unwrap_err();
+    assert!(
+        matches!(
+            e.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ),
+        "{e:?}"
+    );
+}
+
 fn kill_between_acceptance_and_dispatch_then_recover_only_the_pending_operation() {
     let mut home = Home::new();
     let socket = home.socket();
@@ -508,6 +566,10 @@ fn kill_between_acceptance_and_dispatch_then_recover_only_the_pending_operation(
     let bravo_effect = effect("bravo", bravo, bravo_run);
     let both = [alpha_effect.as_str(), bravo_effect.as_str()];
     wait_until("bravo's recovered effect", || home.effects() == both);
+    // The effect is written before its success is recorded; repeated starts change nothing.
+    wait_until("bravo's recovered success is recorded", || {
+        start(&socket, "bravo").0 != "already-pending"
+    });
     for (name, operation, run) in [("alpha", alpha, alpha_run), ("bravo", bravo, bravo_run)] {
         assert_eq!(
             start(&socket, name),

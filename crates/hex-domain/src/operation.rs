@@ -1,4 +1,4 @@
-//! Operations: durably accepted work that is dispatched until its success is recorded.
+//! Operations: durably accepted work that stays pending until a run's success is recorded.
 
 use std::fmt;
 
@@ -79,6 +79,16 @@ pub enum OperationState {
 pub struct OperationAccepted {
     pub id: EventId,
     pub operation: OperationId,
+    pub run: RunId,
+    pub at: OccurredAt,
+}
+
+/// The `failed` run's effect failed; the operation stays pending under the fresh `run`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OperationRetried {
+    pub id: EventId,
+    pub operation: OperationId,
+    pub failed: RunId,
     pub run: RunId,
     pub at: OccurredAt,
 }
