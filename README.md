@@ -220,12 +220,16 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
   against a controlled IMAP peer over TLS (test certificates in
   `crates/hex-server/tests/fixtures/tls`, valid until 2126) with isolated state. It observes
   placement and flags of read, unread and oversized mail, delivery by IDLE and by polling, a
-  server without `MOVE`, a refused move, an untrusted certificate, a stalled email beside
+  server without `MOVE`, a refused move, an untrusted certificate, a trusted certificate for
+  another name, a stalled email beside
   another and a slow one, an email trickled within one TLS record, mail announced during a
   move or before IDLE starts, an email larger than listed, an oversized literal of another
   email, literals too large only together, a missing or changed UIDVALIDITY, and a
   kill while the peer holds the `MOVE`: the email's bytes and Intake are read back through the
-  intake store, and the restart moves it without fetching it again or adding a second Intake. The Application tests cover a failed commit, which moves nothing.
+  intake store, and the restart moves it without fetching it again or adding a second Intake.
+  A file size limit on the service makes the store fail to write one large email: it stays in
+  INBOX with the store's diagnostic while other mail is accepted and status answers, and a
+  restart without the limit accepts it.
 
   The service walkthrough's distinct-user test needs passwordless `sudo`:
   `cargo build --locked -p hex-cli && cargo test --locked -p hex-server --test walkthrough -- --ignored`.

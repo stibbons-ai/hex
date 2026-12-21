@@ -10,6 +10,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -18,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use hex_adapters::intake::SqliteIntakeStore;
 use hex_domain::{Category, MailSource, Refusal};
+use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -116,7 +118,12 @@ struct Peer {
 
 impl Peer {
     fn start(capabilities: &'static str, inbox: Vec<Message>) -> Self {
-        let certs = CertificateDer::pem_file_iter(fixture("server.pem"))
+        Self::start_as("server.pem", capabilities, inbox)
+    }
+
+    /// Serves `leaf` (with `server.key`) as its certificate.
+    fn start_as(leaf: &str, capabilities: &'static str, inbox: Vec<Message>) -> Self {
+        let certs = CertificateDer::pem_file_iter(fixture(leaf))
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
@@ -578,14 +585,40 @@ impl Home {
     }
 
     fn spawn(&self) -> Running {
-        let child = Command::new(SERVER)
+        Running(Some(self.command().spawn().unwrap()))
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(SERVER);
+        command
             .arg("--config")
             .arg(self.path("hex.toml"))
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        Running(Some(child))
+            .stderr(Stdio::piped());
+        command
+    }
+
+    /// Spawns the service unable to grow any file beyond `bytes`: a write past it fails with
+    /// `EFBIG`, as on a full disk.
+    fn spawn_with_file_limit(&self, bytes: u64) -> Running {
+        let mut command = self.command();
+        // SAFETY: only async-signal-safe calls between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                let limit = libc::rlimit {
+                    rlim_cur: bytes as libc::rlim_t,
+                    rlim_max: bytes as libc::rlim_t,
+                };
+                // Ignored, SIGXFSZ would kill the service instead of failing the write.
+                if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
+                    || libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        Running(Some(command.spawn().unwrap()))
     }
 
     /// Answers a status query over the control socket.
@@ -1231,6 +1264,135 @@ fn an_untrusted_server_certificate_is_refused_before_login() {
     let state = peer.state();
     assert!(state.commands.is_empty(), "{:?}", state.commands);
     assert_eq!(state.inbox().len(), 1);
+}
+
+#[test]
+fn a_trusted_certificate_for_another_name_is_refused_before_login() {
+    // The chain is trusted: valid for its own name under the configured CA.
+    let leaf = CertificateDer::from_pem_file(fixture("other-name.pem")).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_file(fixture("ca.pem")).unwrap())
+        .unwrap();
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier =
+        rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .unwrap();
+    let verify = |name: &'static str| {
+        verifier.verify_server_cert(
+            &leaf,
+            &[],
+            &rustls::pki_types::ServerName::try_from(name).unwrap(),
+            &[],
+            rustls::pki_types::UnixTime::now(),
+        )
+    };
+    verify("mail.example.test").unwrap();
+    assert!(
+        matches!(
+            verify("127.0.0.1"),
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForName
+                    | rustls::CertificateError::NotValidForNameContext { .. }
+            ))
+        ),
+        "{:?}",
+        verify("127.0.0.1")
+    );
+
+    // Served for the configured host 127.0.0.1, it is refused by the running service.
+    let peer = Peer::start_as(
+        "other-name.pem",
+        "IMAP4rev1 MOVE IDLE",
+        vec![message(1, vec![], email("x", 1))],
+    );
+    let home = Home::new(&peer, "");
+    let server = home.spawn();
+    peer.wait_for("a refused handshake", |s| s.tls_failures >= 1);
+    let log = server.stop();
+    assert!(log.contains("mailbox: cannot connect: TLS failed"), "{log}");
+    let state = peer.state();
+    assert_eq!(state.logins, 0);
+    assert!(state.commands.is_empty(), "{:?}", state.commands);
+    assert_eq!(state.inbox(), [message(1, vec![], email("x", 1))]);
+}
+
+#[test]
+fn an_email_the_store_cannot_write_stays_in_inbox_while_other_mail_is_accepted() {
+    // The store's file stays below 256 KiB; the large email cannot fit under that size.
+    const FILE_LIMIT: u64 = 256 * 1024;
+    let large = email("large", 512 * 1024);
+    let small = email("small", 5);
+    let peer = Peer::start(
+        "IMAP4rev1 MOVE IDLE",
+        vec![
+            message(1, vec!["\\Seen"], large.clone()),
+            message(2, vec![], small.clone()),
+        ],
+    );
+    let home = Home::new(&peer, "max_message_bytes = 2097152\n");
+    let server = home.spawn_with_file_limit(FILE_LIMIT);
+    peer.wait_for("the small email", |s| {
+        s.folder(ACCEPTED).len() == 1 && s.idling == 1
+    });
+    assert!(home.status().starts_with("status running"));
+    let log = server.stop();
+    // EFBIG is an I/O error; a write cut short at the limit would read as a full disk.
+    let deferred = "INBOX 3857529045/1 stays in INBOX, retried in 60s or after a restart: \
+                    cannot accept the email: ";
+    assert!(
+        log.contains(&format!("{deferred}I/O error"))
+            || log.contains(&format!("{deferred}disk full")),
+        "{log}"
+    );
+    {
+        let state = peer.state();
+        assert_eq!(state.inbox(), [message(1, vec!["\\Seen"], large.clone())]);
+        assert_eq!(state.folder(ACCEPTED).len(), 1);
+        assert_eq!(state.folder(ACCEPTED)[0].raw, small);
+        assert!(state.folder(FAILED).is_empty());
+        assert!(
+            state
+                .commands
+                .iter()
+                .any(|c| c == "UID FETCH 1 (UID BODY.PEEK[])"),
+            "{:?}",
+            state.commands
+        );
+        assert!(state.violations.is_empty(), "{:?}", state.violations);
+    }
+    {
+        let (store, source) = home.store(&peer);
+        let raws: Vec<_> = store
+            .intakes(&source)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.raw)
+            .collect();
+        assert_eq!(raws, std::slice::from_ref(&small));
+        assert!(store.failures(&source).unwrap().is_empty());
+    }
+
+    // Without the fault, a restart accepts the large email at once.
+    let server = home.spawn();
+    peer.wait_for("the large email", |s| s.folder(ACCEPTED).len() == 2);
+    server.stop();
+    {
+        let state = peer.state();
+        assert!(state.inbox().is_empty());
+        assert_eq!(state.folder(ACCEPTED)[1].raw, large);
+        assert_eq!(state.folder(ACCEPTED)[1].flags, ["\\Seen"]);
+    }
+    let (store, source) = home.store(&peer);
+    let raws: Vec<_> = store
+        .intakes(&source)
+        .unwrap()
+        .into_iter()
+        .map(|i| i.raw)
+        .collect();
+    assert_eq!(raws, [small, large]);
 }
 
 #[test]
