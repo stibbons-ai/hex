@@ -6,8 +6,9 @@ mod operations;
 
 pub use hex_domain::ServiceStatus;
 pub use operations::{
-    Clock, DispatchPending, Dispatched, LedgerError, OperationLedger, PendingRun, Perform,
-    PerformFailed, RegisterOperation, Registration, StartOperation, Started,
+    Clock, DispatchAborted, DispatchPending, Dispatched, LedgerError, OperationLedger, PendingRun,
+    Perform, PerformFailed, RegisterOperation, Registration, StartFailed, StartOperation, Started,
+    StorageCause, Unrecorded,
 };
 
 /// Answers status queries about the running service.

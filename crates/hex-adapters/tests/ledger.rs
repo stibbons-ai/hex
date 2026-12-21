@@ -1,12 +1,15 @@
 //! The operation use cases against the real SQLite ledger in a temporary file.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use hex_adapters::ledger::SqliteLedger;
 use hex_application::{
-    Clock, DispatchPending, LedgerError, OperationLedger, PendingRun, Perform, PerformFailed,
-    RegisterOperation, Registration, StartOperation,
+    Clock, DispatchAborted, DispatchPending, LedgerError, OperationLedger, PendingRun, Perform,
+    PerformFailed, RegisterOperation, Registration, StartFailed, StartOperation, StorageCause,
+    Unrecorded,
 };
 use hex_domain::{
     EventId, OccurredAt, OperationAccepted, OperationId, OperationName, OperationRetried,
@@ -436,7 +439,8 @@ fn corrupted(corrupt: &str) -> (State, SqliteLedger) {
 
 #[test]
 fn invalid_stored_values_are_rejected_on_read() {
-    // A version-4 UUID, a valid UUIDv5 of another name, and a valid run (v7).
+    // A version-4 UUID (as run and as id), a valid UUIDv5 of another name (as id), and a
+    // non-canonical name.
     let v4 = "X'01890a5dac96474bbcceb302099a8057'";
     let bravo = OperationId::derive(&name("bravo")).to_bytes();
     let bravo = format!("X'{}'", bravo.map(|b| format!("{b:02x}")).concat());
@@ -462,10 +466,10 @@ fn invalid_stored_values_are_rejected_on_read() {
     let (_state, ledger) = corrupted(&format!("UPDATE operations SET run = {v4}"));
     assert!(matches!(
         RegisterOperation::new(&ledger, &FixedClock).start(&name("alpha")),
-        Err(LedgerError::Corrupt("run id"))
+        Err(StartFailed::Ledger(LedgerError::Corrupt("run id")))
     ));
 
-    // The schema refuses identities that are not 16-byte BLOBs at all.
+    // The schema refuses identities that are not 16-byte BLOBs, and unknown states, at all.
     let state = State::new();
     start(&state.open(), "alpha");
     let raw = state.raw();
@@ -506,14 +510,304 @@ fn one_process_at_a_time_and_unknown_schemas_are_refused() {
         Err(LedgerError::InUse)
     ));
     drop(held);
-    assert!(SqliteLedger::open(&state.path).is_ok());
+    start(&SqliteLedger::open(&state.path).unwrap(), "alpha");
 
+    // A newer build's file is refused as unsupported, not as damaged, and left as it was.
     state
         .raw()
         .execute_batch("PRAGMA user_version = 2")
         .unwrap();
-    assert!(matches!(
-        SqliteLedger::open(&state.path),
-        Err(LedgerError::Corrupt("schema version"))
-    ));
+    let before = fs::read(&state.path).unwrap();
+    let e = SqliteLedger::open(&state.path).err().unwrap();
+    assert!(
+        matches!(
+            e,
+            LedgerError::UnsupportedSchema {
+                found: 2,
+                expected: 1
+            }
+        ),
+        "{e:?}"
+    );
+    assert_eq!(
+        e.to_string(),
+        "stored schema version 2 is not supported (this build reads 1)"
+    );
+    assert_eq!(fs::read(&state.path).unwrap(), before);
+    let raw = state.raw();
+    let operations: i64 = raw
+        .query_row("SELECT count(*) FROM operations", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(operations, 1);
+}
+
+/// Stands in for raw store text that must never reach an error.
+const MARKER: &str = "raw-store-text-5f1c";
+
+#[test]
+fn storage_failures_name_a_safe_cause_only() {
+    // A schema rule whose refusal quotes the marker.
+    let state = State::new();
+    drop(state.open());
+    state
+        .raw()
+        .execute_batch(&format!(
+            "CREATE TRIGGER refuse BEFORE INSERT ON operations
+             BEGIN SELECT RAISE(ABORT, '{MARKER}'); END;"
+        ))
+        .unwrap();
+    let e = register(&state.open(), EventId::generate(), "alpha").unwrap_err();
+    assert!(
+        matches!(
+            e,
+            LedgerError::Storage {
+                during: "register the operation",
+                cause: StorageCause::Constraint
+            }
+        ),
+        "{e:?}"
+    );
+    assert_eq!(
+        e.to_string(),
+        "cannot register the operation: refused by a schema rule"
+    );
+    assert!(!format!("{e:?}").contains(MARKER));
+
+    // A file the service may not write.
+    let state = State::new();
+    drop(state.open());
+    fs::set_permissions(&state.path, fs::Permissions::from_mode(0o400)).unwrap();
+    let e = register(&state.open(), EventId::generate(), "alpha").unwrap_err();
+    assert!(
+        matches!(
+            e,
+            LedgerError::Storage {
+                during: "register the operation",
+                cause: StorageCause::ReadOnly
+            }
+        ),
+        "{e:?}"
+    );
+
+    // A file that cannot be created.
+    let state = State::new();
+    let e = SqliteLedger::open(&state.path.join("missing/hex.sqlite"))
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            e,
+            LedgerError::Storage {
+                during: "open the state file",
+                cause: StorageCause::CannotOpen
+            }
+        ),
+        "{e:?}"
+    );
+}
+
+/// The real ledger, except that the next success or retry of `fail` is refused once, as a
+/// failed write, before reaching the store.
+struct FailOnce {
+    inner: SqliteLedger,
+    success: Cell<Option<OperationId>>,
+    retry: Cell<Option<OperationId>>,
+}
+
+const WRITE_FAILED: LedgerError = LedgerError::Storage {
+    during: "record the outcome",
+    cause: StorageCause::Io,
+};
+
+impl OperationLedger for FailOnce {
+    fn register(
+        &self,
+        name: &OperationName,
+        accepted: &OperationAccepted,
+    ) -> Result<Registration, LedgerError> {
+        self.inner.register(name, accepted)
+    }
+
+    fn pending(&self) -> Result<Vec<PendingRun>, LedgerError> {
+        self.inner.pending()
+    }
+
+    fn record_success(&self, succeeded: &OperationSucceeded) -> Result<(), LedgerError> {
+        if self.success.get() == Some(succeeded.operation) {
+            self.success.set(None);
+            return Err(WRITE_FAILED);
+        }
+        self.inner.record_success(succeeded)
+    }
+
+    fn retry(&self, retried: &OperationRetried) -> Result<(), LedgerError> {
+        if self.retry.get() == Some(retried.operation) {
+            self.retry.set(None);
+            return Err(WRITE_FAILED);
+        }
+        self.inner.retry(retried)
+    }
+}
+
+/// Fails the first effect of each name in `fail`; records every performed run.
+#[derive(Default)]
+struct Scripted {
+    fail: RefCell<Vec<&'static str>>,
+    performed: RefCell<Vec<(String, RunId)>>,
+}
+
+impl Perform for Scripted {
+    fn perform(&self, run: &PendingRun) -> Result<(), PerformFailed> {
+        self.performed
+            .borrow_mut()
+            .push((run.name.to_string(), run.run));
+        let mut fail = self.fail.borrow_mut();
+        match fail.iter().position(|name| *name == run.name.as_str()) {
+            Some(i) => {
+                fail.remove(i);
+                Err(PerformFailed("peer refused".into()))
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+/// Registers `names` in order on a fresh ledger wrapped in [`FailOnce`].
+fn failing(names: &[&str]) -> (State, FailOnce, Vec<(String, RunId)>) {
+    let state = State::new();
+    let ledger = FailOnce {
+        inner: state.open(),
+        success: Cell::new(None),
+        retry: Cell::new(None),
+    };
+    let runs = names
+        .iter()
+        .map(|text| (text.to_string(), accepted_run(start(&ledger.inner, text).1)))
+        .collect();
+    (state, ledger, runs)
+}
+
+fn pending_runs(ledger: &FailOnce) -> Vec<(String, RunId)> {
+    ledger
+        .pending()
+        .unwrap()
+        .into_iter()
+        .map(|p| (p.name.to_string(), p.run))
+        .collect()
+}
+
+#[test]
+fn an_unrecorded_success_stops_the_pass_and_repeats_under_the_same_run() {
+    let (_state, ledger, runs) = failing(&["alpha", "bravo", "charlie", "delta"]);
+    let [alpha, bravo, charlie, delta] = [0, 1, 2, 3].map(|i| runs[i].1);
+    ledger
+        .success
+        .set(Some(OperationId::derive(&name("charlie"))));
+    let effects = Scripted {
+        fail: RefCell::new(vec!["bravo"]),
+        ..Scripted::default()
+    };
+    let dispatch = DispatchPending::new(&ledger, &effects, &FixedClock);
+
+    // Alpha succeeds, bravo fails and is retried, charlie's success is not recorded: the pass
+    // stops there, reporting all three, and never reaches delta.
+    let Err(DispatchAborted {
+        done,
+        unrecorded: Some(Unrecorded {
+            run,
+            effect: Ok(()),
+        }),
+        cause,
+    }) = dispatch.dispatch()
+    else {
+        panic!("the pass did not stop at charlie");
+    };
+    assert_eq!(run, charlie);
+    assert!(matches!(cause, LedgerError::Storage { .. }), "{cause:?}");
+    assert_eq!(done.succeeded, [alpha]);
+    assert_eq!(
+        done.failed.iter().map(|(run, _)| *run).collect::<Vec<_>>(),
+        [bravo]
+    );
+    let performed: Vec<RunId> = effects.performed.take().into_iter().map(|p| p.1).collect();
+    assert_eq!(performed, [alpha, bravo, charlie]);
+    let pending = pending_runs(&ledger);
+    let bravo_retry = pending[0].1;
+    assert_ne!(bravo_retry, bravo);
+    assert_eq!(
+        pending,
+        [
+            ("bravo".into(), bravo_retry),
+            ("charlie".into(), charlie),
+            ("delta".into(), delta)
+        ]
+    );
+
+    // The next pass performs charlie again under the same run, then the rest, once each.
+    let done = dispatch.dispatch().unwrap();
+    assert_eq!(done.succeeded, [bravo_retry, charlie, delta]);
+    assert!(done.failed.is_empty());
+    let performed: Vec<RunId> = effects.performed.take().into_iter().map(|p| p.1).collect();
+    assert_eq!(performed, [bravo_retry, charlie, delta]);
+    assert!(pending_runs(&ledger).is_empty());
+    let done = dispatch.dispatch().unwrap();
+    assert!(done.succeeded.is_empty() && effects.performed.borrow().is_empty());
+}
+
+#[test]
+fn an_unrecorded_retry_stops_the_pass_and_keeps_the_failed_run_pending() {
+    let (_state, ledger, runs) = failing(&["alpha", "bravo", "charlie", "delta"]);
+    let [alpha, bravo, charlie, delta] = [0, 1, 2, 3].map(|i| runs[i].1);
+    ledger
+        .retry
+        .set(Some(OperationId::derive(&name("charlie"))));
+    let effects = Scripted {
+        fail: RefCell::new(vec!["bravo", "charlie"]),
+        ..Scripted::default()
+    };
+    let dispatch = DispatchPending::new(&ledger, &effects, &FixedClock);
+
+    // Charlie's effect fails and its fresh run is not recorded: the pass stops with both
+    // failures, keeping charlie pending under its failed run, and never reaches delta.
+    let Err(DispatchAborted {
+        done,
+        unrecorded: Some(Unrecorded {
+            run,
+            effect: Err(effect),
+        }),
+        cause,
+    }) = dispatch.dispatch()
+    else {
+        panic!("the pass did not stop at charlie");
+    };
+    assert_eq!(run, charlie);
+    assert_eq!(effect.to_string(), "effect failed: peer refused");
+    assert!(matches!(cause, LedgerError::Storage { .. }), "{cause:?}");
+    assert_eq!(done.succeeded, [alpha]);
+    assert_eq!(
+        done.failed.iter().map(|(run, _)| *run).collect::<Vec<_>>(),
+        [bravo]
+    );
+    let pending = pending_runs(&ledger);
+    let bravo_retry = pending[0].1;
+    assert_ne!(bravo_retry, bravo);
+    assert_eq!(
+        pending,
+        [
+            ("bravo".into(), bravo_retry),
+            ("charlie".into(), charlie),
+            ("delta".into(), delta)
+        ]
+    );
+
+    let done = dispatch.dispatch().unwrap();
+    assert_eq!(done.succeeded, [bravo_retry, charlie, delta]);
+    let performed: Vec<RunId> = effects.performed.take().into_iter().map(|p| p.1).collect();
+    assert_eq!(
+        performed,
+        [alpha, bravo, charlie, bravo_retry, charlie, delta]
+    );
+    assert!(pending_runs(&ledger).is_empty());
+    let done = dispatch.dispatch().unwrap();
+    assert!(done.succeeded.is_empty() && effects.performed.borrow().is_empty());
 }

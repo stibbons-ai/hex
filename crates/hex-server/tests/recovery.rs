@@ -7,7 +7,9 @@
 //! - `--verification-server`: the service composed by `hex_server::run` with the SQLite ledger
 //!   and an effect that appends to a file. Its ledger can pause the worker right after one
 //!   operation's success is recorded, so a later start is accepted (committed) but not
-//!   dispatched when the service is killed, and it fails two fixed names with typed causes.
+//!   dispatched when the service is killed. Fixed names fail: registering [`FAIL_STORAGE`]
+//!   (refused by a real schema rule) and [`FAIL_CORRUPT`], the first effect of
+//!   [`FAIL_EFFECT_ONCE`] and recording the first success of [`UNRECORDED_ONCE`].
 //! - `--verification-client`: a CLI that sends one `start <name>` over the control socket,
 //!   bounded, and reports the reply by output and exit code. Every start goes through it.
 
@@ -18,6 +20,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
@@ -25,7 +28,7 @@ use std::time::{Duration, Instant};
 use hex_adapters::clock::SystemClock;
 use hex_adapters::ledger::SqliteLedger;
 use hex_application::{
-    LedgerError, OperationLedger, PendingRun, Perform, PerformFailed, Registration,
+    LedgerError, OperationLedger, PendingRun, Perform, PerformFailed, Registration, StorageCause,
 };
 use hex_domain::{
     OperationAccepted, OperationId, OperationName, OperationRetried, OperationSucceeded, RunId,
@@ -42,10 +45,14 @@ const CLIENT_DEADLINE: Duration = Duration::from_secs(3);
 const MAX_REPLY: usize = 128;
 /// How long the paused worker waits before it carries on, so an orphaned service ends.
 const PAUSE: Duration = Duration::from_secs(30);
-/// Registering this name fails with a storage cause quoting [`MARKER`].
+/// Registering this name is refused by a schema rule whose message quotes [`MARKER`].
 const FAIL_STORAGE: &str = "fail-storage";
 /// Registering this name fails with a corrupt stored value.
 const FAIL_CORRUPT: &str = "fail-corrupt";
+/// The first effect of this name in a service fails.
+const FAIL_EFFECT_ONCE: &str = "fail-effect-once";
+/// The first success of this name in a service is not recorded: the store reports disk full.
+const UNRECORDED_ONCE: &str = "unrecorded-once";
 /// Stands in for raw store text that must never reach a reply or a diagnostic.
 const MARKER: &str = "raw-store-text-5f1c";
 
@@ -58,17 +65,27 @@ fn main() -> ExitCode {
     }
     a_reply_the_service_sent_before_closing_is_read();
     kill_between_acceptance_and_dispatch_then_recover_only_the_pending_operation();
+    the_worker_logs_failed_outcomes_and_dispatches_them_on_later_starts();
     println!("recovery walkthrough: ok");
     ExitCode::SUCCESS
 }
 
-/// Appends `<name> <operation> <run>` per effect.
-struct EffectsFile(PathBuf);
+/// Appends `<name> <operation> <run>` per effect, except the first of [`FAIL_EFFECT_ONCE`].
+struct EffectsFile {
+    path: PathBuf,
+    failed: AtomicBool,
+}
 
 impl Perform for EffectsFile {
     fn perform(&self, run: &PendingRun) -> Result<(), PerformFailed> {
+        if run.name.as_str() == FAIL_EFFECT_ONCE && !self.failed.swap(true, Ordering::Relaxed) {
+            return Err(PerformFailed("verification effect refused".into()));
+        }
         let append = || {
-            let mut file = OpenOptions::new().create(true).append(true).open(&self.0)?;
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)?;
             file.write_all(format!("{} {} {}\n", run.name, run.operation, run.run).as_bytes())?;
             file.sync_all()
         };
@@ -82,6 +99,7 @@ struct VerificationLedger {
     /// Pause after recording this operation's success, announcing its run in `paused`.
     pause: Option<OperationId>,
     paused: PathBuf,
+    unrecorded: AtomicBool,
 }
 
 impl OperationLedger for VerificationLedger {
@@ -91,10 +109,6 @@ impl OperationLedger for VerificationLedger {
         accepted: &OperationAccepted,
     ) -> Result<Registration, LedgerError> {
         match name.as_str() {
-            FAIL_STORAGE => Err(LedgerError::Storage {
-                during: "register the operation",
-                source: MARKER.into(),
-            }),
             FAIL_CORRUPT => Err(LedgerError::Corrupt("operation state")),
             _ => self.inner.register(name, accepted),
         }
@@ -109,6 +123,15 @@ impl OperationLedger for VerificationLedger {
     }
 
     fn record_success(&self, succeeded: &OperationSucceeded) -> Result<(), LedgerError> {
+        if succeeded.operation
+            == OperationId::derive(&OperationName::parse(UNRECORDED_ONCE).unwrap())
+            && !self.unrecorded.swap(true, Ordering::Relaxed)
+        {
+            return Err(LedgerError::Storage {
+                during: "record the success",
+                cause: StorageCause::Full,
+            });
+        }
         // Committed, and the ledger's mutex released, before the pause.
         self.inner.record_success(succeeded)?;
         if self.pause == Some(succeeded.operation) {
@@ -126,13 +149,23 @@ fn paused(effects: &Path) -> PathBuf {
     effects.with_extension("paused")
 }
 
+/// Opens the ledger at `path` after adding the schema rule refusing [`FAIL_STORAGE`].
+fn open_state(path: &Path) -> Result<SqliteLedger, Box<dyn std::error::Error>> {
+    drop(SqliteLedger::open(path)?);
+    rusqlite::Connection::open(path)?.execute_batch(&format!(
+        "CREATE TRIGGER IF NOT EXISTS verification_refuse BEFORE INSERT ON operations
+         WHEN NEW.name = '{FAIL_STORAGE}' BEGIN SELECT RAISE(ABORT, '{MARKER}'); END;"
+    ))?;
+    Ok(SqliteLedger::open(path)?)
+}
+
 /// `--verification-server <config> <state> <effects> [pause]`
 fn serve(args: &[String]) -> ExitCode {
     let [config, state, effects, pause @ ..] = args else {
         eprintln!("usage: {SERVE} <config> <state> <effects> [pause]");
         return ExitCode::from(2);
     };
-    let inner = match SqliteLedger::open(Path::new(state)) {
+    let inner = match open_state(Path::new(state)) {
         Ok(ledger) => ledger,
         Err(e) => {
             eprintln!("verification server: state: {e}");
@@ -145,12 +178,16 @@ fn serve(args: &[String]) -> ExitCode {
             .first()
             .map(|name| OperationId::derive(&OperationName::parse(name).unwrap())),
         paused: paused(Path::new(effects)),
+        unrecorded: AtomicBool::new(false),
     };
     hex_server::run(
         Path::new(config),
         Some(Operations {
             ledger: &ledger,
-            perform: &EffectsFile(effects.into()),
+            perform: &EffectsFile {
+                path: effects.into(),
+                failed: AtomicBool::new(false),
+            },
             clock: &SystemClock,
         }),
     )
@@ -548,7 +585,7 @@ fn kill_between_acceptance_and_dispatch_then_recover_only_the_pending_operation(
     assert_eq!(
         failures,
         [
-            "hex-server: start failed: cannot register the operation",
+            "hex-server: start failed: cannot register the operation: refused by a schema rule",
             "hex-server: start failed: stored operation state is invalid",
         ]
     );
@@ -609,4 +646,63 @@ fn kill_between_acceptance_and_dispatch_then_recover_only_the_pending_operation(
     service.assert_running();
     assert!(service.stop(libc::SIGTERM).success());
     assert_eq!(home.effects(), both);
+}
+
+fn the_worker_logs_failed_outcomes_and_dispatches_them_on_later_starts() {
+    let mut home = Home::new();
+    let socket = home.socket();
+    let service = home.start(None);
+
+    // The first effect fails: logged, and the operation stays pending under a new run, which
+    // the next start's wake-up dispatches.
+    let (outcome, failing, failed_run) = start(&socket, FAIL_EFFECT_ONCE);
+    assert_eq!(outcome, "accepted");
+    let rotated = format!(
+        "hex-server: {failed_run} failed, pending under a new run: effect failed: verification \
+         effect refused"
+    );
+    wait_until("the failed effect is logged", || {
+        service.output().contains(&rotated)
+    });
+    let (outcome, operation, retry_run) = start(&socket, FAIL_EFFECT_ONCE);
+    assert_eq!((outcome.as_str(), operation), ("already-pending", failing));
+    assert_ne!(retry_run, failed_run);
+    let retried = effect(FAIL_EFFECT_ONCE, failing, retry_run);
+    wait_until("the new run's effect", || {
+        home.effects() == [retried.as_str()]
+    });
+    wait_until("the new run's success is recorded", || {
+        start(&socket, FAIL_EFFECT_ONCE) == ("already-succeeded".into(), failing, retry_run)
+    });
+
+    // The effect succeeds but its success is not recorded: logged, and the same worker performs
+    // it again under the same run on the next start's wake-up.
+    let (outcome, unrecorded, run) = start(&socket, UNRECORDED_ONCE);
+    assert_eq!(outcome, "accepted");
+    let kept = format!(
+        "hex-server: {run} succeeded, but stays pending under the same run: cannot record the \
+         success: disk full"
+    );
+    wait_until("the unrecorded success is logged", || {
+        service.output().contains(&kept)
+    });
+    assert_eq!(
+        start(&socket, UNRECORDED_ONCE),
+        ("already-pending".into(), unrecorded, run)
+    );
+    wait_until("the repeated success is recorded", || {
+        start(&socket, UNRECORDED_ONCE) == ("already-succeeded".into(), unrecorded, run)
+    });
+    let log = service.log.clone();
+    assert!(service.stop(libc::SIGTERM).success());
+    let repeated = effect(UNRECORDED_ONCE, unrecorded, run);
+    assert_eq!(
+        home.effects(),
+        [retried.as_str(), repeated.as_str(), repeated.as_str()]
+    );
+    // Each failure is logged exactly once; no other run was reported.
+    let log = fs::read_to_string(log).unwrap();
+    let runs: Vec<&str> = log.lines().filter(|line| line.contains("run_")).collect();
+    assert_eq!(runs, [rotated.as_str(), kept.as_str()]);
+    assert!(log.ends_with("hex-server: stopped\n"), "{log}");
 }

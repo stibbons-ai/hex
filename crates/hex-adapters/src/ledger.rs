@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use hex_application::{LedgerError, OperationLedger, PendingRun, Registration};
+use hex_application::{LedgerError, OperationLedger, PendingRun, Registration, StorageCause};
 use hex_domain::{
     EventId, IdError, OccurredAt, OperationAccepted, OperationId, OperationName, OperationRetried,
     OperationState, OperationSucceeded, RunId,
@@ -17,7 +17,7 @@ use hex_domain::{
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 
-/// Schema version in `PRAGMA user_version`; a file with another version is refused.
+/// Schema version in `PRAGMA user_version`; a file with another version is refused unchanged.
 const SCHEMA_VERSION: i64 = 1;
 
 const SCHEMA: &str = "
@@ -49,13 +49,23 @@ pub struct SqliteLedger {
     connection: Mutex<Connection>,
 }
 
+/// Classifies a SQLite failure by its result code alone; its message may quote stored data.
 fn storage(during: &'static str) -> impl FnOnce(rusqlite::Error) -> LedgerError {
-    move |e| match e.sqlite_error_code() {
-        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => LedgerError::InUse,
-        _ => LedgerError::Storage {
-            during,
-            source: Box::new(e),
-        },
+    move |e| {
+        let cause = match e.sqlite_error_code() {
+            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => return LedgerError::InUse,
+            Some(ErrorCode::DiskFull) => StorageCause::Full,
+            Some(ErrorCode::ReadOnly) => StorageCause::ReadOnly,
+            Some(ErrorCode::PermissionDenied | ErrorCode::AuthorizationForStatementDenied) => {
+                StorageCause::PermissionDenied
+            }
+            Some(ErrorCode::CannotOpen) => StorageCause::CannotOpen,
+            Some(ErrorCode::SystemIoFailure) => StorageCause::Io,
+            Some(ErrorCode::ConstraintViolation) => StorageCause::Constraint,
+            Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => StorageCause::Damaged,
+            _ => StorageCause::Other,
+        };
+        LedgerError::Storage { during, cause }
     }
 }
 
@@ -93,7 +103,12 @@ impl SqliteLedger {
                     .execute_batch(SCHEMA)
                     .map_err(storage("create the schema"))?,
                 SCHEMA_VERSION => {}
-                _ => return Err(LedgerError::Corrupt("schema version")),
+                found => {
+                    return Err(LedgerError::UnsupportedSchema {
+                        found,
+                        expected: SCHEMA_VERSION,
+                    });
+                }
             }
             tx.commit().map_err(storage("create the schema"))?;
         }
@@ -308,5 +323,36 @@ mod tests {
         };
         assert_eq!(pragma("fullfsync"), 1);
         assert_eq!(pragma("synchronous"), 2, "FULL");
+    }
+
+    #[test]
+    fn a_full_store_is_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = SqliteLedger::open(&dir.path().join("hex.sqlite")).unwrap();
+        // Raised to the current size: the file cannot grow.
+        ledger
+            .connection()
+            .execute_batch("PRAGMA max_page_count = 1")
+            .unwrap();
+        let full = (0..1000).find_map(|i| {
+            let name = OperationName::parse(&format!("op-{i}")).unwrap();
+            let accepted = OperationAccepted {
+                id: EventId::generate(),
+                operation: OperationId::derive(&name),
+                run: RunId::generate(),
+                at: OccurredAt::from_unix_millis(0),
+            };
+            ledger.register(&name, &accepted).err()
+        });
+        assert!(
+            matches!(
+                full,
+                Some(LedgerError::Storage {
+                    during: "register the operation",
+                    cause: StorageCause::Full,
+                })
+            ),
+            "{full:?}"
+        );
     }
 }

@@ -1,7 +1,8 @@
 //! Dependency direction between the workspace crates, read from their manifests: Domain
 //! depends on no workspace crate and only on UUID and serialization support, Application on
-//! Domain alone, Adapters on Application and Domain, and only the Server composes them. The CLI has no dependencies at all, so it cannot reach service
-//! state or the network except through the control socket.
+//! Domain alone, Adapters on Application and Domain, and only the Server composes them. The CLI
+//! has no dependencies at all, runtime or dev, so it cannot reach service state or the network
+//! except through the control socket.
 
 use std::fs;
 use std::path::Path;

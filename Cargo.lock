@@ -307,6 +307,7 @@ dependencies = [
  "hex-application",
  "hex-domain",
  "libc",
+ "rusqlite",
  "tempfile",
  "toml",
 ]

@@ -127,8 +127,10 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
   operations; [#85](https://github.com/stibbons-ai/hex/issues/85) calls for verification only.
 
   In the verification service, a recorded effect failure leaves a fresh attempt pending for
-  the next start request or restart. A crash before recording an outcome can replay the
-  original attempt, including an effect that completed before its success was recorded.
+  the next start request or restart. An outcome that cannot be recorded, or a crash before
+  recording it, leaves the original attempt pending: the next start request or restart replays
+  it, including an effect that completed before its success was recorded. The walkthrough
+  checks both failures over the running worker.
 
   The service walkthrough's distinct-user test needs passwordless `sudo`:
   `cargo build --locked -p hex-cli && cargo test --locked -p hex-server --test walkthrough -- --ignored`.

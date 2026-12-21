@@ -3,7 +3,7 @@
 
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::mpsc::{self, SyncSender};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread;
 
 use hex_adapters::config::{self, Settings};
@@ -11,8 +11,8 @@ use hex_adapters::control::Endpoint;
 use hex_adapters::diagnose;
 use hex_adapters::signal::ShutdownSignal;
 use hex_application::{
-    Clock, DispatchPending, LedgerError, OperationLedger, Perform, RegisterOperation, ReportStatus,
-    StartOperation, Started,
+    Clock, DispatchAborted, DispatchPending, Dispatched, OperationLedger, Perform,
+    RegisterOperation, ReportStatus, StartFailed, StartOperation, Started, Unrecorded,
 };
 use hex_domain::OperationName;
 
@@ -62,14 +62,7 @@ fn serve(settings: &Settings, operations: Option<Operations<'_>>) -> Result<(), 
                     DispatchPending::new(operations.ledger, operations.perform, operations.clock);
                 // Recovery is the first pass; it ends once the last wake handle is gone.
                 loop {
-                    match dispatch.dispatch() {
-                        Ok(done) => {
-                            for (run, e) in done.failed {
-                                diagnose!("hex-server: {run} failed, pending under a new run: {e}");
-                            }
-                        }
-                        Err(e) => diagnose!("hex-server: dispatch failed: {e}"),
-                    }
+                    report(dispatch.dispatch());
                     if woken.recv().is_err() {
                         break;
                     }
@@ -86,6 +79,45 @@ fn serve(settings: &Settings, operations: Option<Operations<'_>>) -> Result<(), 
     served.map_err(|e| diagnose!("hex-server: control socket {socket} failed: {e}"))
 }
 
+/// Logs every failure of a dispatch pass once.
+fn report(pass: Result<Dispatched, DispatchAborted>) {
+    let (done, aborted) = match pass {
+        Ok(done) => (done, None),
+        Err(DispatchAborted {
+            done,
+            unrecorded,
+            cause,
+        }) => (done, Some((unrecorded, cause))),
+    };
+    for (run, e) in done.failed {
+        diagnose!("hex-server: {run} failed, pending under a new run: {e}");
+    }
+    match aborted {
+        None => {}
+        Some((None, cause)) => diagnose!("hex-server: dispatch failed: {cause}"),
+        Some((
+            Some(Unrecorded {
+                run,
+                effect: Ok(()),
+            }),
+            cause,
+        )) => {
+            diagnose!("hex-server: {run} succeeded, but stays pending under the same run: {cause}");
+        }
+        Some((
+            Some(Unrecorded {
+                run,
+                effect: Err(e),
+            }),
+            cause,
+        )) => {
+            diagnose!(
+                "hex-server: {run} failed, and stays pending under the same run: {e}; {cause}"
+            );
+        }
+    }
+}
+
 /// Registers an operation, then wakes the worker to dispatch it.
 struct WakingStart<'a> {
     operations: &'a Operations<'a>,
@@ -93,11 +125,78 @@ struct WakingStart<'a> {
 }
 
 impl StartOperation for WakingStart<'_> {
-    fn start(&self, name: &OperationName) -> Result<Started, LedgerError> {
+    fn start(&self, name: &OperationName) -> Result<Started, StartFailed> {
         let started =
             RegisterOperation::new(self.operations.ledger, self.operations.clock).start(name)?;
-        // Full means a wake-up is already pending.
-        let _ = self.wake.try_send(());
-        Ok(started)
+        match self.wake.try_send(()) {
+            // Full means a wake-up is already pending.
+            Ok(()) | Err(TrySendError::Full(())) => Ok(started),
+            // The worker is gone (it panicked): the start stays accepted, for a restart.
+            Err(TrySendError::Disconnected(())) => Err(StartFailed::NotDispatching {
+                operation: started.operation,
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hex_adapters::clock::SystemClock;
+    use hex_adapters::ledger::SqliteLedger;
+    use hex_application::{PendingRun, PerformFailed};
+    use hex_domain::OperationId;
+
+    use super::*;
+
+    struct Unused;
+
+    impl Perform for Unused {
+        fn perform(&self, _: &PendingRun) -> Result<(), PerformFailed> {
+            unreachable!("no worker runs")
+        }
+    }
+
+    #[test]
+    fn a_start_without_a_worker_is_refused_but_stays_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = SqliteLedger::open(&dir.path().join("hex.sqlite")).unwrap();
+        let operations = Operations {
+            ledger: &ledger,
+            perform: &Unused,
+            clock: &SystemClock,
+        };
+        let (wake, woken) = mpsc::sync_channel(1);
+        let starts = WakingStart {
+            operations: &operations,
+            wake,
+        };
+        let name = |text| OperationName::parse(text).unwrap();
+
+        // The second start finds a wake-up already pending: both are accepted, one wake-up.
+        starts.start(&name("alpha")).unwrap();
+        starts.start(&name("bravo")).unwrap();
+        assert_eq!(woken.try_recv(), Ok(()));
+        assert!(woken.try_recv().is_err());
+
+        drop(woken);
+        let charlie = OperationId::derive(&name("charlie"));
+        match starts.start(&name("charlie")) {
+            Err(e @ StartFailed::NotDispatching { operation }) if operation == charlie => {
+                assert_eq!(
+                    e.to_string(),
+                    format!(
+                        "{charlie} is accepted, but the dispatcher stopped; it runs after a restart"
+                    )
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        let pending: Vec<String> = ledger
+            .pending()
+            .unwrap()
+            .into_iter()
+            .map(|run| run.name.to_string())
+            .collect();
+        assert_eq!(pending, ["alpha", "bravo", "charlie"]);
     }
 }

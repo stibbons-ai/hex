@@ -4,7 +4,9 @@
 //! acceptance and dispatch loses nothing: the next dispatch finds the run still pending. A
 //! success is recorded only after the effect, so a crash between the two repeats the effect
 //! (at least once, not exactly once). A failed effect leaves the operation pending under a
-//! fresh run, the next attempt. A repeated start never resets an accepted operation.
+//! fresh run, the next attempt. A ledger failure stops the pass: the run whose outcome it could
+//! not record stays pending under the same run, and later runs wait for the next pass. A
+//! repeated start never resets an accepted operation.
 
 use std::error::Error;
 use std::fmt;
@@ -38,14 +40,52 @@ pub enum LedgerError {
     InUse,
     /// A stored value is invalid; names the value, never its content.
     Corrupt(&'static str),
-    /// The run is not pending, so its success cannot be recorded.
+    /// The state was written by another schema version, which this build cannot read.
+    UnsupportedSchema { found: i64, expected: i64 },
+    /// The run is not pending, so it can no longer be marked succeeded or retried.
     NotPending,
-    /// The store failed while doing `during`. Display names only `during`: the source may
-    /// quote stored data, so it stays in the error chain for callers that may show it.
+    /// The store failed while doing `during`, for a cause the adapter classified. Neither
+    /// field holds store text, which may quote stored data.
     Storage {
         during: &'static str,
-        source: Box<dyn Error + Send + Sync>,
+        cause: StorageCause,
     },
+}
+
+/// Why the store failed, as classified by its adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageCause {
+    /// The disk, or the store's size limit, is full.
+    Full,
+    /// The store cannot be written.
+    ReadOnly,
+    /// Access was denied.
+    PermissionDenied,
+    /// The store cannot be opened.
+    CannotOpen,
+    /// Reading or writing failed.
+    Io,
+    /// A rule of the stored schema refused the change.
+    Constraint,
+    /// The store's file is damaged or is not a store.
+    Damaged,
+    /// Any other failure.
+    Other,
+}
+
+impl fmt::Display for StorageCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Full => "disk full",
+            Self::ReadOnly => "read-only",
+            Self::PermissionDenied => "permission denied",
+            Self::CannotOpen => "cannot open",
+            Self::Io => "I/O error",
+            Self::Constraint => "refused by a schema rule",
+            Self::Damaged => "damaged",
+            Self::Other => "other failure",
+        })
+    }
 }
 
 impl fmt::Display for LedgerError {
@@ -53,20 +93,17 @@ impl fmt::Display for LedgerError {
         match self {
             Self::InUse => f.write_str("the state is in use by another process"),
             Self::Corrupt(what) => write!(f, "stored {what} is invalid"),
+            Self::UnsupportedSchema { found, expected } => write!(
+                f,
+                "stored schema version {found} is not supported (this build reads {expected})"
+            ),
             Self::NotPending => f.write_str("the run is not pending"),
-            Self::Storage { during, .. } => write!(f, "cannot {during}"),
+            Self::Storage { during, cause } => write!(f, "cannot {during}: {cause}"),
         }
     }
 }
 
-impl Error for LedgerError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Storage { source, .. } => Some(source.as_ref()),
-            _ => None,
-        }
-    }
-}
+impl Error for LedgerError {}
 
 /// Durable current state of operations, with their immutable events.
 pub trait OperationLedger {
@@ -118,10 +155,39 @@ pub struct Started {
     pub registration: Registration,
 }
 
+/// Why a start failed.
+#[derive(Debug)]
+pub enum StartFailed {
+    /// The operation could not be registered.
+    Ledger(LedgerError),
+    /// The operation is durably accepted, but nothing dispatches it until a restart.
+    NotDispatching { operation: OperationId },
+}
+
+impl From<LedgerError> for StartFailed {
+    fn from(e: LedgerError) -> Self {
+        Self::Ledger(e)
+    }
+}
+
+impl fmt::Display for StartFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ledger(e) => e.fmt(f),
+            Self::NotDispatching { operation } => write!(
+                f,
+                "{operation} is accepted, but the dispatcher stopped; it runs after a restart"
+            ),
+        }
+    }
+}
+
+impl Error for StartFailed {}
+
 /// Starts operations by name.
 pub trait StartOperation {
     /// Returns once the operation is durably accepted; dispatch happens later.
-    fn start(&self, name: &OperationName) -> Result<Started, LedgerError>;
+    fn start(&self, name: &OperationName) -> Result<Started, StartFailed>;
 }
 
 /// Registers an operation under its derived identity with a fresh run.
@@ -137,7 +203,7 @@ impl<'a> RegisterOperation<'a> {
 }
 
 impl StartOperation for RegisterOperation<'_> {
-    fn start(&self, name: &OperationName) -> Result<Started, LedgerError> {
+    fn start(&self, name: &OperationName) -> Result<Started, StartFailed> {
         let operation = OperationId::derive(name);
         let accepted = OperationAccepted {
             id: EventId::generate(),
@@ -161,6 +227,26 @@ pub struct Dispatched {
     pub failed: Vec<(RunId, PerformFailed)>,
 }
 
+/// A pass stopped by a ledger failure; the runs after the one it stopped at wait for a later
+/// pass.
+#[derive(Debug)]
+pub struct DispatchAborted {
+    /// What the pass recorded before it stopped.
+    pub done: Dispatched,
+    /// The run whose outcome could not be recorded; `None` if the pending runs could not be
+    /// listed.
+    pub unrecorded: Option<Unrecorded>,
+    pub cause: LedgerError,
+}
+
+/// A performed run whose outcome was not recorded. It stays pending under the same run, so a
+/// later pass performs its effect again.
+#[derive(Debug)]
+pub struct Unrecorded {
+    pub run: RunId,
+    pub effect: Result<(), PerformFailed>,
+}
+
 /// Performs every pending run once, records each success and gives each failure a fresh run.
 pub struct DispatchPending<'a> {
     ledger: &'a dyn OperationLedger,
@@ -181,32 +267,52 @@ impl<'a> DispatchPending<'a> {
         }
     }
 
-    pub fn dispatch(&self) -> Result<Dispatched, LedgerError> {
-        let mut dispatched = Dispatched::default();
-        for pending in self.ledger.pending()? {
-            match self.perform.perform(&pending) {
-                Ok(()) => {
-                    self.ledger.record_success(&OperationSucceeded {
-                        id: EventId::generate(),
-                        operation: pending.operation,
-                        run: pending.run,
-                        at: self.clock.now(),
-                    })?;
-                    dispatched.succeeded.push(pending.run);
-                }
-                Err(e) => {
-                    self.ledger.retry(&OperationRetried {
-                        id: EventId::generate(),
-                        operation: pending.operation,
-                        failed: pending.run,
-                        run: RunId::generate(),
-                        at: self.clock.now(),
-                    })?;
-                    dispatched.failed.push((pending.run, e));
+    /// Stops at the first ledger failure, returning what the pass did until then.
+    pub fn dispatch(&self) -> Result<Dispatched, DispatchAborted> {
+        let mut done = Dispatched::default();
+        let pending = match self.ledger.pending() {
+            Ok(pending) => pending,
+            Err(cause) => {
+                return Err(DispatchAborted {
+                    done,
+                    unrecorded: None,
+                    cause,
+                });
+            }
+        };
+        for pending in pending {
+            let effect = self.perform.perform(&pending);
+            let recorded = match effect {
+                Ok(()) => self.ledger.record_success(&OperationSucceeded {
+                    id: EventId::generate(),
+                    operation: pending.operation,
+                    run: pending.run,
+                    at: self.clock.now(),
+                }),
+                Err(_) => self.ledger.retry(&OperationRetried {
+                    id: EventId::generate(),
+                    operation: pending.operation,
+                    failed: pending.run,
+                    run: RunId::generate(),
+                    at: self.clock.now(),
+                }),
+            };
+            match (recorded, effect) {
+                (Ok(()), Ok(())) => done.succeeded.push(pending.run),
+                (Ok(()), Err(e)) => done.failed.push((pending.run, e)),
+                (Err(cause), effect) => {
+                    return Err(DispatchAborted {
+                        done,
+                        unrecorded: Some(Unrecorded {
+                            run: pending.run,
+                            effect,
+                        }),
+                        cause,
+                    });
                 }
             }
         }
-        Ok(dispatched)
+        Ok(done)
     }
 }
 
@@ -218,10 +324,21 @@ mod tests {
     fn ledger_errors_name_their_cause_without_quoting_the_store() {
         let storage = LedgerError::Storage {
             during: "register the operation",
-            source: "marker-in-raw-cause".into(),
+            cause: StorageCause::Full,
         };
-        assert_eq!(storage.to_string(), "cannot register the operation");
-        assert_eq!(storage.source().unwrap().to_string(), "marker-in-raw-cause");
+        assert_eq!(
+            storage.to_string(),
+            "cannot register the operation: disk full"
+        );
+        assert!(storage.source().is_none());
+        assert_eq!(
+            LedgerError::UnsupportedSchema {
+                found: 2,
+                expected: 1
+            }
+            .to_string(),
+            "stored schema version 2 is not supported (this build reads 1)"
+        );
         assert_eq!(
             LedgerError::Corrupt("operation state").to_string(),
             "stored operation state is invalid"
