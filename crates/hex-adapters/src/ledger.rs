@@ -65,8 +65,10 @@ impl SqliteLedger {
             .busy_timeout(Duration::ZERO)
             .and_then(|()| {
                 connection.execute_batch(
+                    // `fullfsync`: on macOS a plain fsync leaves commits in the drive cache.
                     "PRAGMA locking_mode = EXCLUSIVE;
                      PRAGMA synchronous = FULL;
+                     PRAGMA fullfsync = ON;
                      PRAGMA foreign_keys = ON;",
                 )
             })
@@ -237,5 +239,24 @@ impl OperationLedger for SqliteLedger {
         )
         .map_err(storage(during))?;
         tx.commit().map_err(storage(during))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commits_are_flushed_through_the_drive_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = SqliteLedger::open(&dir.path().join("hex.sqlite")).unwrap();
+        let connection = ledger.connection();
+        let pragma = |name: &str| -> i64 {
+            connection
+                .query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(pragma("fullfsync"), 1);
+        assert_eq!(pragma("synchronous"), 2, "FULL");
     }
 }

@@ -39,7 +39,8 @@ pub enum LedgerError {
     Corrupt(&'static str),
     /// The run is not pending, so its success cannot be recorded.
     NotPending,
-    /// The store failed while doing `during`.
+    /// The store failed while doing `during`. Display names only `during`: the source may
+    /// quote stored data, so it stays in the error chain for callers that may show it.
     Storage {
         during: &'static str,
         source: Box<dyn Error + Send + Sync>,
@@ -52,7 +53,7 @@ impl fmt::Display for LedgerError {
             Self::InUse => f.write_str("the state is in use by another process"),
             Self::Corrupt(what) => write!(f, "stored {what} is invalid"),
             Self::NotPending => f.write_str("the run is not pending"),
-            Self::Storage { during, source } => write!(f, "cannot {during}: {source}"),
+            Self::Storage { during, .. } => write!(f, "cannot {during}"),
         }
     }
 }
@@ -191,5 +192,24 @@ impl<'a> DispatchPending<'a> {
             }
         }
         Ok(dispatched)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ledger_errors_name_their_cause_without_quoting_the_store() {
+        let storage = LedgerError::Storage {
+            during: "register the operation",
+            source: "marker-in-raw-cause".into(),
+        };
+        assert_eq!(storage.to_string(), "cannot register the operation");
+        assert_eq!(storage.source().unwrap().to_string(), "marker-in-raw-cause");
+        assert_eq!(
+            LedgerError::Corrupt("operation state").to_string(),
+            "stored operation state is invalid"
+        );
     }
 }

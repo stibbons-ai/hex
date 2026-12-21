@@ -1,100 +1,234 @@
 //! Kill-and-recover walkthrough over real processes, a real control socket and a real SQLite
 //! file in an isolated temporary directory.
 //!
-//! The production `hex-server` composes no operations, so it cannot start any (see
-//! walkthrough.rs). This test binary composes the same service (`hex_server::run`) with the
-//! SQLite ledger and a verification effect, and runs itself as that service: an effect that
-//! appends to a file, and that can be told to block one operation after acceptance and before
-//! its effect, so the service can be killed exactly there. The test acts as the CLI over the
-//! socket. Verification-only by construction: it exists only in this test target.
+//! The production `hex-server` composes no operations and `hex-cli` has no `start`, so neither
+//! can start any (see walkthrough.rs, cli.rs). This test binary runs itself in two
+//! verification-only roles, existing only in this test target:
+//! - `--verification-server`: the service composed by `hex_server::run` with the SQLite ledger
+//!   and an effect that appends to a file. Its ledger can pause the worker right after one
+//!   operation's success is recorded, so a later start is accepted (committed) but not
+//!   dispatched when the service is killed, and it fails two fixed names with typed causes.
+//! - `--verification-client`: a CLI that sends one `start <name>` over the control socket,
+//!   bounded, and reports the reply by output and exit code. Every start goes through it.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Output, Stdio};
+use std::sync::mpsc;
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 use hex_adapters::clock::SystemClock;
 use hex_adapters::ledger::SqliteLedger;
-use hex_application::{PendingRun, Perform, PerformFailed};
-use hex_domain::{OperationId, RunId};
+use hex_application::{
+    LedgerError, OperationLedger, PendingRun, Perform, PerformFailed, Registration,
+};
+use hex_domain::{OperationAccepted, OperationId, OperationName, OperationSucceeded, RunId};
 use hex_server::Operations;
 use tempfile::TempDir;
 
 const SERVE: &str = "--verification-server";
+const CLIENT: &str = "--verification-client";
 const BOUND: Duration = Duration::from_secs(10);
+/// The client's total time for one start.
+const CLIENT_DEADLINE: Duration = Duration::from_secs(3);
+/// Longest reply the client accepts, newline included.
+const MAX_REPLY: usize = 128;
+/// How long the paused worker waits before it carries on, so an orphaned service ends.
+const PAUSE: Duration = Duration::from_secs(30);
+/// Registering this name fails with a storage cause quoting [`MARKER`].
+const FAIL_STORAGE: &str = "fail-storage";
+/// Registering this name fails with a corrupt stored value.
+const FAIL_CORRUPT: &str = "fail-corrupt";
+/// Stands in for raw store text that must never reach a reply or a diagnostic.
+const MARKER: &str = "raw-store-text-5f1c";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some(SERVE) {
-        return serve(&args[1..]);
+    match args.first().map(String::as_str) {
+        Some(SERVE) => return serve(&args[1..]),
+        Some(CLIENT) => return client(&args[1..]),
+        _ => {}
     }
-    kill_between_acceptance_and_effect_then_recover_only_the_pending_operation();
+    kill_between_acceptance_and_dispatch_then_recover_only_the_pending_operation();
     println!("recovery walkthrough: ok");
     ExitCode::SUCCESS
 }
 
-/// Appends `<name> <operation> <run>` per effect. Blocks the operation named `hold` before
-/// its effect, after announcing it in `<effects>.holding`, until the process is killed.
-struct EffectsFile {
-    path: PathBuf,
-    hold: Option<String>,
-}
+/// Appends `<name> <operation> <run>` per effect.
+struct EffectsFile(PathBuf);
 
 impl Perform for EffectsFile {
     fn perform(&self, run: &PendingRun) -> Result<(), PerformFailed> {
-        if self.hold.as_deref() == Some(run.name.as_str()) {
-            fs::write(holding(&self.path), run.run.to_string())
-                .map_err(|e| PerformFailed(e.into()))?;
-            loop {
-                thread::park();
-            }
-        }
         let append = || {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)?;
-            writeln!(file, "{} {} {}", run.name, run.operation, run.run)?;
+            let mut file = OpenOptions::new().create(true).append(true).open(&self.0)?;
+            file.write_all(format!("{} {} {}\n", run.name, run.operation, run.run).as_bytes())?;
             file.sync_all()
         };
         append().map_err(|e| PerformFailed(e.into()))
     }
 }
 
-fn holding(effects: &Path) -> PathBuf {
-    effects.with_extension("holding")
+/// The SQLite ledger, plus the verification hooks described in the module docs.
+struct VerificationLedger {
+    inner: SqliteLedger,
+    /// Pause after recording this operation's success, announcing its run in `paused`.
+    pause: Option<OperationId>,
+    paused: PathBuf,
 }
 
-/// `--verification-server <config> <state> <effects> [hold]`
+impl OperationLedger for VerificationLedger {
+    fn register(
+        &self,
+        name: &OperationName,
+        accepted: &OperationAccepted,
+    ) -> Result<Registration, LedgerError> {
+        match name.as_str() {
+            FAIL_STORAGE => Err(LedgerError::Storage {
+                during: "register the operation",
+                source: MARKER.into(),
+            }),
+            FAIL_CORRUPT => Err(LedgerError::Corrupt("operation state")),
+            _ => self.inner.register(name, accepted),
+        }
+    }
+
+    fn pending(&self) -> Result<Vec<PendingRun>, LedgerError> {
+        self.inner.pending()
+    }
+
+    fn record_success(&self, succeeded: &OperationSucceeded) -> Result<(), LedgerError> {
+        // Committed, and the ledger's lock released, before the pause.
+        self.inner.record_success(succeeded)?;
+        if self.pause == Some(succeeded.operation) {
+            let tmp = self.paused.with_extension("tmp");
+            fs::write(&tmp, succeeded.run.to_string())
+                .and_then(|()| fs::rename(&tmp, &self.paused))
+                .expect("announce the pause");
+            sleep(PAUSE);
+        }
+        Ok(())
+    }
+}
+
+fn paused(effects: &Path) -> PathBuf {
+    effects.with_extension("paused")
+}
+
+/// `--verification-server <config> <state> <effects> [pause]`
 fn serve(args: &[String]) -> ExitCode {
-    let [config, state, effects, hold @ ..] = args else {
-        eprintln!("usage: {SERVE} <config> <state> <effects> [hold]");
+    let [config, state, effects, pause @ ..] = args else {
+        eprintln!("usage: {SERVE} <config> <state> <effects> [pause]");
         return ExitCode::from(2);
     };
-    let ledger = match SqliteLedger::open(Path::new(state)) {
+    let inner = match SqliteLedger::open(Path::new(state)) {
         Ok(ledger) => ledger,
         Err(e) => {
             eprintln!("verification server: state: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let perform = EffectsFile {
-        path: effects.into(),
-        hold: hold.first().cloned(),
+    let ledger = VerificationLedger {
+        inner,
+        pause: pause
+            .first()
+            .map(|name| OperationId::derive(&OperationName::parse(name).unwrap())),
+        paused: paused(Path::new(effects)),
     };
     hex_server::run(
         Path::new(config),
         Some(Operations {
             ledger: &ledger,
-            perform: &perform,
+            perform: &EffectsFile(effects.into()),
             clock: &SystemClock,
         }),
     )
+}
+
+/// `--verification-client <socket> start <name>`: prints a `started` or `error` reply line and
+/// exits 0 or 1; any other failure is described on stderr, exit 1; usage errors exit 2.
+fn client(args: &[String]) -> ExitCode {
+    let [socket, command, name] = args else {
+        eprintln!("usage: {CLIENT} <socket> start <name>");
+        return ExitCode::from(2);
+    };
+    if command != "start" || name.contains('\n') {
+        eprintln!("usage: {CLIENT} <socket> start <name>");
+        return ExitCode::from(2);
+    }
+    match exchange(Path::new(socket), &format!("start {name}\n")) {
+        Ok(reply) if reply.starts_with("started ") => {
+            print!("{reply}");
+            ExitCode::SUCCESS
+        }
+        Ok(reply) if reply.starts_with("error ") => {
+            print!("{reply}");
+            ExitCode::FAILURE
+        }
+        Ok(_) => {
+            eprintln!("verification client: unexpected reply");
+            ExitCode::FAILURE
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            eprintln!("verification client: hex is not running");
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("verification client: control socket: {}", e.kind());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Sends `request`, returns the reply line, newline included; all within [`CLIENT_DEADLINE`]
+/// and [`MAX_REPLY`] bytes of printable ASCII.
+fn exchange(socket: &Path, request: &str) -> io::Result<String> {
+    let deadline = Instant::now() + CLIENT_DEADLINE;
+    let left = || {
+        Some(deadline.saturating_duration_since(Instant::now()))
+            .filter(|left| !left.is_zero())
+            .ok_or(io::ErrorKind::TimedOut)
+    };
+    // `connect` has no timeout; a thread abandoned at the deadline bounds it, as in hex-cli.
+    let (sender, receiver) = mpsc::channel();
+    let path = socket.to_owned();
+    thread::spawn(move || sender.send(UnixStream::connect(path)));
+    let mut stream = receiver
+        .recv_timeout(left()?)
+        .map_err(|_| io::ErrorKind::TimedOut)??;
+    stream.set_write_timeout(Some(left()?))?;
+    stream.write_all(request.as_bytes())?;
+    let mut buf = [0u8; MAX_REPLY];
+    let mut len = 0;
+    loop {
+        stream.set_read_timeout(Some(left()?))?;
+        match stream.read(&mut buf[len..]) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => len += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+        if let Some(end) = buf[..len].iter().position(|&b| b == b'\n') {
+            let line = &buf[..=end];
+            return line[..end]
+                .iter()
+                .all(|b| (b' '..=b'~').contains(b))
+                .then(|| String::from_utf8_lossy(line).into_owned())
+                .ok_or(io::ErrorKind::InvalidData.into());
+        }
+        if len == MAX_REPLY {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
 }
 
 struct Home {
@@ -130,13 +264,13 @@ impl Home {
     fn effects(&self) -> Vec<String> {
         match fs::read_to_string(self.path("effects.log")) {
             Ok(text) => text.lines().map(str::to_owned).collect(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => panic!("{e}"),
         }
     }
 
     /// Starts the verification service and waits until it answers.
-    fn start(&mut self, hold: Option<&str>) -> Service {
+    fn start(&mut self, pause: Option<&str>) -> Service {
         self.starts += 1;
         let log = self.path(&format!("service-{}.log", self.starts));
         let child = Command::new(std::env::current_exe().unwrap())
@@ -146,7 +280,7 @@ impl Home {
                 self.path("state.sqlite"),
                 self.path("effects.log"),
             ])
-            .args(hold)
+            .args(pause)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(File::create(&log).unwrap())
@@ -165,7 +299,7 @@ impl Home {
     }
 }
 
-/// A running service, killed if the test fails first.
+/// A running child process, killed if the test fails first.
 struct Service {
     child: Option<Child>,
     log: PathBuf,
@@ -196,7 +330,7 @@ impl Service {
         while self.child.as_mut().unwrap().try_wait().unwrap().is_none() {
             assert!(
                 Instant::now() < deadline,
-                "service did not exit: {}",
+                "process did not exit: {}",
                 self.output()
             );
             sleep(Duration::from_millis(10));
@@ -222,24 +356,52 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// One request line, one bounded reply line.
+/// One raw request line, one bounded reply line: for protocol checks other than starts.
 fn request(socket: &Path, line: &str) -> String {
-    let mut stream = UnixStream::connect(socket).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    stream.write_all(format!("{line}\n").as_bytes()).unwrap();
-    let mut reply = String::new();
-    stream.read_to_string(&mut reply).unwrap();
-    reply
+    exchange(socket, &format!("{line}\n")).unwrap()
 }
 
-/// Starts `name`; returns the outcome and the decoded, validated identities.
+/// What one run of the verification client printed and how it exited.
+#[derive(Debug, PartialEq)]
+struct Client {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+/// Runs the verification client with `args`, bounded.
+fn cli(args: &[&str]) -> Client {
+    let child = Command::new(std::env::current_exe().unwrap())
+        .arg(CLIENT)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = Service {
+        child: Some(child),
+        log: PathBuf::new(),
+    }
+    .wait_bounded();
+    Client {
+        code: output.status.code(),
+        stdout: String::from_utf8(output.stdout).unwrap(),
+        stderr: String::from_utf8(output.stderr).unwrap(),
+    }
+}
+
+/// Starts `name` through the client; returns the outcome and the decoded, validated identities.
 fn start(socket: &Path, name: &str) -> (String, OperationId, RunId) {
-    let reply = request(socket, &format!("start {name}"));
-    let fields: Vec<&str> = reply.trim_end_matches('\n').split(' ').collect();
+    let client = cli(&[socket.to_str().unwrap(), "start", name]);
+    assert_eq!(
+        (client.code, client.stderr.as_str()),
+        (Some(0), ""),
+        "{client:?}"
+    );
+    let fields: Vec<&str> = client.stdout.trim_end_matches('\n').split(' ').collect();
     let ["started", outcome, operation, run] = fields[..] else {
-        panic!("unexpected reply to start {name}: {reply:?}");
+        panic!("unexpected reply to start {name}: {client:?}");
     };
     (
         outcome.to_owned(),
@@ -248,32 +410,38 @@ fn start(socket: &Path, name: &str) -> (String, OperationId, RunId) {
     )
 }
 
+/// Starts `name` through the client, expecting the service to refuse with `reply`.
+fn refused(socket: &Path, name: &str, reply: &str) {
+    let client = cli(&[socket.to_str().unwrap(), "start", name]);
+    let want = Client {
+        code: Some(1),
+        stdout: reply.into(),
+        stderr: String::new(),
+    };
+    assert_eq!(client, want, "start {name}");
+}
+
 fn effect(name: &str, operation: OperationId, run: RunId) -> String {
     format!("{name} {operation} {run}")
 }
 
-fn kill_between_acceptance_and_effect_then_recover_only_the_pending_operation() {
+fn kill_between_acceptance_and_dispatch_then_recover_only_the_pending_operation() {
     let mut home = Home::new();
     let socket = home.socket();
+    let paused = paused(&home.path("effects.log"));
 
-    // First life: alpha succeeds; bravo is accepted, then blocks before its effect.
-    let service = home.start(Some("bravo"));
+    // First life: alpha succeeds, then the worker pauses right after recording that, so bravo
+    // is accepted but never dispatched.
+    let service = home.start(Some("alpha"));
     let (outcome, alpha, alpha_run) = start(&socket, "alpha");
     assert_eq!(outcome, "accepted");
     let alpha_effect = effect("alpha", alpha, alpha_run);
-    wait_until("alpha's effect", || {
-        home.effects() == [alpha_effect.as_str()]
-    });
+    wait_until("alpha's success is recorded", || paused.exists());
+    assert_eq!(fs::read_to_string(&paused).unwrap(), alpha_run.to_string());
+    assert_eq!(home.effects(), [alpha_effect.as_str()]);
 
     let (outcome, bravo, bravo_run) = start(&socket, "bravo");
     assert_eq!(outcome, "accepted");
-    wait_until("bravo is held before its effect", || {
-        holding(&home.path("effects.log")).exists()
-    });
-    assert_eq!(
-        fs::read_to_string(holding(&home.path("effects.log"))).unwrap(),
-        bravo_run.to_string()
-    );
     assert_eq!(
         start(&socket, "bravo"),
         ("already-pending".into(), bravo, bravo_run)
@@ -282,26 +450,64 @@ fn kill_between_acceptance_and_effect_then_recover_only_the_pending_operation() 
         start(&socket, "alpha"),
         ("already-succeeded".into(), alpha, alpha_run)
     );
-    assert_eq!(request(&socket, "start Bravo"), "error invalid-name\n");
+
+    // Invalid input: refused by the service, or by the client before it connects.
+    refused(&socket, "Bravo", "error invalid-name\n");
+    for args in [
+        &["start", "bravo"][..],
+        &[socket.to_str().unwrap(), "stop", "bravo"],
+    ] {
+        let client = cli(args);
+        assert_eq!(
+            (client.code, client.stdout.as_str()),
+            (Some(2), ""),
+            "{client:?}"
+        );
+        assert!(client.stderr.starts_with("usage: "), "{client:?}");
+    }
+    // Every failure to start looks the same to the client; the service log tells them apart.
+    refused(&socket, FAIL_STORAGE, "error unavailable\n");
+    refused(&socket, FAIL_CORRUPT, "error unavailable\n");
+    // With starts composed, other requests stay unknown.
+    assert_eq!(request(&socket, "version"), "error unknown-request\n");
+    assert_eq!(request(&socket, "start"), "error unknown-request\n");
     assert_eq!(
         home.effects(),
         [alpha_effect.as_str()],
-        "bravo's effect ran"
+        "bravo was dispatched"
     );
 
-    // Killed after bravo's acceptance committed and before its effect.
+    // Killed after bravo's acceptance committed and before its dispatch.
+    let log = service.log.clone();
     let status = service.stop(libc::SIGKILL);
     assert_eq!(status.signal(), Some(libc::SIGKILL), "{status}");
+    let log = fs::read_to_string(log).unwrap();
+    assert!(!log.contains(MARKER), "{log}");
+    let failures: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("start failed"))
+        .collect();
+    assert_eq!(
+        failures,
+        [
+            "hex-server: start failed: cannot register the operation",
+            "hex-server: start failed: stored operation state is invalid",
+        ]
+    );
+    let dead = cli(&[socket.to_str().unwrap(), "start", "bravo"]);
+    let want = Client {
+        code: Some(1),
+        stdout: String::new(),
+        stderr: "verification client: hex is not running\n".into(),
+    };
+    assert_eq!(dead, want);
 
     // Second life, same state, nothing resubmitted: only bravo is dispatched, under the run it
     // was accepted with; alpha's recorded success is not repeated.
     let service = home.start(None);
     let bravo_effect = effect("bravo", bravo, bravo_run);
-    wait_until("bravo's recovered effect", || home.effects().len() == 2);
-    assert_eq!(
-        home.effects(),
-        [alpha_effect.as_str(), bravo_effect.as_str()]
-    );
+    let both = [alpha_effect.as_str(), bravo_effect.as_str()];
+    wait_until("bravo's recovered effect", || home.effects() == both);
     for (name, operation, run) in [("alpha", alpha, alpha_run), ("bravo", bravo, bravo_run)] {
         assert_eq!(
             start(&socket, name),
@@ -310,10 +516,7 @@ fn kill_between_acceptance_and_effect_then_recover_only_the_pending_operation() 
     }
     // A graceful stop waits for the dispatcher, so every pass the starts woke has finished.
     assert!(service.stop(libc::SIGTERM).success());
-    assert_eq!(
-        home.effects(),
-        [alpha_effect.as_str(), bravo_effect.as_str()]
-    );
+    assert_eq!(home.effects(), both);
 
     // Third life: nothing is pending, so a restart performs nothing. A second service on the
     // same state, even on another socket, is refused instead of dispatching beside it.
@@ -343,8 +546,5 @@ fn kill_between_acceptance_and_effect_then_recover_only_the_pending_operation() 
     );
     service.assert_running();
     assert!(service.stop(libc::SIGTERM).success());
-    assert_eq!(
-        home.effects(),
-        [alpha_effect.as_str(), bravo_effect.as_str()]
-    );
+    assert_eq!(home.effects(), both);
 }
