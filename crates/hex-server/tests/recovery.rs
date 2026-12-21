@@ -7,9 +7,10 @@
 //! - `--verification-server`: the service composed by `hex_server::run` with the SQLite ledger
 //!   and an effect that appends to a file. Its ledger can pause the worker right after one
 //!   operation's success is recorded, so a later start is accepted (committed) but not
-//!   dispatched when the service is killed. Fixed names fail: registering [`FAIL_STORAGE`]
-//!   (refused by a real schema rule) and [`FAIL_CORRUPT`], the first effect of
-//!   [`FAIL_EFFECT_ONCE`] and recording the first success of [`UNRECORDED_ONCE`].
+//!   dispatched when the service is killed, or refuse its first listing of the pending runs
+//!   ([`FAIL_FIRST_LISTING`]). Fixed names fail: registering [`FAIL_STORAGE`] (refused by a
+//!   real schema rule) and [`FAIL_CORRUPT`], the first effect of [`FAIL_EFFECT_ONCE`] and
+//!   recording the first success of [`UNRECORDED_ONCE`].
 //! - `--verification-client`: a CLI that sends one `start <name>` over the control socket,
 //!   bounded, and reports the reply by output and exit code. Every start goes through it.
 
@@ -53,6 +54,9 @@ const FAIL_CORRUPT: &str = "fail-corrupt";
 const FAIL_EFFECT_ONCE: &str = "fail-effect-once";
 /// The first success of this name in a service is not recorded: the store reports disk full.
 const UNRECORDED_ONCE: &str = "unrecorded-once";
+/// Given instead of a pause name, the service's first listing of pending runs, its recovery
+/// pass, finds a corrupt stored value.
+const FAIL_FIRST_LISTING: &str = "fail-first-listing";
 /// Stands in for raw store text that must never reach a reply or a diagnostic.
 const MARKER: &str = "raw-store-text-5f1c";
 
@@ -100,6 +104,8 @@ struct VerificationLedger {
     pause: Option<OperationId>,
     paused: PathBuf,
     unrecorded: AtomicBool,
+    /// Refuse the next listing.
+    fail_listing: AtomicBool,
 }
 
 impl OperationLedger for VerificationLedger {
@@ -115,6 +121,9 @@ impl OperationLedger for VerificationLedger {
     }
 
     fn pending(&self) -> Result<Vec<PendingRun>, LedgerError> {
+        if self.fail_listing.swap(false, Ordering::Relaxed) {
+            return Err(LedgerError::Corrupt("operation state"));
+        }
         self.inner.pending()
     }
 
@@ -159,10 +168,10 @@ fn open_state(path: &Path) -> Result<SqliteLedger, Box<dyn std::error::Error>> {
     Ok(SqliteLedger::open(path)?)
 }
 
-/// `--verification-server <config> <state> <effects> [pause]`
+/// `--verification-server <config> <state> <effects> [pause | fail-first-listing]`
 fn serve(args: &[String]) -> ExitCode {
-    let [config, state, effects, pause @ ..] = args else {
-        eprintln!("usage: {SERVE} <config> <state> <effects> [pause]");
+    let [config, state, effects, hook @ ..] = args else {
+        eprintln!("usage: {SERVE} <config> <state> <effects> [pause | {FAIL_FIRST_LISTING}]");
         return ExitCode::from(2);
     };
     let inner = match open_state(Path::new(state)) {
@@ -172,13 +181,16 @@ fn serve(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let fail_listing = hook.first().map(String::as_str) == Some(FAIL_FIRST_LISTING);
     let ledger = VerificationLedger {
         inner,
-        pause: pause
+        pause: hook
             .first()
+            .filter(|_| !fail_listing)
             .map(|name| OperationId::derive(&OperationName::parse(name).unwrap())),
         paused: paused(Path::new(effects)),
         unrecorded: AtomicBool::new(false),
+        fail_listing: AtomicBool::new(fail_listing),
     };
     hex_server::run(
         Path::new(config),
@@ -337,8 +349,9 @@ impl Home {
         }
     }
 
-    /// Starts the verification service and waits until it answers.
-    fn start(&mut self, pause: Option<&str>) -> Service {
+    /// Starts the verification service with an optional verification hook (a pause name or
+    /// [`FAIL_FIRST_LISTING`]) and waits until it answers.
+    fn start(&mut self, hook: Option<&str>) -> Service {
         self.starts += 1;
         let log = self.path(&format!("service-{}.log", self.starts));
         let child = Command::new(std::env::current_exe().unwrap())
@@ -348,7 +361,7 @@ impl Home {
                 self.path("state.sqlite"),
                 self.path("effects.log"),
             ])
-            .args(pause)
+            .args(hook)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(File::create(&log).unwrap())
@@ -651,7 +664,15 @@ fn kill_between_acceptance_and_dispatch_then_recover_only_the_pending_operation(
 fn the_worker_logs_failed_outcomes_and_dispatches_them_on_later_starts() {
     let mut home = Home::new();
     let socket = home.socket();
-    let service = home.start(None);
+    let service = home.start(Some(FAIL_FIRST_LISTING));
+
+    // The recovery pass cannot list the pending runs: logged with a safe cause, and the worker
+    // waits for a later wake-up. Once logged, no pass runs, so each pass below is woken by the
+    // start before it.
+    let listing = "hex-server: dispatch failed: stored operation state is invalid";
+    wait_until("the failed listing is logged", || {
+        service.output().contains(listing)
+    });
 
     // The first effect fails: logged, and the operation stays pending under a new run, which
     // the next start's wake-up dispatches.
@@ -676,7 +697,8 @@ fn the_worker_logs_failed_outcomes_and_dispatches_them_on_later_starts() {
     });
 
     // The effect succeeds but its success is not recorded: logged, and the same worker performs
-    // it again under the same run on the next start's wake-up.
+    // it again under the same run on a later wake-up. That may be one left over from the starts
+    // above, so the run may already have succeeded again when the next start arrives.
     let (outcome, unrecorded, run) = start(&socket, UNRECORDED_ONCE);
     assert_eq!(outcome, "accepted");
     let kept = format!(
@@ -686,10 +708,12 @@ fn the_worker_logs_failed_outcomes_and_dispatches_them_on_later_starts() {
     wait_until("the unrecorded success is logged", || {
         service.output().contains(&kept)
     });
-    assert_eq!(
-        start(&socket, UNRECORDED_ONCE),
-        ("already-pending".into(), unrecorded, run)
+    let (outcome, operation, same_run) = start(&socket, UNRECORDED_ONCE);
+    assert!(
+        matches!(outcome.as_str(), "already-pending" | "already-succeeded"),
+        "{outcome}"
     );
+    assert_eq!((operation, same_run), (unrecorded, run));
     wait_until("the repeated success is recorded", || {
         start(&socket, UNRECORDED_ONCE) == ("already-succeeded".into(), unrecorded, run)
     });
@@ -704,5 +728,10 @@ fn the_worker_logs_failed_outcomes_and_dispatches_them_on_later_starts() {
     let log = fs::read_to_string(log).unwrap();
     let runs: Vec<&str> = log.lines().filter(|line| line.contains("run_")).collect();
     assert_eq!(runs, [rotated.as_str(), kept.as_str()]);
+    let aborted: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("dispatch failed"))
+        .collect();
+    assert_eq!(aborted, [listing]);
     assert!(log.ends_with("hex-server: stopped\n"), "{log}");
 }

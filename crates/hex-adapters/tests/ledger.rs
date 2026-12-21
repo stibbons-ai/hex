@@ -606,10 +606,11 @@ fn storage_failures_name_a_safe_cause_only() {
     );
 }
 
-/// The real ledger, except that the next success or retry of `fail` is refused once, as a
-/// failed write, before reaching the store.
+/// The real ledger, except that the next listing, or the next success or retry of the set
+/// operation, is refused once, as a failed read or write, before reaching the store.
 struct FailOnce {
     inner: SqliteLedger,
+    pending: Cell<bool>,
     success: Cell<Option<OperationId>>,
     retry: Cell<Option<OperationId>>,
 }
@@ -629,6 +630,9 @@ impl OperationLedger for FailOnce {
     }
 
     fn pending(&self) -> Result<Vec<PendingRun>, LedgerError> {
+        if self.pending.replace(false) {
+            return Err(LedgerError::Corrupt("pending run"));
+        }
         self.inner.pending()
     }
 
@@ -677,6 +681,7 @@ fn failing(names: &[&str]) -> (State, FailOnce, Vec<(String, RunId)>) {
     let state = State::new();
     let ledger = FailOnce {
         inner: state.open(),
+        pending: Cell::new(false),
         success: Cell::new(None),
         retry: Cell::new(None),
     };
