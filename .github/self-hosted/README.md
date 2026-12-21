@@ -19,11 +19,19 @@ The switches are independent. An enabled platform runs **instead of** its hosted
 | Fork pull request, any switch | hosted `check (ubuntu-latest)`, `msrv` | hosted `check (macos-latest)` |
 | Same-repository PR into `main` or push to `main`, switch off | hosted | hosted |
 | Same-repository PR into `main` or push to `main`, switch on | self-hosted `linux` | self-hosted `macos` |
+| Every event above, either switch setting | hosted `accounts (ubuntu-latest)`, `licences` | hosted `accounts (macos-latest)` |
+
+For a same-repository PR, `pull_request_target` runs the workflow from `main` against the
+approved PR commit. A change to the self-hosted check commands takes effect on a `main`
+push after merge; a green trusted PR run does not prove that the new commands ran.
 
 Skipped hosted jobs report their required check names as successful. The self-hosted check
 names (`gate`, `linux`, `macos`, `stale`) must therefore be required too; skipped, they pass.
-`linux` runs `cargo fmt --check`, clippy and tests on stable, then `cargo test --locked` on
-Rust 1.100.1, for `crates/hex-sync`. `macos` runs the same stable commands; MSRV stays on Linux.
+`linux` runs `cargo fmt --all --check`, clippy and tests on stable, then `cargo test --workspace
+--locked` on Rust 1.100.1, for the whole Rust workspace. `macos` runs the same stable commands;
+MSRV stays on Linux. The runner images need neither passwordless `sudo` nor Node: the
+walkthrough's distinct-user test (`accounts (ubuntu-latest)`, `accounts (macos-latest)`) and the
+licence gate (`licences`) always run hosted, for every event and switch, and must be required.
 
 ## Trust rule
 
@@ -71,9 +79,12 @@ rely on TLS and rustup manifest hashes, not an independent signature check.
    repositories and public jobs, and make each runner controller provision for this workflow's
    `push` and `pull_request_target` runs of its job (`linux` or `macos`).
 3. Add `gate`, `linux`, `macos` and `stale` to the `main` ruleset's required checks, keeping
-   `check (ubuntu-latest)`, `check (macos-latest)` and `msrv`, and require branches to be up
+   `check (ubuntu-latest)`, `check (macos-latest)`, `msrv`, `accounts (ubuntu-latest)`,
+   `accounts (macos-latest)` and `licences`, and require branches to be up
    to date before merging: self-hosted jobs build the PR head, not GitHub's merge commit.
-   Confirm on a PR with both switches off that all seven report success. Never set a switch
+   For an existing runner setup, add the two `accounts` checks and `licences` at merge
+   ([#84 rollout](https://github.com/stibbons-ai/hex/issues/84#issuecomment-7905190317)).
+   Confirm on a PR with both switches off that all ten report success. Never set a switch
    before both: with only the hosted checks required, a self-hosted run that never starts
    leaves every required check green.
 4. Verify the group restriction and disposable VM policy before setting one switch to `true`.

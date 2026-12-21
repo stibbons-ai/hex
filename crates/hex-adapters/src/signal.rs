@@ -1,0 +1,72 @@
+//! SIGINT and SIGTERM as a readable descriptor (self-pipe), for graceful shutdown.
+
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicI32, Ordering};
+
+/// Write end of the installed pipe, or -1. The handler may only use async-signal-safe calls.
+static WAKE: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    let fd = WAKE.load(Ordering::Relaxed);
+    if fd >= 0 {
+        // A full pipe already holds a pending wake-up, so a failed write loses nothing.
+        // SAFETY: `fd` is the open, non-blocking write end; `write` is async-signal-safe.
+        unsafe { libc::write(fd, [1u8].as_ptr().cast(), 1) };
+    }
+}
+
+/// Becomes readable once SIGINT or SIGTERM arrives. Install once, before serving.
+pub struct ShutdownSignal {
+    read: OwnedFd,
+    _write: OwnedFd,
+}
+
+impl ShutdownSignal {
+    pub fn install() -> io::Result<Self> {
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has room for the two descriptors `pipe` writes.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `pipe` just returned these descriptors; nothing else owns them.
+        let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        for (fd, flags) in [(fds[0], 0), (fds[1], libc::O_NONBLOCK)] {
+            // SAFETY: plain fcntl calls on descriptors owned above.
+            let ok = unsafe {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == 0
+                    && libc::fcntl(fd, libc::F_SETFL, flags) == 0
+            };
+            if !ok {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        WAKE.store(write.as_raw_fd(), Ordering::Relaxed);
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            // SAFETY: a zeroed sigaction with an empty mask and a valid handler is well formed.
+            let ok = unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                libc::sigemptyset(&mut action.sa_mask);
+                libc::sigaction(signal, &action, std::ptr::null_mut()) == 0
+            };
+            if !ok {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(Self {
+            read,
+            _write: write,
+        })
+    }
+
+    pub(crate) fn fd(&self) -> RawFd {
+        self.read.as_raw_fd()
+    }
+}
+
+impl Drop for ShutdownSignal {
+    fn drop(&mut self) {
+        WAKE.store(-1, Ordering::Relaxed);
+    }
+}

@@ -2,7 +2,8 @@
 
 Daniel's personal agentic assistant (see [GLOSSARY.md](GLOSSARY.md) and [docs/adr](docs/adr)).
 What runs today is [hex-sync](crates/hex-sync/README.md): it moves filed Documents from the
-Outbox into the Archive, one way and additively.
+Outbox into the Archive, one way and additively. The V1 service ([#76](https://github.com/stibbons-ai/hex/issues/76))
+starts and answers local status queries ([Run the service](#run-the-service)); it does no work yet.
 
 ## What it does
 
@@ -44,9 +45,50 @@ cargo run --locked -- --config ~/.config/hex/sync.toml             # syncs once
 
 Scheduling, the log format, exit codes and limits: [crates/hex-sync/README.md](crates/hex-sync/README.md).
 
+## Run the service
+
+`hex-server` runs in the foreground and answers status queries from `hex-cli` over a local
+Unix socket; there is no network API, and the CLI never opens service state. Local development
+only: this is not a deployment ([ADR 0005](docs/adr/0005-container-binds-all-interfaces-publish-on-loopback.md),
+[ADR 0008](docs/adr/0008-production-runs-under-compose-on-the-mac.md)).
+
+For first-time setup, create a private socket directory and copy the example:
+
+```sh
+mkdir -p -m 700 ~/.local/state/hex               # the socket directory: yours, mode 700
+cp config/hex.example.toml config/hex.toml       # ignored by Git; set `socket` to an absolute path in that directory
+cargo run --locked -p hex-server -- --config config/hex.toml
+cargo run --locked -p hex-cli -- --socket ~/.local/state/hex/hex.sock status   # in another terminal
+```
+
+`hex-cli` prints `hex is running (uptime 12s)` and exits 0; otherwise it reports a failure
+(not running, permission denied, no answer) and exits 1. Ctrl-C or SIGTERM stops the service
+gracefully: it stops accepting, waits for in-flight connections and removes its socket and
+`.bound` marker. The `.lock` file stays; do not remove or replace it while the service is running.
+
+- The service validates settings before listening. `socket` is the only setting, and the file
+  must be no larger than 64 KiB. Diagnostics may name `socket` or a TOML line number but do not
+  print values or unknown setting names.
+- Only the account running the service can query it: the socket's directory must be a real
+  directory owned by that account with no group or other access, the socket is created mode
+  0600, and the service rejects connections from any other account. This keeps out other
+  users, not root or other processes of the same account.
+- One service per socket: a second start on the same path fails while the first runs
+  (`<socket>.lock`). While serving, the service keeps `<socket>.bound`, a hard link to its
+  socket; it never checks a socket by connecting to it. A socket left by a crash, still
+  matching its `<socket>.bound`, is replaced. Anything else at the path is never replaced or
+  removed, even on shutdown: a file, another program's socket, or a socket without its
+  `<socket>.bound` (a crash right after binding leaves one). Startup then fails and names the
+  path; remove the leftover yourself once nothing uses it. The same holds for a
+  `<socket>.bound` without its socket.
+- At most 8 requests are handled at once. The request line may be up to 64 bytes before its
+  newline. The service allows 2 seconds to read the request and a separate 2 seconds to send a reply.
+
+Exit codes: `0` stopped by signal (`hex-server`) or running (`hex-cli`), `1` failure, `2` usage.
+
 ## Development
 
-Design and testing rules for humans and agents. [#76](https://github.com/stibbons-ai/hex/issues/76) is the authority for V1 (planned, not a runnable workspace); `crates/hex-sync` is the only production crate. It uses Rust edition 2024. [`spikes/`](spikes/composition/README.md) holds non-production experiments, including the standalone Rust 2024 binary [`spikes/rig-loop`](spikes/rig-loop/README.md) for [#82](https://github.com/stibbons-ai/hex/issues/82). Before designing, read the list in [docs/agents/domain.md](docs/agents/domain.md#before-designing-read-these).
+Design and testing rules for humans and agents. [#76](https://github.com/stibbons-ai/hex/issues/76) is the authority for V1. The Rust workspace (root `Cargo.toml`, edition 2024, one `Cargo.lock`) holds hex-sync and the V1 crates `hex-domain`, `hex-application`, `hex-adapters`, `hex-server` (composition root and service binary) and `hex-cli`; `crates/hex-server/tests/boundaries.rs` enforces their dependency direction. [`spikes/`](spikes/composition/README.md) holds non-production experiments, including the standalone Rust 2024 binary [`spikes/rig-loop`](spikes/rig-loop/README.md) for [#82](https://github.com/stibbons-ai/hex/issues/82). Before designing, read the list in [docs/agents/domain.md](docs/agents/domain.md#before-designing-read-these).
 
 ### Design
 
@@ -68,11 +110,24 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
 - Drive public behaviour against controlled peers and isolated state; for recovery, really terminate and restart.
 - Use narrower contract tests for mixed IDs, stable vectors, validation and error mapping. No wiring assertions.
 - Multi-cause public errors: a source test per cause, plus tests over the real transport proving the same redacted public result and exactly one correct private attribution per failure.
-- From `crates/hex-sync`, run the [development check chain](crates/hex-sync/README.md#development). [CI](.github/workflows/hex-sync.yml) runs the full chain on stable Rust on macOS and Linux, plus `cargo test --locked` on Linux with the minimum supported Rust version ([`rust-version`](crates/hex-sync/Cargo.toml)). With `SELF_HOSTED_LINUX_ENABLED` or `SELF_HOSTED_MACOS_ENABLED` on, main pushes and same-repository PRs run that platform's checks on a self-hosted runner instead; fork PRs stay hosted ([Self-hosted CI](.github/self-hosted/README.md)).
+- From the repository root, run the check chain:
+
+  ```sh
+  cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked
+  ```
+
+  `cargo test --workspace` builds both binaries for the service walkthrough (`crates/hex-server/tests/walkthrough.rs`).
+  Its distinct-user test needs passwordless `sudo`:
+  `cargo build --locked -p hex-cli && cargo test --locked -p hex-server --test walkthrough -- --ignored`.
+  [CI](.github/workflows/hex-sync.yml) checks stable Rust on macOS and Linux, plus Linux on the
+  minimum supported Rust version ([`rust-version`](Cargo.toml)). Main pushes and same-repository
+  PRs use the runner selected by the platform switch; fork PRs stay hosted. See
+  [Self-hosted CI](.github/self-hosted/README.md#what-runs-where) for which workflow version
+  runs on a PR. The distinct-user tests and licence gate always run on hosted runners.
 
 ### Licences
 
-hex is MIT ([LICENSE](LICENSE)); dependency licences are in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES). When dependencies change, check licence compatibility and refresh the notices from locked metadata, including transitive, target-specific and dev dependencies, as its header describes.
+hex is MIT ([LICENSE](LICENSE)); dependency licences are in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES). When dependencies change, check licence compatibility and refresh the notices from locked metadata, including transitive, target-specific and dev dependencies, as its header describes. The licence gate (`node --test tools/licences/gate.test.mjs && node tools/licences/gate.mjs`, in CI) fails on a disallowed licence or a notices list that does not match the root `Cargo.lock`.
 
 ## More
 

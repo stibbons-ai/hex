@@ -1,0 +1,11 @@
+[package]
+name = "hex-application"
+description = "hex Application: use cases and the ports they need"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hex-domain = { path = "../hex-domain" }
