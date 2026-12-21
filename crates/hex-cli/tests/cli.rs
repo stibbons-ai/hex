@@ -216,6 +216,15 @@ fn an_unavailable_retry_may_have_been_accepted() {
             format!("{cause}{hint}"),
         ),
         ("inspect", b"error unavailable\n", cause.to_owned()),
+        // Received, then closed without a reply: it may have committed.
+        (
+            "retry",
+            b"",
+            format!(
+                "hex-cli: the service closed the connection without answering (not \
+                 authorized?)\n{hint}"
+            ),
+        ),
         (
             "retry",
             b"error run-succeeded\n",
@@ -256,4 +265,16 @@ fn an_overlong_socket_path_is_not_blamed_on_authorization() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(err.contains("control socket:"), "{err}");
     assert!(!err.contains("not authorized"), "{err}");
+
+    // Never sent, so a retry cannot have been accepted and repeating it resolves nothing.
+    let out = Command::new(CLI)
+        .arg("--socket")
+        .arg(&socket)
+        .args(["retry", "run_01890a5d-ac96-774b-bcce-b302099a8057"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(err.starts_with("hex-cli: control socket:"), "{err}");
+    assert_eq!(err.lines().count(), 1, "{err}");
 }

@@ -69,7 +69,17 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
-    match exchange(socket, &command.request()).and_then(|reply| render(&command, &reply)) {
+    let deadline = Instant::now() + DEADLINE;
+    // A failure before sending leaves nothing the service could have accepted.
+    let (result, sent) = match connect(socket, deadline) {
+        Ok(mut stream) => (
+            exchange(&mut stream, &command.request(), deadline)
+                .and_then(|reply| render(&command, &reply)),
+            true,
+        ),
+        Err(e) => (Err(e), false),
+    };
+    match result {
         Ok(text) => {
             print!("{text}");
             ExitCode::SUCCESS
@@ -84,7 +94,7 @@ fn main() -> ExitCode {
                     | ClientError::Io(_)
                     | ClientError::Unavailable
             );
-            if uncertain && matches!(command, Command::Retry(_)) {
+            if sent && uncertain && matches!(command, Command::Retry(_)) {
                 eprintln!(
                     "hex-cli: the retry may have been accepted; repeat the same command to find \
                      out: it never retries a run twice"
@@ -156,23 +166,31 @@ fn remaining(deadline: Instant) -> Result<Duration, ClientError> {
         .ok_or(ClientError::TimedOut)
 }
 
-/// Sends `request` and returns the service's whole reply, within [`DEADLINE`].
-fn exchange(socket: &Path, request: &str) -> Result<String, ClientError> {
-    let deadline = Instant::now() + DEADLINE;
+/// Connects to `socket`, ready to send before `deadline`.
+fn connect(socket: &Path, deadline: Instant) -> Result<UnixStream, ClientError> {
     // `connect` has no timeout and blocks while a stalled service's backlog is full (Linux),
     // so it runs on a thread that is abandoned at the deadline; exiting ends it.
     let (sender, receiver) = mpsc::channel();
     let path = socket.to_owned();
     thread::spawn(move || sender.send(UnixStream::connect(path)));
-    let mut stream = receiver
+    let stream = receiver
         .recv_timeout(remaining(deadline)?)
         .map_err(|_| ClientError::TimedOut)?
         .map_err(io_error)?;
     stream
         .set_write_timeout(Some(remaining(deadline)?))
-        .and_then(|()| stream.write_all(request.as_bytes()))
         .map_err(closed_error)?;
-    read_reply(&mut stream, deadline)
+    Ok(stream)
+}
+
+/// Sends `request` and returns the service's whole reply, before `deadline`.
+fn exchange(
+    stream: &mut UnixStream,
+    request: &str,
+    deadline: Instant,
+) -> Result<String, ClientError> {
+    stream.write_all(request.as_bytes()).map_err(closed_error)?;
+    read_reply(stream, deadline)
 }
 
 /// Reads the reply until the service closes the connection, never blocking past `deadline`.
