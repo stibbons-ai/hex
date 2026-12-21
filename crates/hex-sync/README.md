@@ -131,6 +131,10 @@ agent (`launchctl bootout`, then `bootstrap gui/<uid>`). The plist holds `interv
 config's path and the binary's resolved path: reinstall after changing `interval_secs` or
 moving the config or the binary; other config edits apply on the next run.
 
+If that plist points into `crates/hex-sync/target/`, rebuild with `cargo build --locked -p hex-sync`
+from the repository root and run `target/debug/hex-sync install` (with the same options as before).
+Cargo now puts the binary in the workspace's root `target/`.
+
 `uninstall [--launch-agents-dir <dir>]` unloads the agent and removes the plist; either being
 gone already is fine. Both commands say what they did and exit `0`, or `1` with the failing
 step (a failed `launchctl` call is named with its stderr). A failed `bootstrap` leaves the

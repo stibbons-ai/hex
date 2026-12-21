@@ -19,6 +19,11 @@ The switches are independent. An enabled platform runs **instead of** its hosted
 | Fork pull request, any switch | hosted `check (ubuntu-latest)`, `msrv` | hosted `check (macos-latest)` |
 | Same-repository PR into `main` or push to `main`, switch off | hosted | hosted |
 | Same-repository PR into `main` or push to `main`, switch on | self-hosted `linux` | self-hosted `macos` |
+| Every event above, either switch setting | hosted `accounts (ubuntu-latest)`, `licences` | hosted `accounts (macos-latest)` |
+
+For a same-repository PR, `pull_request_target` runs the workflow from `main` against the
+approved PR commit. A change to the self-hosted check commands takes effect on a `main`
+push after merge; a green trusted PR run does not prove that the new commands ran.
 
 Skipped hosted jobs report their required check names as successful. The self-hosted check
 names (`gate`, `linux`, `macos`, `stale`) must therefore be required too; skipped, they pass.
@@ -77,6 +82,8 @@ rely on TLS and rustup manifest hashes, not an independent signature check.
    `check (ubuntu-latest)`, `check (macos-latest)`, `msrv`, `accounts (ubuntu-latest)`,
    `accounts (macos-latest)` and `licences`, and require branches to be up
    to date before merging: self-hosted jobs build the PR head, not GitHub's merge commit.
+   For an existing runner setup, add the two `accounts` checks and `licences` at merge
+   ([#84 rollout](https://github.com/stibbons-ai/hex/issues/84#issuecomment-7905190317)).
    Confirm on a PR with both switches off that all ten report success. Never set a switch
    before both: with only the hosted checks required, a self-hosted run that never starts
    leaves every required check green.

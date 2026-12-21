@@ -52,20 +52,23 @@ Unix socket; there is no network API, and the CLI never opens service state. Loc
 only: this is not a deployment ([ADR 0005](docs/adr/0005-container-binds-all-interfaces-publish-on-loopback.md),
 [ADR 0008](docs/adr/0008-production-runs-under-compose-on-the-mac.md)).
 
+For first-time setup, create a private socket directory and copy the example:
+
 ```sh
-mkdir -m 700 ~/.local/state/hex                  # the socket's directory: yours, mode 700
-cp config/hex.example.toml config/hex.toml       # git ignores it; set `socket` to an absolute path in that directory
+mkdir -p -m 700 ~/.local/state/hex               # the socket directory: yours, mode 700
+cp config/hex.example.toml config/hex.toml       # ignored by Git; set `socket` to an absolute path in that directory
 cargo run --locked -p hex-server -- --config config/hex.toml
 cargo run --locked -p hex-cli -- --socket ~/.local/state/hex/hex.sock status   # in another terminal
 ```
 
-`hex-cli` prints `hex is running (uptime 12s)` and exits 0; otherwise it says why (not running,
-permission denied, no answer) and exits 1. Ctrl-C or SIGTERM stops the service gracefully: it
-stops accepting, lets open requests finish (each is limited to 2 seconds) and removes the
-socket.
+`hex-cli` prints `hex is running (uptime 12s)` and exits 0; otherwise it reports a failure
+(not running, permission denied, no answer) and exits 1. Ctrl-C or SIGTERM stops the service
+gracefully: it stops accepting, waits for in-flight connections and removes its socket and
+`.bound` marker. The `.lock` file stays; do not remove or replace it while the service is running.
 
-- Settings are checked before anything is served. Errors name the setting or line, never the
-  file's content. `socket` is the only setting.
+- The service validates settings before listening. `socket` is the only setting, and the file
+  must be no larger than 64 KiB. Diagnostics may name `socket` or a TOML line number but do not
+  print values or unknown setting names.
 - Only the account running the service can query it: the socket's directory must be a real
   directory owned by that account with no group or other access, the socket is created mode
   0600, and the service rejects connections from any other account. This keeps out other
@@ -78,8 +81,8 @@ socket.
   `<socket>.bound` (a crash right after binding leaves one). Startup then fails and names the
   path; remove the leftover yourself once nothing uses it. The same holds for a
   `<socket>.bound` without its socket.
-- At most 8 requests are handled at once; a request must arrive within 2 seconds and fit in
-  64 bytes.
+- At most 8 requests are handled at once. The request line may be up to 64 bytes before its
+  newline. The service allows 2 seconds to read the request and a separate 2 seconds to send a reply.
 
 Exit codes: `0` stopped by signal (`hex-server`) or running (`hex-cli`), `1` failure, `2` usage.
 
@@ -113,7 +116,14 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
   cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked
   ```
 
-  `cargo test --workspace` builds both binaries for the service walkthrough (`crates/hex-server/tests/walkthrough.rs`). Its distinct-user test needs passwordless `sudo`: `cargo build --locked -p hex-cli && cargo test --locked -p hex-server --test walkthrough -- --ignored`. [CI](.github/workflows/hex-sync.yml) runs the full chain on stable Rust on macOS and Linux and `cargo test --workspace --locked` on Linux with the minimum supported Rust version ([`rust-version`](Cargo.toml)). With `SELF_HOSTED_LINUX_ENABLED` or `SELF_HOSTED_MACOS_ENABLED` on, main pushes and same-repository PRs run that platform's checks on a self-hosted runner instead; fork PRs stay hosted ([Self-hosted CI](.github/self-hosted/README.md)). The distinct-user test (on macOS and Linux) and the licence gate always run on hosted runners.
+  `cargo test --workspace` builds both binaries for the service walkthrough (`crates/hex-server/tests/walkthrough.rs`).
+  Its distinct-user test needs passwordless `sudo`:
+  `cargo build --locked -p hex-cli && cargo test --locked -p hex-server --test walkthrough -- --ignored`.
+  [CI](.github/workflows/hex-sync.yml) checks stable Rust on macOS and Linux, plus Linux on the
+  minimum supported Rust version ([`rust-version`](Cargo.toml)). Main pushes and same-repository
+  PRs use the runner selected by the platform switch; fork PRs stay hosted. See
+  [Self-hosted CI](.github/self-hosted/README.md#what-runs-where) for which workflow version
+  runs on a PR. The distinct-user tests and licence gate always run on hosted runners.
 
 ### Licences
 

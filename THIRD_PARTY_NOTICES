@@ -15,16 +15,16 @@ resolved by
 
   cargo metadata --locked --format-version 1
 
-including transitive, target-specific (Windows, UEFI, Linux) and
-dev-dependencies: 54 packages, all from crates.io. tools/licences/gate.mjs
-checks that list against the lock file and the allowed licences. The second list holds every
+including transitive, target-specific (Windows, UEFI, Linux) and dev
+dependencies, all from crates.io. tools/licences/gate.mjs checks that list
+against the lock file and the allowed licences. The second list holds every
 external package in spikes/rig-loop/Cargo.lock as resolved by
 
   cargo metadata --locked --format-version 1 --manifest-path spikes/rig-loop/Cargo.toml
 
 including transitive, target-specific (Windows, UEFI, Linux, wasm) and
-dev-dependencies: 140 packages, all from crates.io; 17 of them are the same
-versions as in the first list. The third list holds every external package in
+dev-dependencies: 140 packages, all from crates.io. The third list holds
+every external package in
 spikes/composition/Cargo.lock as resolved by
 
   cargo metadata --locked --format-version 1 --manifest-path spikes/composition/Cargo.toml
