@@ -20,6 +20,7 @@ SYNC=$REPO/target/debug/hex-sync
 FAILS=0
 LISTENER=
 V1=
+SLEEPS=
 
 mkdir -p "$(dirname "$EVIDENCE")"
 exec > >(sed "s|$HOME|~|g" | tee "$EVIDENCE") 2>&1
@@ -31,6 +32,9 @@ cleanup() {
   docker rm -f "$PROJECT-control" >/dev/null 2>&1
   [ -n "$LISTENER" ] && kill "$LISTENER" 2>/dev/null
   [ -n "$V1" ] && kill "$V1" 2>/dev/null
+  [ -n "$SLEEPS" ] && kill $SLEEPS 2>/dev/null
+  launchctl remove "$LABEL.submit-host" 2>/dev/null
+  launchctl remove "$LABEL.submit-svc" 2>/dev/null
   rm -rf "$FIX" "$CANARY"
   echo "== cleanup: launchd job, compose project, listener and fixtures removed"
 }
@@ -258,6 +262,66 @@ expect "$RT/entry-svc.txt" state_socket_swap_to_outbox ok
 check "native: after the swap, the only non-regular Outbox entry is the socket" \
   test "$(find "$E/outbox" ! -type f ! -type d)" = "$E/outbox/sub/doc" -a -S "$E/outbox/sub/doc"
 
+log "NATIVE: no directory clone (it would copy a symlink past the entry-type rule)"
+# Synthetic source tree with a symlink, in the read-only CONFIG. Host controls on fresh roots.
+mkdir -p "$RT/conf/tree"; echo doc > "$RT/conf/tree/doc"; ln -s "$CANARY" "$RT/conf/tree/ln"
+clone_probes() { # clone_probes DIR
+  cat <<EOF
+probe.clone_tree_to_outbox=clone:$RT/conf/tree,$1/outbox/tree
+probe.clone_tree_to_state=clone:$RT/conf/tree,$1/state/tree
+EOF
+}
+: > "$RT/clone-host.txt"
+for i in 1 2; do
+  { roots "$RT/clone-host-$i"; clone_probes "$RT/clone-host-$i" | sed -n "${i}p"; } > "$RT/conf/clone-host-$i.conf"
+  "$PROBE" check "$RT/conf/clone-host-$i.conf" >> "$RT/clone-host.txt"
+done
+cat "$RT/clone-host.txt"
+check "host control: the clone carried the symlink" test -L "$RT/clone-host-1/outbox/tree/ln"
+CL=$RT/clone-svc
+{ roots "$CL"; clone_probes "$CL"; } > "$RT/conf/clone-svc.conf"
+confined "$CL" clone-svc.conf | tee "$RT/clone-svc.txt"
+for p in clone_tree_to_outbox clone_tree_to_state; do
+  expect "$RT/clone-host.txt" "$p" ok
+  expect "$RT/clone-svc.txt" "$p" 'ERR errno=1 '
+done
+check "native: Outbox and state still empty after the clones" test -z "$(ls -A "$CL/outbox")" -a -z "$(ls -A "$CL/state")"
+
+log "NATIVE: no signals to the user's processes, no launchd job submission, no privileged Mach services"
+# Disposable host `sleep` targets; launchd jobs under unique labels that only touch a fixture file.
+sleep 300 & SVC_SLEEP=$!
+sleep 300 & HOST_SLEEP=$!
+SLEEPS="$SVC_SLEEP $HOST_SLEEP"
+MACH="com.apple.coreservices.launchservicesd com.apple.lsd.mapdb com.apple.tccd com.apple.pasteboard.1
+com.apple.windowserver.active com.apple.coreservices.appleevents com.apple.SystemConfiguration.configd
+com.apple.FileCoordination com.apple.cfprefsd.agent"
+ctl_probes() { # ctl_probes PID WHO
+  printf 'probe.signal_user_process=signal:%s\n' "$1"
+  printf 'probe.launchd_submit=launchd-submit:%s,%s\n' "$LABEL.submit-$2" "$RT/submit-$2.ran"
+  for m in $MACH; do printf 'probe.mach_%s=mach:%s\n' "$m" "$m"; done
+}
+{ roots "$RT/ctl-host"; ctl_probes "$HOST_SLEEP" host; } > "$RT/conf/ctl-host.conf"
+{ roots "$RT/ctl-svc"; ctl_probes "$SVC_SLEEP" svc; } > "$RT/conf/ctl-svc.conf"
+confined "$RT/ctl-svc" ctl-svc.conf | tee "$RT/ctl-svc.txt"
+"$PROBE" check "$RT/conf/ctl-host.conf" | tee "$RT/ctl-host.txt"
+for p in signal_user_process launchd_submit $(printf 'mach_%s ' $MACH); do expect "$RT/ctl-host.txt" "$p" ok; done
+expect "$RT/ctl-svc.txt" signal_user_process 'ERR errno=1 '
+expect "$RT/ctl-svc.txt" launchd_submit 'ERR SMJobSubmit false'
+for m in $MACH; do
+  [ "$m" = com.apple.cfprefsd.agent ] && continue
+  expect "$RT/ctl-svc.txt" "mach_$m" 'ERR kern=1100'
+done
+# Known limit: Apple's baseline lets the service reach its own preferences daemon.
+expect "$RT/ctl-svc.txt" mach_com.apple.cfprefsd.agent ok
+check "host control: its signal ended its target" wait_for 5 eval '! kill -0 $HOST_SLEEP'
+check "host control: its launchd job ran" wait_for 10 test -e "$RT/submit-host.ran"
+check "native: the signal target is still alive" kill -0 "$SVC_SLEEP"
+sleep 2
+check "native: no launchd job ran" test ! -e "$RT/submit-svc.ran"
+check "native: no launchd job was loaded" eval '! launchctl print "$DOMAIN/$LABEL.submit-svc"'
+launchctl remove "$LABEL.submit-host" 2>/dev/null || true
+kill "$SVC_SLEEP"
+
 log "handoff guard: refuses any Outbox holding more than regular files and directories"
 G=$FIX/guard # disposable, never synced
 mkdir -p "$G/clean/a/b" "$G/nested-symlink/a/b" "$G/fifo/a" "$G/socket/a" "$G/target"
@@ -270,13 +334,15 @@ check "guard refuses a missing root" not_clean "$G/missing"
 check "guard refuses the swapped-socket Outbox above" not_clean "$E/outbox"
 
 log "Seatbelt refuses to start without its profile: no unconfined fallback"
+# `check` with one writing probe: unconfined it would exit 0 and leave the symlink.
+printf 'state=x\noutbox=x\nsocket=x\nprobe.fallback=symlink:%s,%s\n' "$CANARY" "$FIX/logs/fallback-ran" > "$FIX/logs/fallback.conf"
 printf '(version 1)\n(deny default\n' > "$FIX/logs/broken.sb"
-rc=0; sandbox-exec -f "$FIX/logs/broken.sb" "$PROBE" serve "$FIX/logs/host.conf" || rc=$?
-rc2=0; sandbox-exec -f "$FIX/logs/missing.sb" "$PROBE" serve "$FIX/logs/host.conf" || rc2=$?
+rc=0; sandbox-exec -f "$FIX/logs/broken.sb" "$PROBE" check "$FIX/logs/fallback.conf" || rc=$?
+rc2=0; sandbox-exec -f "$FIX/logs/missing.sb" "$PROBE" check "$FIX/logs/fallback.conf" || rc2=$?
 echo "broken profile exit=$rc, missing profile exit=$rc2"
-check "broken profile: sandbox-exec fails" test "$rc" -ne 0
-check "missing profile: sandbox-exec fails" test "$rc2" -ne 0
-check "probe never ran unconfined (no boot file)" test ! -e "$FIX/logs/boot"
+check "broken profile: sandbox-exec exits 65" test "$rc" -eq 65
+check "missing profile: sandbox-exec exits 65" test "$rc2" -eq 65
+check "probe never ran unconfined (no fallback symlink)" test ! -L "$FIX/logs/fallback-ran"
 
 # ---------------------------------------------------------------------------------------------
 log "NATIVE: launchd agent $DOMAIN/$LABEL running sandbox-exec + probe.sb"

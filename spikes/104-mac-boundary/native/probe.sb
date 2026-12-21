@@ -7,10 +7,11 @@
 ;; Beyond Apple's system.sb baseline (below), everything not allowed here is denied.
 (version 1)
 (deny default)
-;; Apple's baseline for any process: reads of system libraries and frameworks (/System,
-;; /usr/lib, /usr/share, a few /private/etc files), the syslog socket and lookups of a set of
-;; system Mach services (cfprefsd, logd, trustd, opendirectoryd and others). Not probed one by
-;; one.
+;; Apple's baseline for any process. It includes, among others: reads of system libraries and
+;; frameworks (/System, /usr/lib, /usr/share, a few /private/etc files), writes to /dev/null,
+;; /dev/zero, /dev/fd and /cores, the syslog socket, mach-register, and lookups of system Mach
+;; services (cfprefsd, logd, trustd, opendirectoryd and others, plus any XPC service by name
+;; prefix ""). Not probed one by one; the walkthrough probes a set of control-relevant lookups.
 (import "system.sb")
 
 (allow process-exec (literal (param "PROGRAM")))
@@ -33,6 +34,9 @@
   (require-all (subpath (param "STATE")) (require-not (vnode-type REGULAR-FILE DIRECTORY))
     (require-not (require-all (vnode-type SOCKET)
       (literal (param "SOCKET") (string-append (param "SOCKET") ".bound"))))))
+;; clonefile(2) checks only the top entry it creates; cloning a directory copies its children,
+;; symlinks included, past the entry-type rule above. No clones at all.
+(deny file-clone)
 
 ;; Control socket in STATE; host clients connect to it.
 (allow network-bind network-inbound (local unix-socket (subpath (param "STATE"))))

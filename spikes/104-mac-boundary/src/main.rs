@@ -9,7 +9,9 @@
 //! `probe kill PID`      SIGKILL a process (distroless images have no `kill`).
 //!
 //! Probe ops: read, list, open-write, create, rmdir, rename:FROM,TO, link:EXISTING,NEW,
-//! symlink:TARGET,NEW, mkfifo:PATH, bind:PATH, swap:A,B (macOS), unix, tcp, exec.
+//! symlink:TARGET,NEW, mkfifo:PATH, bind:PATH, swap:A,B (macOS), clone:SRC,DST (macOS), unix,
+//! tcp, exec, signal:PID (SIGTERM), mach:NAME (macOS bootstrap lookup),
+//! launchd-submit:LABEL,FILE (macOS; a user launchd job that runs `touch FILE` once).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -33,6 +35,73 @@ unsafe extern "C" {
     fn mkfifo(path: *const std::ffi::c_char, mode: u32) -> i32;
     #[cfg(target_os = "macos")]
     fn renamex_np(from: *const std::ffi::c_char, to: *const std::ffi::c_char, flags: u32) -> i32;
+    #[cfg(target_os = "macos")]
+    fn clonefile(from: *const std::ffi::c_char, to: *const std::ffi::c_char, flags: u32) -> i32;
+    #[cfg(target_os = "macos")]
+    static bootstrap_port: u32;
+    #[cfg(target_os = "macos")]
+    fn bootstrap_look_up(bp: u32, name: *const std::ffi::c_char, sp: *mut u32) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+mod launchd {
+    //! `SMJobSubmit` (ServiceManagement), the API route to a new user launchd job. CF objects are
+    //! leaked: the probe exits right after.
+    use std::ffi::{CString, c_void};
+    type Cf = *const c_void;
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFTypeArrayCallBacks: c_void;
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+        static kCFBooleanTrue: Cf;
+        fn CFStringCreateWithCString(a: Cf, s: *const std::ffi::c_char, enc: u32) -> Cf;
+        fn CFArrayCreate(a: Cf, v: *const Cf, n: isize, cb: *const c_void) -> Cf;
+        fn CFDictionaryCreate(
+            a: Cf,
+            k: *const Cf,
+            v: *const Cf,
+            n: isize,
+            kcb: *const c_void,
+            vcb: *const c_void,
+        ) -> Cf;
+        fn CFErrorGetCode(e: Cf) -> isize;
+    }
+    #[link(name = "ServiceManagement", kind = "framework")]
+    unsafe extern "C" {
+        static kSMDomainUserLaunchd: Cf;
+        fn SMJobSubmit(domain: Cf, job: Cf, auth: Cf, err: *mut Cf) -> u8;
+    }
+
+    pub fn submit(label: &str, file: &str) -> std::io::Result<()> {
+        let s = |v: &str| -> std::io::Result<Cf> {
+            let c = CString::new(v).map_err(std::io::Error::other)?;
+            Ok(unsafe { CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), 0x0800_0100) })
+        };
+        unsafe {
+            let argv = [s("/usr/bin/touch")?, s(file)?];
+            let args = CFArrayCreate(std::ptr::null(), argv.as_ptr(), 2, &kCFTypeArrayCallBacks);
+            let keys = [s("Label")?, s("ProgramArguments")?, s("RunAtLoad")?];
+            let vals = [s(label)?, args, kCFBooleanTrue];
+            let job = CFDictionaryCreate(
+                std::ptr::null(),
+                keys.as_ptr(),
+                vals.as_ptr(),
+                3,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            );
+            let mut err: Cf = std::ptr::null();
+            match SMJobSubmit(kSMDomainUserLaunchd, job, std::ptr::null(), &mut err) {
+                0 if err.is_null() => Err(std::io::Error::other("SMJobSubmit false")),
+                0 => Err(std::io::Error::other(format!(
+                    "SMJobSubmit false code={}",
+                    CFErrorGetCode(err)
+                ))),
+                _ => Ok(()),
+            }
+        }
+    }
 }
 
 fn c_path(p: &str) -> io::Result<std::ffi::CString> {
@@ -208,7 +277,8 @@ fn probe(op: &str, target: &str) -> io::Result<()> {
         "rmdir" => fs::remove_dir(target),
         // `rename:FROM,TO`; `link:EXISTING,NEW` removes the new hard link again on success.
         // `symlink:TARGET,NEW` and `swap:A,B` (atomic exchange) leave their result in place.
-        "rename" | "link" | "symlink" | "swap" => {
+        // `clone:SRC,DST` clonefile(2)s SRC (a directory clones its whole tree) and leaves it.
+        "rename" | "link" | "symlink" | "swap" | "clone" | "launchd-submit" => {
             let (from, to) = target
                 .split_once(',')
                 .ok_or_else(|| io::Error::other("want FROM,TO"))?;
@@ -222,6 +292,15 @@ fn probe(op: &str, target: &str) -> io::Result<()> {
                         _ => Err(io::Error::last_os_error()),
                     }
                 }
+                #[cfg(target_os = "macos")]
+                "clone" => {
+                    match unsafe { clonefile(c_path(from)?.as_ptr(), c_path(to)?.as_ptr(), 0) } {
+                        0 => Ok(()),
+                        _ => Err(io::Error::last_os_error()),
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                "launchd-submit" => launchd::submit(from, to),
                 "link" => fs::hard_link(from, to).and_then(|()| fs::remove_file(to)),
                 _ => Err(io::Error::other("unsupported op")),
             }
@@ -246,6 +325,23 @@ fn probe(op: &str, target: &str) -> io::Result<()> {
             Err(last)
         }
         "exec" => Command::new(target).output().map(drop),
+        "signal" => {
+            let pid = target.parse().map_err(io::Error::other)?;
+            match unsafe { kill(pid, 15) } {
+                0 => Ok(()),
+                _ => Err(io::Error::last_os_error()),
+            }
+        }
+        // Mach service lookup; 1100 = BOOTSTRAP_NOT_PRIVILEGED (sandbox denial), 1102 = unknown.
+        #[cfg(target_os = "macos")]
+        "mach" => {
+            let mut port = 0;
+            match unsafe { bootstrap_look_up(bootstrap_port, c_path(target)?.as_ptr(), &mut port) }
+            {
+                0 => Ok(()),
+                kr => Err(io::Error::other(format!("kern={kr}"))),
+            }
+        }
         _ => Err(io::Error::other("unknown probe op")),
     }
 }

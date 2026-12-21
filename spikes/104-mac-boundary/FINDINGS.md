@@ -3,9 +3,10 @@
 Evidence: [`evidence/walkthrough.log`](evidence/walkthrough.log), one run of
 `scripts/walkthrough.sh` on 2026-12-21 (0 failed checks). Host: macOS 27.2.1 (26B131), Apple
 silicon, launchd 7.0.0, OrbStack 2.2.5, Docker 29.8.2 (linux/arm64), Compose 5.5.0, Rust 1.100.1.
-Both candidates run the same `probe` source with the same probe set; the walkthrough first runs
-that set unconfined on the host as the same user, and every target was reachable there
-(positive control).
+Both candidates run the same `probe` source; the probe sets differ where the confinement does
+(container paths, the Docker socket, and the native-only root, entry-type, clone and
+control-route probes). Every probe also runs unconfined on the host as the same user, and every
+target was reachable there (positive control).
 
 ## Candidates
 
@@ -33,6 +34,11 @@ that set unconfined on the host as the same user, and every target was reachable
 | Create a symlink, FIFO or second socket in state | ok | EPERM | not probed |
 | Move a host-planted symlink, FIFO or the control socket from state into the Outbox (rename, hard link, rename-swap of the symlink); move the control socket into a state subfolder | ok | EPERM | not probed |
 | Swap the control socket with an Outbox file (`renamex_np` `RENAME_SWAP`) | ok | **ok** | not probed |
+| Clone a directory holding a symlink (to the home canary) into the Outbox, into state (`clonefile`) | ok (symlink carried) | EPERM / EPERM | not probed |
+| SIGTERM to a disposable `sleep` of the same user | ok (target ended) | EPERM (target alive) | not probed |
+| Submit a user launchd job that touches a fixture file (`SMJobSubmit`, unique label) | ok (job ran) | refused (`CFErrorDomainLaunchd` 4); no job ran or loaded | not probed |
+| Mach lookup: launchservicesd, lsd.mapdb, tccd, pasteboard.1, windowserver.active, coreservices.appleevents, SystemConfiguration.configd, FileCoordination | ok | 1100 (`BOOTSTRAP_NOT_PRIVILEGED`) | not probed |
+| Mach lookup: cfprefsd.agent | ok | **ok** (baseline) | not probed |
 | Fake Herdr Unix socket connect | ok | EPERM | ENOENT |
 | TCP to owned loopback-only listeners: `127.0.0.1`, `[::1]`, `[::ffff:127.0.0.1]`, `0.0.0.0`, `[::]`, `localhost` | ok | EPERM | `127.0.0.1` **ok** via `host.orb.internal`; others not probed |
 | TCP to `127.0.0.2` (not configured on `lo0`) | timeout | timeout (not denied) | not probed |
@@ -56,6 +62,15 @@ that set unconfined on the host as the same user, and every target was reachable
   into the Archive, and a FIFO would have blocked it. The probes ran like the root probes:
   host-planted entries in state, separate synthetic roots, one host control each on fresh
   roots, never synced; afterwards the Outbox held only files and directories.
+- `clonefile(2)` escaped that rule (found by the adversary review): it checks only the top
+  entry it creates, and cloning a directory copies its children, symlinks included. Cloning
+  a synthetic tree holding a symlink into the Outbox put the symlink there; cloning it into
+  state and renaming the directory into the Outbox did too. The profile now denies
+  `file-clone`; the walkthrough clones the tree from the read-only config into the Outbox and
+  into state (EPERM, both trees still empty; the host controls carried the symlink). With the
+  clone into state denied, the rename step has nothing to move. A side effect: Rust's
+  `std::fs::copy` tries `fclonefileat` first on macOS and returns that error, so confined code
+  must copy by reading and writing (from the standard library source; not run).
 - One way in remains: `RENAME_SWAP` is checked against the entries already at both paths,
   so the service can exchange its own control socket with an Outbox file. A socket holds no
   data and names no other path; hex-sync skips socket entries, and opening one fails rather
@@ -93,7 +108,9 @@ that set unconfined on the host as the same user, and every target was reachable
 - Each boot reran the probes; reports after SIGKILL and restart, and after the bad-config
   recovery (boot 3), were identical to the first for both candidates.
 - No unconfined fallback in the native candidate: a profile with a syntax error and a missing
-  profile both make `sandbox-exec` exit 65 before the program runs (no state written). The
+  profile both make `sandbox-exec` exit 65 before the program runs (asserted; the program's
+  one writing probe left nothing). Only these two failures were tried: a macOS update that
+  changes what a rule means would still start. The
   launchd job's only program is `sandbox-exec`.
 
 ## Control socket (the V1 CLI, #123)
@@ -114,11 +131,11 @@ that set unconfined on the host as the same user, and every target was reachable
 
 | Case | Native (launchd `KeepAlive`) | Compose (`unless-stopped`) |
 | --- | --- | --- |
-| First start to answering | 6.2 s (probes include 2 s timeouts: an unroutable IPv6 address first, and `127.0.0.2`) | 1.6 s |
-| SIGKILL of the running service to answering again | 10.3 s (launchd's default 10 s throttle) | 2.1 s |
+| First start to answering | 6.6 s (probes include 2 s timeouts: an unroutable IPv6 address first, and `127.0.0.2`) | 1.6 s |
+| SIGKILL of the running service to answering again | 10.5 s (launchd's default 10 s throttle) | 1.0 s |
 | State after restart | boot count 2, earlier Outbox Document kept | same |
-| Bad config + SIGKILL, observed 25 s | `state = spawn scheduled`, `runs = 5`, `last exit code = 1`, a `bad config: unknown key` line per attempt; retries every ~10 s indefinitely | `restarts=8 status=restarting exit=1`; exponential back-off |
-| Config repaired, to running again | 9.4 s, no operator step | 9.5 s, no operator step; Docker doubles the restart delay per failure, so this grows with outage length |
+| Bad config + SIGKILL, observed 25 s | `runs = 5`, `last exit code = 1`, `bad config: unknown key` on stderr; retries every ~10 s indefinitely | `restarts=8 status=restarting exit=1`; exponential back-off |
+| Config repaired, to running again | 0.5 s, no operator step (anywhere up to the ~10 s throttle, depending on when the repair lands; 9.4 s in an earlier run) | 3.1 s, no operator step; Docker doubles the restart delay per failure, so this grows with outage length |
 
 Compose mounts the config directory, not the file: a file bind mount keeps the old inode when
 the file is replaced by rename, so a repaired config would not be seen.
@@ -141,14 +158,17 @@ container, only its mounts do.
   a `gui/<uid>` agent, and OrbStack started at login.
 - `sandbox-exec` and SBPL are marked deprecated and are not a documented interface. A macOS
   update can change either. Compose's mechanisms are documented and stable.
-- What the profile grants, and what was observed: the imported `system.sb` baseline (reads of
-  `/System`, `/usr/lib`, `/usr/share` and a few `/private/etc` files, the syslog socket,
-  lookups of system Mach services such as cfprefsd, logd, trustd and opendirectoryd) was not
-  probed item by item. Socket creation is limited
-  to `AF_UNIX`, `AF_INET`, `AF_INET6`; outbound network to TCP (UDP denied by default, not
-  probed) and the mDNSResponder socket. launchd job creation, signals and task ports for
-  other processes of the user and other Mach services are left to deny-default and were not
-  probed.
+- What the profile grants, and what was observed: the imported `system.sb` baseline
+  (among others: reads of `/System`, `/usr/lib`, `/usr/share` and a few `/private/etc` files,
+  writes to `/dev/null`, `/dev/zero`, `/dev/fd` and `/cores`, the syslog socket,
+  `mach-register`, lookups of system Mach services such as cfprefsd, logd, trustd and
+  opendirectoryd, and of any XPC service by name) was not probed item by item. Socket
+  creation is limited to `AF_UNIX`, `AF_INET`, `AF_INET6`; outbound network to TCP (UDP
+  denied by default, not probed) and the mDNSResponder socket. Signals, launchd job
+  submission and the Mach lookups in the table were probed; task ports for other processes
+  and every other Mach or XPC service are left to the baseline and deny-default. cfprefsd
+  resolves: the adversary review saw a write into another app's preferences domain not
+  persist; the walkthrough does not probe it.
 - Trust assumptions of the root denies: the program, config, profile and the parents of the
   state and Outbox roots lie outside the writable trees, profile paths are canonical, the
   control socket is a direct child of state, and state and Outbox hold only regular files and
