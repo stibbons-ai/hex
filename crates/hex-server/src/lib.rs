@@ -168,7 +168,8 @@ impl RecoverRuns for Waking<'_> {
 
     fn retry(&self, failed: RunId) -> Result<Retry, StartFailed> {
         let retry = self.recovery().retry(failed)?;
-        if let Retry::Accepted { operation, .. } = retry {
+        // A repeat wakes too, so it reports a stopped dispatcher like the first request did.
+        if let Retry::Accepted { operation, .. } | Retry::AlreadyRetried { operation, .. } = retry {
             self.wake(operation)?;
         }
         Ok(retry)
@@ -279,7 +280,21 @@ mod tests {
             panic!("one pending run");
         };
         assert_ne!(next.run, failed.run);
-        // Repeating it finds the committed retry instead of making another; no wake-up needed.
+        // Repeating it finds the committed retry instead of making another, and still reports
+        // that nothing dispatches it.
+        match recovery.retry(failed.run) {
+            Err(StartFailed::NotDispatching { operation: o }) if o == operation => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(ledger.pending().unwrap(), std::slice::from_ref(next));
+
+        // With a worker again (as after a restart), the repeat returns the original receipt
+        // and wakes it.
+        let (wake, woken) = mpsc::sync_channel(1);
+        let recovery = Waking {
+            operations: &operations,
+            wake,
+        };
         assert_eq!(
             recovery.retry(failed.run).unwrap(),
             Retry::AlreadyRetried {
@@ -287,6 +302,7 @@ mod tests {
                 run: next.run
             }
         );
-        assert_eq!(ledger.pending().unwrap().len(), 1);
+        assert_eq!(woken.try_recv(), Ok(()));
+        assert_eq!(ledger.pending().unwrap(), std::slice::from_ref(next));
     }
 }

@@ -10,9 +10,12 @@
 //!   dispatched when the service is killed, or refuse its first listing of the pending runs
 //!   ([`FAIL_FIRST_LISTING`]). Fixed names fail: registering [`FAIL_STORAGE`] (refused by a
 //!   real schema rule) and [`FAIL_CORRUPT`], the first effect of [`FAIL_EFFECT_ONCE`] and
-//!   recording the first success of [`UNRECORDED_ONCE`]. While `<effects>.refuse` exists, every
-//!   effect of [`REFUSED`] and [`UNRETRYABLE`] fails terminally with the cause it names; a real
-//!   schema rule refuses retrying a failed [`UNRETRYABLE`] run.
+//!   recording the first success of [`UNRECORDED_ONCE`] or the first failure of
+//!   [`UNRECORDED_FAILURE`]. While `<effects>.refuse` exists, every effect of a name starting
+//!   with [`REFUSED`], and of [`UNRETRYABLE`], fails terminally with the cause it names; a real
+//!   schema rule refuses retrying a failed [`UNRETRYABLE`] run. Creating `<effects>.fail-read`
+//!   fails the next listing of failed runs or inspection as a store read; creating
+//!   `<effects>.panic` makes the next effect panic, which stops the worker thread.
 //! - `--verification-client`: a CLI that sends one `start <name>` over the control socket,
 //!   bounded, and reports the reply by output and exit code. Every start goes through it.
 //!
@@ -33,8 +36,8 @@ use std::time::{Duration, Instant};
 use hex_adapters::clock::SystemClock;
 use hex_adapters::ledger::SqliteLedger;
 use hex_application::{
-    LedgerError, NewAttempt, OperationLedger, PendingRun, Perform, PerformFailed, Registration,
-    Retry, RunView, StorageCause,
+    FAILED_PAGE, LedgerError, NewAttempt, OperationLedger, PendingRun, Perform, PerformFailed,
+    Registration, Retry, RunView, StorageCause,
 };
 use hex_domain::{
     FailureCause, OperationAccepted, OperationFailed, OperationId, OperationName, OperationRetried,
@@ -65,8 +68,10 @@ const UNRECORDED_ONCE: &str = "unrecorded-once";
 const FAIL_FIRST_LISTING: &str = "fail-first-listing";
 /// Stands in for raw store text that must never reach a reply or a diagnostic.
 const MARKER: &str = "raw-store-text-5f1c";
-/// Fails terminally while `<effects>.refuse` exists.
+/// Fails terminally while `<effects>.refuse` exists, as does every name starting with it.
 const REFUSED: &str = "refused";
+/// Fails terminally like [`REFUSED`]; recording its first failure in a service fails.
+const UNRECORDED_FAILURE: &str = "refused-unrecorded";
 /// Like [`REFUSED`], and retrying its failed run is refused by a schema rule quoting [`MARKER`].
 const UNRETRYABLE: &str = "unretryable";
 /// Stands in for a dependency's refusal text, which must never reach a reply or a diagnostic.
@@ -82,14 +87,16 @@ fn main() -> ExitCode {
     a_reply_the_service_sent_before_closing_is_read();
     kill_between_acceptance_and_dispatch_then_recover_only_the_pending_operation();
     the_worker_logs_failed_outcomes_and_dispatches_them_on_later_starts();
+    an_unrecorded_terminal_failure_is_logged_and_replayed_under_the_same_run();
     a_terminally_failed_run_is_inspected_and_retried_once_through_the_cli();
+    the_printed_continuation_lists_the_remaining_failed_runs();
     malformed_recovery_requests_and_store_failures_get_fixed_replies();
     println!("recovery walkthrough: ok");
     ExitCode::SUCCESS
 }
 
 /// Appends `<name> <operation> <run>` per effect, except the first of [`FAIL_EFFECT_ONCE`] and
-/// those of [`REFUSED`] while refused.
+/// those of [`REFUSED`] while refused; panics instead once `<effects>.panic` exists.
 struct EffectsFile {
     path: PathBuf,
     failed: AtomicBool,
@@ -97,10 +104,13 @@ struct EffectsFile {
 
 impl Perform for EffectsFile {
     fn perform(&self, run: &PendingRun) -> Result<(), PerformFailed> {
+        if fs::remove_file(self.path.with_extension("panic")).is_ok() {
+            panic!("verification worker stops");
+        }
         if run.name.as_str() == FAIL_EFFECT_ONCE && !self.failed.swap(true, Ordering::Relaxed) {
             return Err(PerformFailed::Transient);
         }
-        if matches!(run.name.as_str(), REFUSED | UNRETRYABLE) {
+        if run.name.as_str().starts_with(REFUSED) || run.name.as_str() == UNRETRYABLE {
             // `<cause> <dependency text>`: like a real performer, it classifies the refusal and
             // passes on only the cause.
             if let Ok(text) = fs::read_to_string(refusal(&self.path)) {
@@ -127,8 +137,23 @@ struct VerificationLedger {
     pause: Option<OperationId>,
     paused: PathBuf,
     unrecorded: AtomicBool,
+    unrecorded_failure: AtomicBool,
     /// Refuse the next listing.
     fail_listing: AtomicBool,
+    /// While it exists, the next read of failed runs or of one run fails and removes it.
+    fail_read: PathBuf,
+}
+
+impl VerificationLedger {
+    fn read_fault(&self, during: &'static str) -> Result<(), LedgerError> {
+        match fs::remove_file(&self.fail_read) {
+            Ok(()) => Err(LedgerError::Storage {
+                during,
+                cause: StorageCause::Io,
+            }),
+            Err(_) => Ok(()),
+        }
+    }
 }
 
 impl OperationLedger for VerificationLedger {
@@ -155,14 +180,25 @@ impl OperationLedger for VerificationLedger {
     }
 
     fn record_failure(&self, failed: &OperationFailed) -> Result<(), LedgerError> {
+        if failed.operation
+            == OperationId::derive(&OperationName::parse(UNRECORDED_FAILURE).unwrap())
+            && !self.unrecorded_failure.swap(true, Ordering::Relaxed)
+        {
+            return Err(LedgerError::Storage {
+                during: "record the failure",
+                cause: StorageCause::Full,
+            });
+        }
         self.inner.record_failure(failed)
     }
 
     fn failed(&self, after: Option<RunId>, limit: usize) -> Result<Vec<RunView>, LedgerError> {
+        self.read_fault("list failed runs")?;
         self.inner.failed(after, limit)
     }
 
     fn run(&self, run: RunId) -> Result<Option<RunView>, LedgerError> {
+        self.read_fault("inspect the run")?;
         self.inner.run(run)
     }
 
@@ -201,6 +237,10 @@ fn refusal(effects: &Path) -> PathBuf {
     effects.with_extension("refuse")
 }
 
+fn fail_read(effects: &Path) -> PathBuf {
+    effects.with_extension("fail-read")
+}
+
 /// Opens the ledger at `path` after adding the schema rules refusing [`FAIL_STORAGE`] and
 /// retries of [`UNRETRYABLE`].
 fn open_state(path: &Path) -> Result<SqliteLedger, Box<dyn std::error::Error>> {
@@ -237,7 +277,9 @@ fn serve(args: &[String]) -> ExitCode {
             .map(|name| OperationId::derive(&OperationName::parse(name).unwrap())),
         paused: paused(Path::new(effects)),
         unrecorded: AtomicBool::new(false),
+        unrecorded_failure: AtomicBool::new(false),
         fail_listing: AtomicBool::new(fail_listing),
+        fail_read: fail_read(Path::new(effects)),
     };
     hex_server::run(
         Path::new(config),
@@ -780,6 +822,50 @@ fn the_worker_logs_failed_outcomes_and_dispatches_them_on_later_starts() {
     assert!(log.ends_with("hex-server: stopped\n"), "{log}");
 }
 
+/// A terminal failure that cannot be recorded stops the pass with one diagnostic naming both
+/// the effect's cause and the store's; the next pass performs the same run again and records
+/// the failure.
+fn an_unrecorded_terminal_failure_is_logged_and_replayed_under_the_same_run() {
+    let mut home = Home::new();
+    let socket = home.socket();
+    let service = home.start(None);
+    fs::write(
+        refusal(&home.path("effects.log")),
+        format!("rejected {SECRET}"),
+    )
+    .unwrap();
+    let (_, operation, run) = start(&socket, UNRECORDED_FAILURE);
+    let kept = format!(
+        "hex-server: {run} failed, and stays pending under the same run: effect failed: request \
+         rejected; cannot record the failure: disk full"
+    );
+    wait_until("the unrecorded failure is logged", || {
+        service.output().contains(&kept)
+    });
+    // A later start wakes the worker (a left-over wake-up may have already): the same run
+    // fails again, and this time it is recorded.
+    start(&socket, "alpha");
+    let listed = format!(
+        "{run} {UNRECORDED_FAILURE} ({operation}): request rejected; correct its cause, then \
+         retry the run\n"
+    );
+    wait_until("the replayed failure is recorded", || {
+        hex_cli(&socket, &["failed"]).stdout == listed
+    });
+    let log = service.log.clone();
+    assert!(service.stop(libc::SIGTERM).success());
+    let log = fs::read_to_string(log).unwrap();
+    assert!(!log.contains(SECRET), "{log}");
+    let runs: Vec<&str> = log.lines().filter(|line| line.contains("run_")).collect();
+    assert_eq!(
+        runs,
+        [
+            kept,
+            format!("hex-server: {run} failed: request rejected; it stays failed until retried"),
+        ]
+    );
+}
+
 /// The real `hex-cli`, built beside `hex-server` by `cargo test --workspace`.
 fn hex_cli(socket: &Path, args: &[&str]) -> Client {
     let path = Path::new(env!("CARGO_BIN_EXE_hex-server")).with_file_name("hex-cli");
@@ -1006,17 +1092,59 @@ fn a_terminally_failed_run_is_inspected_and_retried_once_through_the_cli() {
     );
 }
 
-/// Recovery requests the CLI never sends, and a store failure during a retry, over the real
-/// socket: each gets a fixed reply; only the service log names the typed cause.
+/// One more failed run than a page holds: `hex-cli failed` prints a continuation, and running
+/// it lists the rest, each run once, without another.
+fn the_printed_continuation_lists_the_remaining_failed_runs() {
+    let mut home = Home::new();
+    let socket = home.socket();
+    let service = home.start(None);
+    fs::write(refusal(&home.path("effects.log")), "rejected").unwrap();
+    let mut runs: Vec<(RunId, String)> = (0..=FAILED_PAGE)
+        .map(|i| {
+            let name = format!("{REFUSED}-{i:02}");
+            let (_, operation, run) = start(&socket, &name);
+            let line = format!(
+                "{run} {name} ({operation}): request rejected; correct its cause, then retry the \
+                 run\n"
+            );
+            (run, line)
+        })
+        .collect();
+    wait_until("every run fails", || {
+        service
+            .output()
+            .matches("stays failed until retried")
+            .count()
+            == runs.len()
+    });
+    // The service lists runs in stored byte order.
+    runs.sort_by_key(|(run, _)| run.to_bytes());
+    let lines: Vec<&str> = runs.iter().map(|(_, line)| line.as_str()).collect();
+    let (first, rest) = lines.split_at(FAILED_PAGE);
+
+    let page = hex_cli(&socket, &["failed"]);
+    let hint = format!(
+        "more failed runs follow: `failed --after {}`\n",
+        runs[FAILED_PAGE - 1].0
+    );
+    assert_eq!(page, shown(format!("{}{hint}", first.concat())));
+    // Follow the printed instruction itself.
+    let printed = page.stdout.lines().last().unwrap();
+    let next: Vec<&str> = printed.split('`').nth(1).unwrap().split(' ').collect();
+    assert_eq!(hex_cli(&socket, &next), shown(rest.concat()));
+    assert!(service.stop(libc::SIGTERM).success());
+}
+
+/// Recovery requests the CLI never sends, and every cause of `error unavailable` (store
+/// failures while listing, inspecting and retrying, and a stopped dispatcher after a retry),
+/// over the real socket: each gets a fixed reply; only the service log names the typed cause,
+/// once per failed request.
 fn malformed_recovery_requests_and_store_failures_get_fixed_replies() {
     let mut home = Home::new();
     let socket = home.socket();
     let service = home.start(None);
-    fs::write(
-        refusal(&home.path("effects.log")),
-        format!("rejected {SECRET}"),
-    )
-    .unwrap();
+    let effects = home.path("effects.log");
+    fs::write(refusal(&effects), format!("rejected {SECRET}")).unwrap();
     let (_, operation, run) = start(&socket, UNRETRYABLE);
     let failed = format!("run {run} {operation} {UNRETRYABLE} failed rejected\n");
     wait_until("the run fails", || {
@@ -1074,9 +1202,46 @@ fn malformed_recovery_requests_and_store_failures_get_fixed_replies() {
              the run\n"
         ))
     );
+
+    // The store fails to read the failed runs, then the run.
+    for line in ["failed".to_owned(), format!("inspect {run}")] {
+        fs::write(fail_read(&effects), "").unwrap();
+        assert_eq!(request(&socket, &line), "error unavailable\n", "{line}");
+        assert!(!fail_read(&effects).exists(), "{line}");
+    }
+
+    // The worker stops (its thread panics). A retry still commits, but both it and its repeat
+    // report that nothing dispatches the new run.
+    let (_, refused, refused_run) = start(&socket, REFUSED);
+    wait_until("the refused run fails", || {
+        request(&socket, &format!("inspect {refused_run}")).ends_with(" failed rejected\n")
+    });
+    fs::write(effects.with_extension("panic"), "").unwrap();
+    // A start wakes the worker, which panics; once it is gone, a start says so.
+    wait_until("the worker is gone", || {
+        cli(&[socket.to_str().unwrap(), "start", "crash"]).stdout == "error unavailable\n"
+    });
+    assert_eq!(
+        request(&socket, &format!("retry {refused_run}")),
+        "error unavailable\n"
+    );
+    assert_eq!(
+        hex_cli(&socket, &["retry", &refused_run.to_string()]),
+        Client {
+            code: Some(1),
+            stdout: String::new(),
+            stderr: "hex-cli: the service could not answer; its log names the cause\n\
+                     hex-cli: the retry may have been accepted; repeat the same command to find \
+                     out: it never retries a run twice\n"
+                .into(),
+        }
+    );
+    let next = run_after(
+        &hex_cli(&socket, &["inspect", &refused_run.to_string()]).stdout,
+        "retried as ",
+    );
     let log = service.log.clone();
-    assert!(service.stop(libc::SIGTERM).success());
-    assert!(home.effects().is_empty());
+    service.stop(libc::SIGKILL);
 
     let log = fs::read_to_string(log).unwrap();
     assert!(!log.contains(MARKER) && !log.contains(SECRET), "{log}");
@@ -1084,9 +1249,55 @@ fn malformed_recovery_requests_and_store_failures_get_fixed_replies() {
         .lines()
         .filter(|line| line.contains("recovery request failed"))
         .collect();
+    let retry_refused = "hex-server: recovery request failed: cannot retry the failed run: \
+                         refused by a schema rule";
+    let not_dispatching = format!(
+        "hex-server: recovery request failed: {refused} is accepted, but the dispatcher \
+         stopped; it runs after a restart"
+    );
     assert_eq!(
         failures,
-        ["hex-server: recovery request failed: cannot retry the failed run: refused by a schema rule";
-            2]
+        [
+            retry_refused,
+            retry_refused,
+            "hex-server: recovery request failed: cannot list failed runs: I/O error",
+            "hex-server: recovery request failed: cannot inspect the run: I/O error",
+            &not_dispatching,
+            &not_dispatching,
+        ]
+    );
+
+    // After a restart, the repeat returns the original receipt, and the new run is dispatched.
+    fs::remove_file(refusal(&effects)).unwrap();
+    let service = home.start(None);
+    assert_eq!(
+        hex_cli(&socket, &["retry", &refused_run.to_string()]),
+        shown(format!(
+            "{refused_run} was already retried as {next} ({refused}); nothing changed\n"
+        ))
+    );
+    wait_until("the new run succeeds", || {
+        hex_cli(&socket, &["inspect", &next.to_string()]).stdout
+            == format!("{next} {REFUSED} ({refused}): succeeded\n")
+    });
+    let log = service.log.clone();
+    assert!(service.stop(libc::SIGTERM).success());
+    assert!(
+        !fs::read_to_string(log)
+            .unwrap()
+            .contains("recovery request failed")
+    );
+    let effects = home.effects();
+    let crash = OperationId::derive(&OperationName::parse("crash").unwrap());
+    assert_eq!(effects.len(), 2, "{effects:?}");
+    assert!(
+        effects.contains(&effect(REFUSED, refused, next)),
+        "{effects:?}"
+    );
+    assert!(
+        effects
+            .iter()
+            .any(|e| e.starts_with(&format!("crash {crash} "))),
+        "{effects:?}"
     );
 }

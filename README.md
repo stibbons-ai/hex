@@ -97,7 +97,9 @@ hex-cli --socket <path> retry <run>              # a new attempt at the failed r
 ```
 
 `retry` refuses unknown, pending and succeeded runs. It retries a run at most once: repeating
-it, also after a restart or a lost reply, prints the attempt the first request created. A later
+it, also after a restart or a lost reply, prints the attempt the first request created. If the
+service can no longer dispatch work, the retry and every repeat fail and its log calls for a
+restart; after it, a repeat prints that attempt. A later
 failure of that attempt has its own Run ID to retry. Output carries only IDs, operation names
 and the cause; never dependency messages. The production `hex-server` runs no operations yet,
 so these commands say there is nothing to recover.

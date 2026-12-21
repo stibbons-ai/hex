@@ -623,13 +623,14 @@ fn storage_failures_name_a_safe_cause_only() {
     );
 }
 
-/// The real ledger, except that the next listing, or the next success or retry of the set
-/// operation, is refused once, as a failed read or write, before reaching the store.
+/// The real ledger, except that the next listing, or the next success, retry or failure of the
+/// set operation, is refused once, as a failed read or write, before reaching the store.
 struct FailOnce {
     inner: SqliteLedger,
     pending: Cell<bool>,
     success: Cell<Option<OperationId>>,
     retry: Cell<Option<OperationId>>,
+    failure: Cell<Option<OperationId>>,
 }
 
 const WRITE_FAILED: LedgerError = LedgerError::Storage {
@@ -670,6 +671,10 @@ impl OperationLedger for FailOnce {
     }
 
     fn record_failure(&self, failed: &OperationFailed) -> Result<(), LedgerError> {
+        if self.failure.get() == Some(failed.operation) {
+            self.failure.set(None);
+            return Err(WRITE_FAILED);
+        }
         self.inner.record_failure(failed)
     }
 
@@ -717,6 +722,7 @@ fn failing(names: &[&str]) -> (State, FailOnce, Vec<(String, RunId)>) {
         pending: Cell::new(false),
         success: Cell::new(None),
         retry: Cell::new(None),
+        failure: Cell::new(None),
     };
     let runs = names
         .iter()
@@ -879,6 +885,66 @@ fn an_unrecorded_retry_stops_the_pass_and_keeps_the_failed_run_pending() {
     assert!(pending_runs(&ledger).is_empty());
     let done = dispatch.dispatch().unwrap();
     assert!(done.succeeded.is_empty() && effects.performed.borrow().is_empty());
+}
+
+#[test]
+fn an_unrecorded_failure_stops_the_pass_and_keeps_the_run_pending() {
+    let (_state, ledger, runs) = failing(&["alpha", "bravo", "charlie"]);
+    let [alpha, bravo, charlie] = [0, 1, 2].map(|i| runs[i].1);
+    ledger
+        .failure
+        .set(Some(OperationId::derive(&name("bravo"))));
+    let effects = Refusing {
+        refuse: RefCell::new(vec![("bravo", FailureCause::Rejected)]),
+        ..Refusing::default()
+    };
+    let dispatch = DispatchPending::new(&ledger, &effects, &FixedClock);
+    let refused = PerformFailed::Terminal(FailureCause::Rejected);
+
+    // Bravo fails terminally and that is not recorded: the pass stops there, keeping bravo
+    // pending under the same run, not failed, and never reaches charlie.
+    let Err(DispatchAborted {
+        done,
+        unrecorded: Some(Unrecorded {
+            run,
+            effect: Err(effect),
+        }),
+        cause,
+    }) = dispatch.dispatch()
+    else {
+        panic!("the pass did not stop at bravo");
+    };
+    assert_eq!((run, effect), (bravo, refused));
+    assert!(
+        matches!(
+            cause,
+            LedgerError::Storage {
+                during: "record the outcome",
+                cause: StorageCause::Io
+            }
+        ),
+        "{cause:?}"
+    );
+    assert_eq!(done.succeeded, [alpha]);
+    assert!(done.failed.is_empty());
+    assert_eq!(*effects.done.borrow(), [alpha]);
+    assert_eq!(pending_runs(&ledger), runs[1..]);
+    assert_eq!(ledger.failed(None, 10).unwrap(), []);
+
+    // The next pass performs bravo again under the same run and records its failure, then
+    // charlie.
+    let done = dispatch.dispatch().unwrap();
+    assert_eq!(done.succeeded, [charlie]);
+    assert_eq!(done.failed, [(bravo, refused)]);
+    assert!(pending_runs(&ledger).is_empty());
+    assert_eq!(
+        ledger.failed(None, 10).unwrap(),
+        [view(
+            bravo,
+            "bravo",
+            RunState::Failed(FailureCause::Rejected)
+        )]
+    );
 }
 
 /// Fails every run of the named operations terminally with their cause; records the rest.
