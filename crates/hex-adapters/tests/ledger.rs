@@ -9,8 +9,8 @@ use hex_application::{
     RegisterOperation, Registration, StartOperation,
 };
 use hex_domain::{
-    EventId, OccurredAt, OperationId, OperationName, OperationRetried, OperationState,
-    OperationSucceeded, RunId,
+    EventId, OccurredAt, OperationAccepted, OperationId, OperationName, OperationRetried,
+    OperationState, OperationSucceeded, RunId,
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -323,6 +323,89 @@ fn a_retry_that_cannot_record_its_event_changes_nothing() {
     assert_eq!(bravo_pending.unwrap().run, bravo_run);
     drop(ledger);
     assert_eq!(events(&state, bravo).len(), 1, "only bravo's acceptance");
+}
+
+/// Registers `text` directly with the given accepted event id.
+fn register(
+    ledger: &SqliteLedger,
+    id: EventId,
+    text: &str,
+) -> Result<(OperationId, RunId), LedgerError> {
+    let operation = OperationId::derive(&name(text));
+    let run = RunId::generate();
+    let accepted = OperationAccepted {
+        id,
+        operation,
+        run,
+        at: FixedClock.now(),
+    };
+    ledger
+        .register(&name(text), &accepted)
+        .map(|registration| (operation, accepted_run(registration)))
+}
+
+#[test]
+fn a_registration_that_cannot_record_its_event_changes_nothing() {
+    let state = State::new();
+    let ledger = state.open();
+    let id = EventId::generate();
+    let (alpha, alpha_run) = register(&ledger, id, "alpha").unwrap();
+
+    // The event id is taken, so the event insert fails after the operation row was written.
+    assert!(matches!(
+        register(&ledger, id, "bravo"),
+        Err(LedgerError::Storage {
+            during: "register the operation",
+            ..
+        })
+    ));
+    let pending: Vec<_> = ledger
+        .pending()
+        .unwrap()
+        .into_iter()
+        .map(|p| (p.operation, p.run))
+        .collect();
+    assert_eq!(pending, [(alpha, alpha_run)]);
+    drop(ledger);
+    let bravo = OperationId::derive(&name("bravo"));
+    assert!(events(&state, bravo).is_empty(), "no bravo events");
+    assert_eq!(
+        events(&state, alpha),
+        [("accepted".into(), alpha_run.to_bytes().to_vec(), None)]
+    );
+}
+
+#[test]
+fn a_success_that_cannot_record_its_event_changes_nothing() {
+    let state = State::new();
+    let ledger = state.open();
+    let id = EventId::generate();
+    let (alpha, alpha_run) = register(&ledger, id, "alpha").unwrap();
+
+    // The event id is taken, so the event insert fails after the state was updated.
+    let taken = OperationSucceeded {
+        id,
+        ..succeeded(alpha, alpha_run)
+    };
+    assert!(matches!(
+        ledger.record_success(&taken),
+        Err(LedgerError::Storage {
+            during: "record the success",
+            ..
+        })
+    ));
+    let pending: Vec<_> = ledger
+        .pending()
+        .unwrap()
+        .into_iter()
+        .map(|p| (p.operation, p.run))
+        .collect();
+    assert_eq!(pending, [(alpha, alpha_run)]);
+    drop(ledger);
+    assert_eq!(
+        events(&state, alpha),
+        [("accepted".into(), alpha_run.to_bytes().to_vec(), None)]
+    );
 }
 
 #[test]
