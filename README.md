@@ -130,7 +130,9 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
   the next start request or restart. An outcome that cannot be recorded, or a crash before
   recording it, leaves the original attempt pending: the next start request or restart replays
   it, including an effect that completed before its success was recorded. The walkthrough
-  checks both failures over the running worker.
+  checks that the worker logs a failed pending scan, an effect failure with a committed retry,
+  and a failed success write, then continues on later wakes. The ledger tests also check that
+  a failed retry write leaves the original attempt pending.
 
   The service walkthrough's distinct-user test needs passwordless `sudo`:
   `cargo build --locked -p hex-cli && cargo test --locked -p hex-server --test walkthrough -- --ignored`.
