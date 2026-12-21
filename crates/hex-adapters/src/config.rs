@@ -45,7 +45,8 @@ pub struct MailboxSettings {
     pub failed: String,
     /// The largest email accepted, in bytes.
     pub max_bytes: u64,
-    /// Time bound of each connection step and command.
+    /// Longest silence of each connection step and command, and its time before it must
+    /// keep a minimum transfer rate.
     pub timeout: Duration,
     /// Rescan interval when the server lacks IDLE.
     pub poll: Duration,

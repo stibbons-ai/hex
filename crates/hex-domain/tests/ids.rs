@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::str::FromStr;
 
-use hex_domain::{EventId, IdError, OperationId, OperationName, PREFIXES, RunId};
+use hex_domain::{EventId, IdError, IntakeId, OperationId, OperationName, PREFIXES, RunId};
 
 const RUN: &str = "run_01890a5d-ac96-774b-bcce-b302099a8057";
 const EVENT: &str = "evt_01890a5d-ac96-774b-bcce-b302099a8057";
@@ -18,8 +18,13 @@ fn name(text: &str) -> OperationName {
 #[test]
 fn prefixes_are_fixed_and_unique() {
     assert_eq!(
-        [OperationId::PREFIX, RunId::PREFIX, EventId::PREFIX],
-        ["op", "run", "evt"]
+        [
+            OperationId::PREFIX,
+            RunId::PREFIX,
+            EventId::PREFIX,
+            IntakeId::PREFIX
+        ],
+        ["op", "run", "evt", "intake"]
     );
     assert_eq!(
         PREFIXES.iter().collect::<HashSet<_>>().len(),

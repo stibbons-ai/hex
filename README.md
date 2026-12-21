@@ -134,19 +134,27 @@ system trusts (or one from `ca_file`), and the `MOVE` extension; without `MOVE` 
 moved and the service keeps reporting why.
 
 - **Accepted**: each email's exact bytes and its pending Intake are committed together to
-  `<state>/intake.sqlite` before the email is moved to `hex/accepted`. An email is never
-  marked read and its flags are kept: it is fetched with `BODY.PEEK[]` and moved with IMAP
-  `MOVE`, never copied and deleted.
+  `<state>/intake.sqlite` before the email is moved to `hex/accepted`, logged as `accepted:
+  Intake intake_… pending (run run_…)`: the Intake ID names the work, the Run ID its first
+  attempt. An email is never marked read and its flags are kept: it is fetched with
+  `BODY.PEEK[]` and moved with IMAP `MOVE`, never copied and deleted.
 - **Failed**: an email larger than `max_message_bytes` (25 MiB by default) can never be
   accepted. Its failure is recorded with its Run ID, logged as `INBOX <uidvalidity>/<uid>
-  refused, failed run run_…`, and the email is moved to `hex/failed`.
+  refused, failed run run_…`, and the email is moved to `hex/failed`. Its size is taken from
+  the server's listing, or from its body once the server announces that as larger; the body
+  is then not downloaded, and the email is moved after reconnecting. An oversized answer that
+  is not certainly that email's body only ends the connection.
 - **Left in INBOX**: anything else that goes wrong (connection, timeout, a full disk, a refused
   move) leaves the email where it is, to be tried again: that email after a growing delay (1
   minute, doubling up to an hour) or after a restart, other mail at once. A connection that
   fails is reopened after 1 second, doubling up to 5 minutes.
-- New mail is noticed at once with IMAP IDLE (renewed every 5 minutes); without IDLE, INBOX
-  is scanned every `poll_secs`. Each connection step and command must finish within
-  `timeout_secs`, and one email is handled at a time on a single connection.
+- New mail is noticed at once with IMAP IDLE (renewed every 5 minutes), including mail the
+  server announces while hex is busy; without IDLE, INBOX is scanned every `poll_secs`. One
+  email is handled at a time on a single connection.
+- Time bounds: a connection step or command fails after `timeout_secs` without receiving a
+  byte. Beyond its first `timeout_secs` it must average 16 KiB/s: each 16 KiB received extends
+  its deadline by a second, up to `timeout_secs` plus `max_message_bytes` at 16 KiB/s (about
+  27 minutes for 25 MiB with the defaults). A slower link cannot accept the largest emails.
 - A crash or restart loses nothing: an email whose bytes were committed but which was not yet
   moved is moved on the next start without a second Intake. The same email delivered twice is
   two deliveries; recognizing repeats is not done yet.
@@ -213,9 +221,10 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
   `crates/hex-server/tests/fixtures/tls`, valid until 2126) with isolated state. It observes
   placement and flags of read, unread and oversized mail, delivery by IDLE and by polling, a
   server without `MOVE`, a refused move, an untrusted certificate, a stalled email beside
-  another, and a kill while the peer holds the `MOVE`: the email's bytes and Intake are read
-  back through the intake store, and the restart moves it without fetching it again or adding
-  a second Intake. The Application tests cover a failed commit, which moves nothing.
+  another and a slow one, mail announced during a move or before IDLE starts, an email larger
+  than listed, an oversized literal of another email, a missing or changed UIDVALIDITY, and a
+  kill while the peer holds the `MOVE`: the email's bytes and Intake are read back through the
+  intake store, and the restart moves it without fetching it again or adding a second Intake. The Application tests cover a failed commit, which moves nothing.
 
   The service walkthrough's distinct-user test needs passwordless `sudo`:
   `cargo build --locked -p hex-cli && cargo test --locked -p hex-server --test walkthrough -- --ignored`.

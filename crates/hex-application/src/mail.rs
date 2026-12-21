@@ -12,8 +12,8 @@ use std::fmt;
 use std::io;
 
 use hex_domain::{
-    AcceptanceFailed, Category, EventId, IntakeAccepted, MailDelivery, MailSource, Placement,
-    Refusal, RunId,
+    AcceptanceFailed, Category, EventId, IntakeAccepted, IntakeId, MailDelivery, MailSource,
+    Placement, Refusal, RunId,
 };
 
 use crate::{Clock, LedgerError};
@@ -119,8 +119,12 @@ pub trait InboxSession {
 /// A delivery's recorded outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Recorded {
-    /// Its raw email is stored and its Intake pending under `run`.
-    Accepted { run: RunId, category: Category },
+    /// Its raw email is stored and its Intake `intake` pending, attempted first by `run`.
+    Accepted {
+        intake: IntakeId,
+        run: RunId,
+        category: Category,
+    },
     /// Refused for good; `run` names the failure.
     Failed { run: RunId, refusal: Refusal },
 }
@@ -130,12 +134,6 @@ impl Recorded {
         match self {
             Self::Accepted { .. } => Placement::Accepted,
             Self::Failed { .. } => Placement::Failed,
-        }
-    }
-
-    pub fn run(self) -> RunId {
-        match self {
-            Self::Accepted { run, .. } | Self::Failed { run, .. } => run,
         }
     }
 }
@@ -174,7 +172,9 @@ pub enum AcceptFailed {
     Mail(MailError),
     /// Nothing was recorded: the store failed.
     Store(LedgerError),
-    /// The outcome is recorded, but the move failed; the next attempt only moves it.
+    /// The outcome is recorded, but not moved: the move failed, or, with
+    /// [`MailError::TooLarge`], the session could not be used for it. The next attempt only
+    /// moves it.
     Unmoved {
         recorded: Recorded,
         cause: MailError,
@@ -202,9 +202,14 @@ impl fmt::Display for AcceptFailed {
         match self {
             Self::Mail(e) => e.fmt(f),
             Self::Store(e) => e.fmt(f),
-            Self::Unmoved { recorded, cause } => {
-                write!(f, "{} is recorded, but not moved: {cause}", recorded.run())
-            }
+            Self::Unmoved {
+                recorded: Recorded::Accepted { intake, .. },
+                cause,
+            } => write!(f, "Intake {intake} is recorded, but not moved: {cause}"),
+            Self::Unmoved {
+                recorded: Recorded::Failed { run, .. },
+                cause,
+            } => write!(f, "failed run {run} is recorded, but not moved: {cause}"),
         }
     }
 }
@@ -252,6 +257,7 @@ impl<'a> AcceptMail<'a> {
                 Ok(raw) => {
                     let accepted = IntakeAccepted {
                         id: EventId::generate(),
+                        intake: IntakeId::generate(),
                         run: RunId::generate(),
                         delivery,
                         category: self.category,
@@ -259,7 +265,11 @@ impl<'a> AcceptMail<'a> {
                     };
                     self.store.accept(self.source, &accepted, &raw)?
                 }
-                Err(MailError::TooLarge { size }) => self.refuse(delivery, size)?,
+                Err(MailError::TooLarge { size }) => {
+                    let recorded = self.refuse(delivery, size)?;
+                    let cause = MailError::TooLarge { size };
+                    return Err(AcceptFailed::Unmoved { recorded, cause });
+                }
                 Err(e) => return Err(AcceptFailed::Mail(e)),
             },
         };
@@ -404,6 +414,7 @@ mod tests {
             raw: &[u8],
         ) -> Result<Recorded, LedgerError> {
             let new = Recorded::Accepted {
+                intake: accepted.intake,
                 run: accepted.run,
                 category: accepted.category,
             };
@@ -507,8 +518,18 @@ mod tests {
         let mut inbox = FakeInbox::default();
         // Over the limit by its listed size: never fetched.
         let listed = accept(&store, &mut inbox, 7, LIMIT + 1).unwrap();
-        // Listed small, but its body is over the limit.
-        let fetched = accept(&store, &mut inbox, 150, 10).unwrap();
+        // Listed small, but its body is over the limit: refused, then moved by the next
+        // attempt, as the session is spent.
+        let failed = accept(&store, &mut inbox, 150, 10).unwrap_err();
+        assert!(failed.ends_session());
+        let AcceptFailed::Unmoved {
+            recorded: fetched,
+            cause: MailError::TooLarge { size: 150 },
+        } = failed
+        else {
+            panic!("{failed:?}");
+        };
+        assert_eq!(accept(&store, &mut inbox, 150, 10).unwrap(), fetched);
         assert!(matches!(
             listed,
             Recorded::Failed {
@@ -537,6 +558,7 @@ mod tests {
                 Call::Move(delivery(150), Placement::Failed),
             ]
         );
+        assert_eq!(store.outcomes.borrow().len(), 2);
     }
 
     #[test]

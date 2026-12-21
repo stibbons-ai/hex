@@ -7,8 +7,8 @@ use std::os::unix::fs::PermissionsExt;
 use hex_adapters::intake::{FILE, SqliteIntakeStore, StoredFailure, StoredIntake};
 use hex_application::{IntakeStore, LedgerError, Recorded};
 use hex_domain::{
-    AcceptanceFailed, Category, EventId, IntakeAccepted, MailDelivery, MailSource, OccurredAt,
-    Refusal, RunId, Uid, UidValidity,
+    AcceptanceFailed, Category, EventId, IntakeAccepted, IntakeId, MailDelivery, MailSource,
+    OccurredAt, Refusal, RunId, Uid, UidValidity,
 };
 use tempfile::TempDir;
 
@@ -28,6 +28,7 @@ fn delivery(validity: u32, uid: u32) -> MailDelivery {
 fn accepted(delivery: MailDelivery) -> IntakeAccepted {
     IntakeAccepted {
         id: EventId::generate(),
+        intake: IntakeId::generate(),
         run: RunId::generate(),
         delivery,
         category: Category::Er,
@@ -56,6 +57,7 @@ fn each_delivery_keeps_its_first_outcome_across_reopening() {
     {
         let store = SqliteIntakeStore::open(dir.path()).unwrap();
         let want = Recorded::Accepted {
+            intake: first.intake,
             run: first.run,
             category: Category::Er,
         };
@@ -109,6 +111,7 @@ fn each_delivery_keeps_its_first_outcome_across_reopening() {
     assert_eq!(
         store.recorded(&source, delivery(1, 1)).unwrap(),
         Some(Recorded::Accepted {
+            intake: first.intake,
             run: first.run,
             category: Category::Er
         })
@@ -118,6 +121,7 @@ fn each_delivery_keeps_its_first_outcome_across_reopening() {
     assert_eq!(
         intakes[0],
         StoredIntake {
+            id: first.intake,
             run: first.run,
             delivery: delivery(1, 1),
             category: Category::Er,

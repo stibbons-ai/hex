@@ -12,8 +12,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use hex_application::{IntakeStore, LedgerError, Recorded, StorageCause};
 use hex_domain::{
-    AcceptanceFailed, Category, EventId, IntakeAccepted, MailDelivery, MailSource, OccurredAt,
-    Refusal, RunId, Uid, UidValidity,
+    AcceptanceFailed, Category, EventId, IntakeAccepted, IntakeId, MailDelivery, MailSource,
+    OccurredAt, Refusal, RunId, Uid, UidValidity,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Row, Transaction, TransactionBehavior};
@@ -28,7 +28,11 @@ const SCHEMA_VERSION: i64 = 1;
 
 const SCHEMA: &str = "
 CREATE TABLE intakes (
-    run BLOB PRIMARY KEY CHECK (length(run) = 16),
+    id BLOB PRIMARY KEY CHECK (length(id) = 16),
+    -- The current attempt; a retry (#86) replaces it.
+    run BLOB NOT NULL UNIQUE CHECK (length(run) = 16),
+    -- Completion (#89) adds its state.
+    state TEXT NOT NULL CHECK (state IN ('pending')),
     source TEXT NOT NULL,
     uid_validity INTEGER NOT NULL CHECK (uid_validity BETWEEN 1 AND 4294967295),
     uid INTEGER NOT NULL CHECK (uid BETWEEN 1 AND 4294967295),
@@ -51,8 +55,11 @@ CREATE TABLE acceptance_failures (
 CREATE TABLE intake_events (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     kind TEXT NOT NULL CHECK (kind IN ('accepted', 'refused')),
+    -- The Intake an `accepted` event registered; absent for `refused`.
+    intake BLOB REFERENCES intakes (id),
     run BLOB NOT NULL CHECK (length(run) = 16),
-    occurred_at INTEGER NOT NULL CHECK (occurred_at >= 0)
+    occurred_at INTEGER NOT NULL CHECK (occurred_at >= 0),
+    CHECK ((kind = 'accepted') = (intake IS NOT NULL))
 ) STRICT;
 CREATE TRIGGER intake_events_never_change BEFORE UPDATE ON intake_events
 BEGIN SELECT RAISE(ABORT, 'intake events are immutable'); END;
@@ -64,6 +71,8 @@ PRAGMA user_version = 1;
 /// A stored accepted delivery: its pending Intake work and exact raw email.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredIntake {
+    pub id: IntakeId,
+    /// The Intake's current attempt.
     pub run: RunId,
     pub delivery: MailDelivery,
     pub category: Category,
@@ -122,7 +131,7 @@ impl SqliteIntakeStore {
         let connection = self.connection();
         let mut statement = connection
             .prepare(
-                "SELECT run, uid_validity, uid, category, raw FROM intakes
+                "SELECT run, uid_validity, uid, category, raw, id FROM intakes
                  WHERE source = ?1 ORDER BY rowid",
             )
             .map_err(storage(during))?;
@@ -133,6 +142,7 @@ impl SqliteIntakeStore {
         while let Some(row) = rows.next().map_err(storage(during))? {
             let column = |i| row.get_ref(i).map_err(storage(during));
             found.push(StoredIntake {
+                id: id(column(5)?, IntakeId::from_bytes, "intake id")?,
                 run: id(column(0)?, RunId::from_bytes, "run id")?,
                 delivery: delivery(row, 1, during)?,
                 category: category(column(3)?)?,
@@ -218,7 +228,7 @@ fn recorded(
     let key = (source.as_str(), delivery.validity.get(), delivery.uid.get());
     let mut accepted = tx
         .prepare(
-            "SELECT run, category FROM intakes
+            "SELECT id, run, category FROM intakes
              WHERE source = ?1 AND uid_validity = ?2 AND uid = ?3",
         )
         .map_err(storage(during))?;
@@ -226,8 +236,9 @@ fn recorded(
     if let Some(row) = rows.next().map_err(storage(during))? {
         let column = |i| row.get_ref(i).map_err(storage(during));
         return Ok(Some(Recorded::Accepted {
-            run: id(column(0)?, RunId::from_bytes, "run id")?,
-            category: category(column(1)?)?,
+            intake: id(column(0)?, IntakeId::from_bytes, "intake id")?,
+            run: id(column(1)?, RunId::from_bytes, "run id")?,
+            category: category(column(2)?)?,
         }));
     }
     let mut failed = tx
@@ -266,11 +277,19 @@ fn append_event(
     tx: &Transaction<'_>,
     during: &'static str,
     kind: &str,
+    intake: Option<IntakeId>,
     (id, run, at): (EventId, RunId, OccurredAt),
 ) -> Result<(), LedgerError> {
     tx.execute(
-        "INSERT INTO intake_events (id, kind, run, occurred_at) VALUES (?1, ?2, ?3, ?4)",
-        (id.to_bytes(), kind, run.to_bytes(), millis(at)?),
+        "INSERT INTO intake_events (id, kind, intake, run, occurred_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        (
+            id.to_bytes(),
+            kind,
+            intake.map(IntakeId::to_bytes),
+            run.to_bytes(),
+            millis(at)?,
+        ),
     )
     .map_err(storage(during))?;
     Ok(())
@@ -317,6 +336,7 @@ impl IntakeStore for SqliteIntakeStore {
         let during = "accept the email";
         let IntakeAccepted {
             id,
+            intake,
             run,
             delivery,
             category,
@@ -324,9 +344,11 @@ impl IntakeStore for SqliteIntakeStore {
         } = *accepted;
         self.record(during, source, delivery, |tx| {
             tx.execute(
-                "INSERT INTO intakes (run, source, uid_validity, uid, category, raw, accepted_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO intakes
+                     (id, run, state, source, uid_validity, uid, category, raw, accepted_at)
+                 VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6, ?7, ?8)",
                 (
+                    intake.to_bytes(),
                     run.to_bytes(),
                     source.as_str(),
                     delivery.validity.get(),
@@ -337,8 +359,12 @@ impl IntakeStore for SqliteIntakeStore {
                 ),
             )
             .map_err(storage(during))?;
-            append_event(tx, during, "accepted", (id, run, at))?;
-            Ok(Recorded::Accepted { run, category })
+            append_event(tx, during, "accepted", Some(intake), (id, run, at))?;
+            Ok(Recorded::Accepted {
+                intake,
+                run,
+                category,
+            })
         })
     }
 
@@ -372,7 +398,7 @@ impl IntakeStore for SqliteIntakeStore {
                 ),
             )
             .map_err(storage(during))?;
-            append_event(tx, during, "refused", (id, run, at))?;
+            append_event(tx, during, "refused", None, (id, run, at))?;
             Ok(Recorded::Failed { run, refusal })
         })
     }
