@@ -158,6 +158,14 @@ impl Tls {
         Self::trusting(RootCertStore::empty(), &[])
     }
 
+    /// TLS trusting only `cert`, for a loopback peer presenting it.
+    #[cfg(test)]
+    pub(crate) fn trusting_cert(cert: rustls::pki_types::CertificateDer<'static>) -> Self {
+        let mut store = RootCertStore::empty();
+        store.add(cert.clone()).expect("a valid test certificate");
+        Self::trusting(store, &[cert])
+    }
+
     fn trusting(store: RootCertStore, found: &[rustls::pki_types::CertificateDer<'_>]) -> Self {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = ClientConfig::builder_with_provider(provider.clone())
@@ -424,7 +432,108 @@ impl Write for Stream {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use rustls::{ServerConfig, ServerConnection};
+
     use super::*;
+
+    /// A self-signed `localhost` certificate (valid until 2126) and its key, for loopback only.
+    const CERT: &str = include_str!("../tests/fixtures/localhost.cert.pem");
+    const KEY: &str = include_str!("../tests/fixtures/localhost.key.pem");
+
+    type TlsServer = StreamOwned<ServerConnection, TcpStream>;
+
+    /// Serves one TLS connection on loopback with the fixture certificate; returns its port
+    /// and client TLS trusting only that certificate.
+    fn tls_peer(serve: impl FnOnce(TlsServer) + Send + 'static) -> (u16, Tls) {
+        let cert = CertificateDer::from_pem_slice(CERT.as_bytes()).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(KEY.as_bytes()).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key)
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let connection = ServerConnection::new(Arc::new(config)).unwrap();
+            serve(StreamOwned::new(connection, tcp));
+        });
+        (port, Tls::trusting_cert(cert))
+    }
+
+    #[test]
+    fn json_calls_complete_a_tls_handshake() {
+        let (port, tls) = tls_peer(|mut tls| {
+            let mut reader = BufReader::new(&mut tls);
+            let (mut line, mut length) = (String::new(), 0);
+            while reader.read_line(&mut line).unwrap() > 2 {
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                    length = n.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            assert_eq!(body, br#"{"q":1}"#);
+            let reply = r#"{"ok":true}"#;
+            write!(
+                tls,
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+            tls.conn.send_close_notify();
+            tls.flush().unwrap();
+        });
+        let called = post_json(
+            &agent(Some(&tls), Duration::from_secs(5)),
+            &format!("https://localhost:{port}/api/x"),
+            &[],
+            &serde_json::json!({"q": 1}),
+        );
+        assert_eq!(called, Ok((200, br#"{"ok":true}"#.to_vec())));
+    }
+
+    #[test]
+    fn websockets_complete_a_tls_handshake() {
+        let (port, tls) = tls_peer(|tls| {
+            let mut socket = tungstenite::accept(tls).unwrap();
+            let message = socket.read().unwrap();
+            socket.send(message).unwrap();
+        });
+        let url = Url::websocket(&format!("wss://localhost:{port}/link")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stream = Stream::connect(&url, Some(&tls), deadline, &mut Dialer::default(), &|| {
+            false
+        })
+        .unwrap();
+        let mut handshake = tungstenite::client::client(url.as_str(), stream);
+        let mut socket = loop {
+            match handshake {
+                Ok((socket, _)) => break socket,
+                Err(tungstenite::HandshakeError::Interrupted(mid)) => handshake = mid.handshake(),
+                Err(tungstenite::HandshakeError::Failure(e)) => panic!("handshake: {e}"),
+            }
+        };
+        socket
+            .get_mut()
+            .established(Duration::from_secs(5), Duration::from_secs(5))
+            .unwrap();
+        socket.send(tungstenite::Message::text("over TLS")).unwrap();
+        assert_eq!(
+            socket.read().unwrap(),
+            tungstenite::Message::text("over TLS")
+        );
+    }
 
     #[test]
     fn urls_are_secure_or_loopback() {

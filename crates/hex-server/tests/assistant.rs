@@ -45,6 +45,8 @@ enum Model {
     #[default]
     Answers,
     Down,
+    /// Holds each request until the test sets another mode, at most 30 s.
+    Stalled,
 }
 
 /// One request the HTTP peer received.
@@ -103,6 +105,7 @@ impl HttpPeer {
     fn set(&self, typing: Typing, model: Model) {
         let mut state = self.state.0.lock().unwrap();
         (state.typing, state.model) = (typing, model);
+        self.state.1.notify_all();
     }
 
     fn seen(&self, path: &str) -> Vec<Seen> {
@@ -160,6 +163,15 @@ fn serve_http(stream: TcpStream, state: &(Mutex<PeerState>, Condvar), ws_port: u
             body,
         });
         changed.notify_all();
+        if path == "/v1/messages" {
+            let held = Instant::now() + Duration::from_secs(30);
+            while matches!(state.model, Model::Stalled) && Instant::now() < held {
+                state = changed
+                    .wait_timeout(state, Duration::from_millis(100))
+                    .unwrap()
+                    .0;
+            }
+        }
         match path.as_str() {
             "/api/apps.connections.open" => (
                 200,
@@ -192,6 +204,7 @@ fn serve_http(stream: TcpStream, state: &(Mutex<PeerState>, Condvar), ws_port: u
                     json!({"error": {"message": format!("{CANARY} provider detail")}}),
                     false,
                 ),
+                Model::Stalled => (503, json!({}), false),
             },
             _ => (404, json!({}), false),
         }
@@ -514,6 +527,62 @@ fn unusable_assistant_settings_fail_closed() {
         peer.state.0.lock().unwrap().seen.is_empty(),
         "a peer was called"
     );
+}
+
+/// While the model is busy, every envelope is still acknowledged at once (`Slack::send` waits
+/// at most 10 s for each). Past 16 waiting requests, further ones are dropped and logged; the
+/// rest are answered once each, in their own threads.
+#[test]
+fn a_busy_model_never_holds_acknowledgements_and_overflow_is_dropped() {
+    let ws = WsPeer::start();
+    let peer = HttpPeer::start(ws.port);
+    let home = Home::new();
+    let service = home.spawn(&home.configure(peer.port, |c| c), &TOKENS);
+    let mut slack = ws.next();
+    peer.set(Typing::Unsupported, Model::Stalled);
+    let ts = |n: usize| format!("{}.000100", 600 + n);
+
+    slack.dm(USER, "QUESTION-0 in flight", &ts(0), None);
+    peer.wait_for("/v1/messages", 1);
+    for n in 1..=16 {
+        slack.dm(USER, &format!("QUESTION-{n} waiting"), &ts(n), None);
+    }
+    // Two over the limit: the second is acknowledged only if the first's drop did not block.
+    for n in 17..=18 {
+        slack.dm(USER, &format!("QUESTION-{n} overflow"), &ts(n), None);
+    }
+
+    peer.set(Typing::Unsupported, Model::Answers);
+    peer.wait_for("/api/chat.postMessage", 17);
+    // SAFETY: plain kill(2) on our own child's pid.
+    assert_eq!(unsafe { libc::kill(service.pid(), libc::SIGTERM) }, 0);
+    assert_eq!(service.exit_code(), Some(0));
+
+    let asked = peer.seen("/v1/messages");
+    assert_eq!(asked.len(), 17);
+    assert!(
+        asked
+            .iter()
+            .all(|a| !a.body.to_string().contains("overflow")),
+        "a dropped request reached the model"
+    );
+    let mut answered: Vec<String> = peer
+        .seen("/api/chat.postMessage")
+        .iter()
+        .map(|p| p.body["thread_ts"].as_str().unwrap().to_owned())
+        .collect();
+    answered.sort();
+    assert_eq!(answered, (0..=16).map(ts).collect::<Vec<_>>());
+
+    let log = home.stderr();
+    assert_clean(&log);
+    assert_eq!(
+        log.matches("assistant: request dropped: 16 already waiting")
+            .count(),
+        2,
+        "{log}"
+    );
+    assert_eq!(log.matches("reply posted").count(), 17, "{log}");
 }
 
 #[test]

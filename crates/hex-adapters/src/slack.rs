@@ -346,17 +346,19 @@ impl SocketMode<'_> {
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) =>
                 {
-                    let silent = heard.elapsed();
-                    if silent >= DEAD_AFTER {
-                        return Ended::Reconnect("no traffic from Slack");
-                    }
-                    if silent >= PING_AFTER && !pinged {
-                        pinged = true;
-                        if let Err(e) = socket.send(Message::Ping(Default::default())) {
-                            return Ended::Failed(format!("ping not sent: {}", ws_error(&e)));
+                    match liveness(heard.elapsed(), pinged) {
+                        Liveness::Dead => return Ended::Reconnect("no traffic from Slack"),
+                        Liveness::Ping => {
+                            pinged = true;
+                            if let Err(e) = socket.send(Message::Ping(Default::default())) {
+                                return Ended::Failed(format!("ping not sent: {}", ws_error(&e)));
+                            }
                         }
-                    } else if let Err(e) = socket.flush() {
-                        return Ended::Failed(format!("write failed: {}", ws_error(&e)));
+                        Liveness::Wait => {
+                            if let Err(e) = socket.flush() {
+                                return Ended::Failed(format!("write failed: {}", ws_error(&e)));
+                            }
+                        }
                     }
                 }
                 Err(e) => return Ended::Failed(format!("read failed: {}", ws_error(&e))),
@@ -456,6 +458,25 @@ impl SocketMode<'_> {
             Err(denied) => diagnose!("hex-server: slack: event ignored: {denied}"),
         }
         Ok(Handled::Other)
+    }
+}
+
+/// What a quiet connection does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Liveness {
+    Wait,
+    Ping,
+    Dead,
+}
+
+/// After `silent` without traffic: ping once after [`PING_AFTER`], give up at [`DEAD_AFTER`].
+fn liveness(silent: Duration, pinged: bool) -> Liveness {
+    if silent >= DEAD_AFTER {
+        Liveness::Dead
+    } else if silent >= PING_AFTER && !pinged {
+        Liveness::Ping
+    } else {
+        Liveness::Wait
     }
 }
 
@@ -730,5 +751,22 @@ mod tests {
             &serde_json::json!({}),
         );
         assert_eq!(called.err(), Some(ChannelError::Timeout));
+    }
+
+    #[test]
+    fn a_quiet_connection_pings_once_then_reconnects() {
+        let s = Duration::from_secs;
+        for (silent, pinged, want) in [
+            (s(0), false, Liveness::Wait),
+            (s(30) - Duration::from_millis(1), false, Liveness::Wait),
+            (s(30), false, Liveness::Ping),
+            (s(30), true, Liveness::Wait),
+            (s(60) - Duration::from_millis(1), false, Liveness::Ping),
+            (s(60) - Duration::from_millis(1), true, Liveness::Wait),
+            (s(60), true, Liveness::Dead),
+            (s(60), false, Liveness::Dead),
+        ] {
+            assert_eq!(liveness(silent, pinged), want, "{silent:?} {pinged}");
+        }
     }
 }
