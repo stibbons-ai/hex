@@ -330,6 +330,18 @@ test("workflows agree on the switches, the replaced events and the build and sta
     // Required check names (repository ruleset).
     if (check) assert.ok(body.startsWith(`    name: ${check}\n`), `${id} name changed`);
   }
+  // accounts and licences run hosted unconditionally and are required checks under stable names:
+  // a job-level if: would skip them while reporting success; a rename leaves the ruleset waiting.
+  const accounts = job("hex-sync.yml", "accounts");
+  assert.ok(accounts?.startsWith("    name: accounts (${{ matrix.os }})\n"), "accounts missing or renamed");
+  assert.match(accounts, /^        os: \[ubuntu-latest, macos-latest\]$/m, "accounts platforms changed");
+  assert.match(accounts, /^    runs-on: \$\{\{ matrix\.os \}\}$/m, "accounts runs-on changed");
+  const licences = job("hex-sync.yml", "licences");
+  assert.ok(licences, "licences missing");
+  assert.doesNotMatch(licences, /^    name:/m, "licences renamed");
+  for (const [id, body] of [["accounts", accounts], ["licences", licences]]) {
+    assert.doesNotMatch(body, /^    if:/m, `${id} gained a job-level if:`);
+  }
   // Each build job runs only when its switch is on, for the run attempt the gate approved.
   for (const [id, v] of [["linux", SWITCHES[0]], ["macos", SWITCHES[1]]]) {
     assert.ok(
