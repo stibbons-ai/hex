@@ -577,7 +577,7 @@ fn read_request(stream: &mut UnixStream) -> Result<Vec<u8>, RequestError> {
     }
 }
 
-fn euid() -> u32 {
+pub(crate) fn euid() -> u32 {
     // SAFETY: `geteuid` cannot fail.
     unsafe { libc::geteuid() }
 }
