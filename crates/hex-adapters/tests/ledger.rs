@@ -702,6 +702,37 @@ fn pending_runs(ledger: &FailOnce) -> Vec<(String, RunId)> {
 }
 
 #[test]
+fn an_unreadable_listing_stops_the_pass_before_any_effect() {
+    let (_state, ledger, runs) = failing(&["alpha", "bravo"]);
+    ledger.pending.set(true);
+    let effects = Scripted::default();
+    let dispatch = DispatchPending::new(&ledger, &effects, &FixedClock);
+
+    let Err(DispatchAborted {
+        done,
+        unrecorded: None,
+        cause,
+    }) = dispatch.dispatch()
+    else {
+        panic!("the pass did not stop at the listing");
+    };
+    assert!(
+        matches!(cause, LedgerError::Corrupt("pending run")),
+        "{cause:?}"
+    );
+    assert!(done.succeeded.is_empty() && done.failed.is_empty());
+    assert!(effects.performed.borrow().is_empty());
+    assert_eq!(pending_runs(&ledger), runs);
+
+    // The next pass dispatches every run, under the runs they were accepted with.
+    let done = dispatch.dispatch().unwrap();
+    let accepted: Vec<RunId> = runs.iter().map(|r| r.1).collect();
+    assert_eq!(done.succeeded, accepted);
+    assert_eq!(effects.performed.take(), runs);
+    assert!(pending_runs(&ledger).is_empty());
+}
+
+#[test]
 fn an_unrecorded_success_stops_the_pass_and_repeats_under_the_same_run() {
     let (_state, ledger, runs) = failing(&["alpha", "bravo", "charlie", "delta"]);
     let [alpha, bravo, charlie, delta] = [0, 1, 2, 3].map(|i| runs[i].1);
