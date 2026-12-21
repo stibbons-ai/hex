@@ -149,13 +149,23 @@ impl Tls {
         if store.is_empty() {
             return Err(TlsError::NoTrustedRoots);
         }
+        Ok(Self::trusting(store, &found))
+    }
+
+    /// TLS trusting no root at all: every handshake fails, for peers that never finish one.
+    #[cfg(test)]
+    pub(crate) fn trusting_nothing() -> Self {
+        Self::trusting(RootCertStore::empty(), &[])
+    }
+
+    fn trusting(store: RootCertStore, found: &[rustls::pki_types::CertificateDer<'_>]) -> Self {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .expect("aws-lc-rs supports the default protocol versions")
             .with_root_certificates(store)
             .with_no_client_auth();
-        Ok(Self {
+        Self {
             roots: Arc::new(
                 found
                     .iter()
@@ -164,7 +174,7 @@ impl Tls {
             ),
             config: Arc::new(config),
             provider,
-        })
+        }
     }
 }
 
@@ -237,16 +247,57 @@ const POLL: Duration = Duration::from_millis(250);
 pub struct Dialer(Option<JoinHandle<()>>);
 
 /// A WebSocket transport: TCP, with TLS for `wss`. While connecting, every read and write
-/// fails with `TimedOut` once the deadline has passed, and with `WouldBlock` after waiting
+/// fails with `TimedOut` once the deadline has passed, and with `WouldBlock` after about
 /// [`POLL`], so a stalled or trickling peer cannot hold the caller.
-pub struct Stream {
-    inner: Inner,
-    deadline: Option<Instant>,
-}
+pub struct Stream(Inner);
 
 enum Inner {
-    Plain(TcpStream),
-    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+    Plain(Socket),
+    Tls(Box<StreamOwned<ClientConnection, Socket>>),
+}
+
+/// The TCP connection. rustls loops on it until its handshake completes, so the connecting
+/// limits are enforced here, per raw read and write, not only per call on [`Stream`].
+struct Socket {
+    tcp: TcpStream,
+    /// Set while connecting.
+    deadline: Option<Instant>,
+    /// When the current call on [`Stream`] has had its [`POLL`].
+    turn_ends: Instant,
+}
+
+impl Socket {
+    fn check(&self) -> io::Result<()> {
+        let Some(deadline) = self.deadline else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        if now >= deadline {
+            Err(io::ErrorKind::TimedOut.into())
+        } else if now >= self.turn_ends {
+            Err(io::ErrorKind::WouldBlock.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Read for Socket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.check()?;
+        self.tcp.read(buf)
+    }
+}
+
+impl Write for Socket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.check()?;
+        self.tcp.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.flush()
+    }
 }
 
 impl Stream {
@@ -289,39 +340,44 @@ impl Stream {
         tcp.set_read_timeout(Some(POLL))?;
         tcp.set_write_timeout(Some(POLL))?;
         tcp.set_nodelay(true)?;
+        let socket = Socket {
+            tcp,
+            deadline: Some(deadline),
+            turn_ends: deadline,
+        };
         let inner = if url.secure {
             let tls = tls.ok_or_else(|| refused("TLS is not configured"))?;
             let name = ServerName::try_from(url.host.clone())
                 .map_err(|_| refused("not a TLS server name"))?;
             let connection = ClientConnection::new(tls.config.clone(), name)
                 .map_err(|_| refused("TLS setup failed"))?;
-            Inner::Tls(Box::new(StreamOwned::new(connection, tcp)))
+            Inner::Tls(Box::new(StreamOwned::new(connection, socket)))
         } else {
-            Inner::Plain(tcp)
+            Inner::Plain(socket)
         };
-        Ok(Self {
-            inner,
-            deadline: Some(deadline),
-        })
+        Ok(Self(inner))
     }
 
     /// Ends connecting: no deadline any more, and each read and write waits at most `read` and
     /// `write`.
     pub fn established(&mut self, read: Duration, write: Duration) -> io::Result<()> {
-        self.deadline = None;
-        let tcp = match &self.inner {
-            Inner::Plain(tcp) => tcp,
-            Inner::Tls(tls) => &tls.sock,
-        };
-        tcp.set_read_timeout(Some(read))?;
-        tcp.set_write_timeout(Some(write))
+        let socket = self.socket();
+        socket.deadline = None;
+        socket.tcp.set_read_timeout(Some(read))?;
+        socket.tcp.set_write_timeout(Some(write))
     }
 
-    fn within_deadline(&self) -> io::Result<()> {
-        match self.deadline {
-            Some(deadline) if Instant::now() >= deadline => Err(io::ErrorKind::TimedOut.into()),
-            _ => Ok(()),
+    fn socket(&mut self) -> &mut Socket {
+        match &mut self.0 {
+            Inner::Plain(socket) => socket,
+            Inner::Tls(tls) => &mut tls.sock,
         }
+    }
+
+    /// Starts a read or write: while connecting, it gets [`POLL`] (plus one raw wait).
+    fn turn(&mut self) -> &mut Inner {
+        self.socket().turn_ends = Instant::now() + POLL;
+        &mut self.0
     }
 }
 
@@ -343,8 +399,7 @@ fn dial(host: &str, port: u16, deadline: Instant) -> io::Result<TcpStream> {
 
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.within_deadline()?;
-        match &mut self.inner {
+        match self.turn() {
             Inner::Plain(s) => s.read(buf),
             Inner::Tls(s) => s.read(buf),
         }
@@ -353,16 +408,14 @@ impl Read for Stream {
 
 impl Write for Stream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.within_deadline()?;
-        match &mut self.inner {
+        match self.turn() {
             Inner::Plain(s) => s.write(buf),
             Inner::Tls(s) => s.write(buf),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.within_deadline()?;
-        match &mut self.inner {
+        match self.turn() {
             Inner::Plain(s) => s.flush(),
             Inner::Tls(s) => s.flush(),
         }

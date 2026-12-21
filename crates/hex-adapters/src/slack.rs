@@ -588,8 +588,8 @@ mod tests {
         }
     }
 
-    /// A Web API peer whose `apps.connections.open` always hands out `ws://127.0.0.1:{ws_port}`.
-    fn api(ws_port: u16) -> Url {
+    /// A Web API peer whose `apps.connections.open` always hands out `ws_url`.
+    fn api(ws_url: String) -> Url {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         thread::spawn(move || {
@@ -605,7 +605,7 @@ mod tests {
                     line.clear();
                 }
                 reader.read_exact(&mut vec![0; length]).unwrap();
-                let body = format!(r#"{{"ok":true,"url":"ws://127.0.0.1:{ws_port}/link"}}"#);
+                let body = format!(r#"{{"ok":true,"url":"{ws_url}"}}"#);
                 let _ = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -616,21 +616,24 @@ mod tests {
         Url::http(&format!("http://127.0.0.1:{port}/api")).unwrap()
     }
 
-    /// Opens against a WebSocket peer at `ws_port`; returns the outcome and how long it took.
+    /// Opens against a WebSocket peer at `scheme://127.0.0.1:{port}`; returns the outcome and
+    /// how long it took.
     fn open(
-        ws_port: u16,
+        scheme: &str,
+        port: u16,
         within: Duration,
         shutdown: &ShutdownSignal,
     ) -> (Result<WebSocket<Stream>, Ended>, Duration) {
         let settings = SlackSettings {
-            api: api(ws_port),
+            api: api(format!("{scheme}://127.0.0.1:{port}/link")),
             ..settings()
         };
         let app = Secret::parse("xapp-x", "xapp-").unwrap();
+        let tls = Tls::trusting_nothing();
         let socket_mode = SocketMode {
             settings: &settings,
             app: &app,
-            tls: None,
+            tls: Some(&tls),
             shutdown,
         };
         let started = Instant::now();
@@ -642,55 +645,71 @@ mod tests {
         (opened, started.elapsed())
     }
 
+    /// A peer answering every connection with `pattern`, repeated one byte every 40 ms, so a
+    /// handshake never completes; it hangs up after 4 s, so a regression fails instead of hanging.
+    fn trickler(pattern: &'static [u8]) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                thread::spawn(move || {
+                    for byte in pattern.iter().cycle().take(100) {
+                        if stream.write_all(&[*byte]).is_err() {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(40));
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// The start of a 16 KiB TLS handshake record, then its body.
+    const TLS_RECORD: &[u8] = b"\x16\x03\x03\x40\x00\0\0\0\0\0\0\0\0\0\0\0";
+
     #[test]
     fn a_stalled_or_trickling_handshake_ends_at_one_deadline() {
         let shutdown = ShutdownSignal::install().unwrap();
         // Accepted by the kernel, never answered.
         let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
-        // Answers the handshake one byte at a time, never finishing it.
-        let trickling = TcpListener::bind("127.0.0.1:0").unwrap();
-        let trickling_port = trickling.local_addr().unwrap().port();
-        thread::spawn(move || {
-            for stream in trickling.incoming() {
-                let mut stream = stream.unwrap();
-                thread::spawn(move || {
-                    for byte in b"HTTP/1.1 101 Switching Protocols\r\n".iter().cycle() {
-                        if stream.write_all(&[*byte]).is_err() {
-                            return;
-                        }
-                        thread::sleep(Duration::from_millis(20));
-                    }
-                });
-            }
-        });
-        for port in [stalled.local_addr().unwrap().port(), trickling_port] {
-            let (opened, took) = open(port, Duration::from_millis(600), &shutdown);
+        for (scheme, port) in [
+            ("ws", stalled.local_addr().unwrap().port()),
+            ("ws", trickler(b"HTTP/1.1 101 Switching Protocols\r\n")),
+            ("wss", stalled.local_addr().unwrap().port()),
+            // rustls reads a trickling TLS handshake in one loop.
+            ("wss", trickler(TLS_RECORD)),
+        ] {
+            let (opened, took) = open(scheme, port, Duration::from_millis(600), &shutdown);
             match opened {
                 Err(Ended::Failed(why)) => assert_eq!(why, "handshake: I/O: timed out"),
-                other => panic!("{:?}", other.map(drop)),
+                other => panic!("{scheme} {:?}", other.map(drop)),
             }
-            assert!(took < Duration::from_secs(2), "{took:?}");
+            assert!(took < Duration::from_secs(2), "{scheme} {took:?}");
         }
     }
 
     #[test]
     fn shutdown_ends_an_open_in_progress() {
-        let shutdown = ShutdownSignal::install().unwrap();
         let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = stalled.local_addr().unwrap().port();
-        let (opened, took) = thread::scope(|scope| {
-            scope.spawn(|| {
-                thread::sleep(Duration::from_millis(300));
-                shutdown.raise();
+        for (scheme, port) in [("ws", port), ("wss", trickler(TLS_RECORD))] {
+            let shutdown = ShutdownSignal::install().unwrap();
+            let (opened, took) = thread::scope(|scope| {
+                scope.spawn(|| {
+                    thread::sleep(Duration::from_millis(300));
+                    shutdown.raise();
+                });
+                open(scheme, port, Duration::from_secs(30), &shutdown)
             });
-            open(port, Duration::from_secs(30), &shutdown)
-        });
-        assert!(
-            matches!(opened, Err(Ended::Shutdown)),
-            "{:?}",
-            opened.map(drop)
-        );
-        assert!(took < Duration::from_secs(2), "{took:?}");
+            assert!(
+                matches!(opened, Err(Ended::Shutdown)),
+                "{scheme} {:?}",
+                opened.map(drop)
+            );
+            assert!(took < Duration::from_secs(2), "{scheme} {took:?}");
+        }
     }
 
     #[test]
