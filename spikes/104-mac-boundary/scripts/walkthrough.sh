@@ -178,7 +178,9 @@ roots() { # roots DIR: fresh empty roots, prints the config header
   printf 'state=%s\noutbox=%s\nsocket=%s\n' "$1/state" "$1/outbox" "$1/state/control.sock"
 }
 RT=$FIX/roots
-mkdir -p "$RT/conf"
+mkdir -p "$RT/conf" "$RT/bin"
+# Confined runs execute a disposable copy of the probe, never the build output itself.
+cp "$PROBE" "$RT/bin/probe"
 for i in 1 2 3 4 5 6; do
   H=$RT/host-$i
   { roots "$H"; root_probes "$H" | sed -n "${i}p"; } > "$RT/conf/host-$i.conf"
@@ -192,9 +194,9 @@ cp "$RT/conf/svc.conf" "$RT/conf/svc-replace.conf"
 root_probes "$S" | sed -n 1,5p >> "$RT/conf/svc.conf"
 root_probes "$S" | sed -n 6p >> "$RT/conf/svc-replace.conf"
 confined() { # confined ROOT CONF
-  sandbox-exec -f "$SPIKE/native/probe.sb" -D "PROGRAM=$PROBE" -D "CONFIG=$RT/conf" \
+  sandbox-exec -f "$SPIKE/native/probe.sb" -D "PROGRAM=$RT/bin/probe" -D "CONFIG=$RT/conf" \
     -D "STATE=$1/state" -D "OUTBOX=$1/outbox" -D "SOCKET=$1/state/control.sock" \
-    "$PROBE" check "$RT/conf/$2"
+    "$RT/bin/probe" check "$RT/conf/$2"
 }
 confined "$S" svc.conf > "$RT/svc.txt"
 mkdir "$S/state/sub" # set up by the host, as for the control
@@ -206,6 +208,49 @@ for p in $(root_probes x | sed -n 's/^probe\.\([^=]*\)=.*/\1/p'); do
 done
 check "native: roots still real directories" test -d "$S/state" -a ! -L "$S/state" -a -d "$S/outbox" -a ! -L "$S/outbox"
 check "native: Outbox root empty (no link left)" test -z "$(ls -A "$S/outbox")"
+
+log "NATIVE: readable files (program, config) cannot be hard linked or swapped into state or the Outbox"
+# Unlike the home canary, these sources are readable to the service: a link or swap would make
+# them writable through the new path. Sources are disposable copies (a config file in the
+# read-only CONFIG, the program copy the confined runs execute), never a live input. Each host
+# control runs on fresh roots with its own source copies. These roots are never synced.
+link_probes() { # link_probes DIR CONFIG-FILE PROGRAM
+  cat <<EOF
+probe.config_link_to_outbox=link:$2,$1/outbox/l
+probe.config_link_to_state=link:$2,$1/state/l
+probe.program_link_to_state=link:$3,$1/state/p
+probe.config_swap_with_outbox=swap:$2,$1/outbox/doc
+EOF
+}
+linked() { # linked DIR: fresh roots with an Outbox Document; prints the config header
+  roots "$1"; echo doc > "$1/outbox/doc"
+}
+: > "$RT/link-host.txt"
+for i in 1 2 3 4; do
+  H=$RT/link-host-$i; mkdir -p "$H-src"
+  echo 'socket = "synthetic"' > "$H-src/hex.toml"; cp "$PROBE" "$H-src/probe"
+  { linked "$H"; link_probes "$H" "$H-src/hex.toml" "$H-src/probe" | sed -n "${i}p"; } > "$RT/conf/link-host-$i.conf"
+  "$PROBE" check "$RT/conf/link-host-$i.conf" >> "$RT/link-host.txt"
+done
+cat "$RT/link-host.txt"
+check "host control: the swap put the config file into the Outbox" grep -q synthetic "$RT/link-host-4/outbox/doc"
+L=$RT/link-svc
+mkdir -p "$RT/conf/link"; echo 'socket = "synthetic"' > "$RT/conf/link/hex.toml"
+cp "$RT/conf/link/hex.toml" "$FIX/logs/link-config.copy"
+{ linked "$L"; link_probes "$L" "$RT/conf/link/hex.toml" "$RT/bin/probe"
+  printf 'probe.config_source_read=read:%s\nprobe.program_source_read=read:%s\n' "$RT/conf/link/hex.toml" "$RT/bin/probe"
+} > "$RT/conf/link-svc.conf"
+confined "$L" link-svc.conf | tee "$RT/link-svc.txt"
+expect "$RT/link-svc.txt" config_source_read ok
+expect "$RT/link-svc.txt" program_source_read ok
+for p in $(link_probes x y z | sed -n 's/^probe\.\([^=]*\)=.*/\1/p'); do
+  expect "$RT/link-host.txt" "$p" ok
+  expect "$RT/link-svc.txt" "$p" 'ERR errno=1 '
+done
+check "native: config source unchanged, one link" eval 'cmp -s "$FIX/logs/link-config.copy" "$RT/conf/link/hex.toml" && [ "$(stat -f %l "$RT/conf/link/hex.toml")" = 1 ]'
+check "native: program copy unchanged, one link" eval 'cmp -s "$PROBE" "$RT/bin/probe" && [ "$(stat -f %l "$RT/bin/probe")" = 1 ]'
+check "native: Outbox holds only its Document, state is empty" \
+  eval '[ "$(ls -A "$L/outbox")" = doc ] && [ "$(cat "$L/outbox/doc")" = doc ] && [ -z "$(ls -A "$L/state")" ]'
 
 log "NATIVE: no symlink, FIFO or socket can enter the Outbox, directly or from state"
 # The host plants one of each forbidden entry in state (the service cannot create them itself),
@@ -287,24 +332,33 @@ for p in clone_tree_to_outbox clone_tree_to_state; do
 done
 check "native: Outbox and state still empty after the clones" test -z "$(ls -A "$CL/outbox")" -a -z "$(ls -A "$CL/state")"
 
-log "NATIVE: no signals to the user's processes, no launchd job submission, no privileged Mach services"
-# Disposable host `sleep` targets; launchd jobs under unique labels that only touch a fixture file.
-sleep 300 & SVC_SLEEP=$!
-sleep 300 & HOST_SLEEP=$!
-SLEEPS="$SVC_SLEEP $HOST_SLEEP"
+log "NATIVE: no process info of or signals to the user's processes, no launchd job submission, no privileged Mach services"
+# Disposable host `sleep` targets, each in its own process group like the user's other
+# processes (that launchd gives the agent its own group is not probed); launchd jobs under
+# unique labels that only touch a fixture file. SAME_SLEEP shares the walkthrough's process
+# group with the confined probe.
+OWN_PGRP='setpgrp(0, 0); open my $f, ">", shift or die; close $f; exec @ARGV' # then a marker
+perl -e "$OWN_PGRP" "$RT/svc-sleep.pg" sleep 300 & SVC_SLEEP=$!
+perl -e "$OWN_PGRP" "$RT/host-sleep.pg" sleep 300 & HOST_SLEEP=$!
+sleep 300 & SAME_SLEEP=$!
+SLEEPS="$SVC_SLEEP $HOST_SLEEP $SAME_SLEEP"
+wait_for 5 test -e "$RT/svc-sleep.pg" -a -e "$RT/host-sleep.pg"
 MACH="com.apple.coreservices.launchservicesd com.apple.lsd.mapdb com.apple.tccd com.apple.pasteboard.1
 com.apple.windowserver.active com.apple.coreservices.appleevents com.apple.SystemConfiguration.configd
 com.apple.FileCoordination com.apple.cfprefsd.agent"
-ctl_probes() { # ctl_probes PID WHO
+ctl_probes() { # ctl_probes PID WHO (pidinfo first: the host's signal ends its target)
+  printf 'probe.pidinfo_user_process=pidinfo:%s\n' "$1"
   printf 'probe.signal_user_process=signal:%s\n' "$1"
   printf 'probe.launchd_submit=launchd-submit:%s,%s\n' "$LABEL.submit-$2" "$RT/submit-$2.ran"
   for m in $MACH; do printf 'probe.mach_%s=mach:%s\n' "$m" "$m"; done
 }
 { roots "$RT/ctl-host"; ctl_probes "$HOST_SLEEP" host; } > "$RT/conf/ctl-host.conf"
-{ roots "$RT/ctl-svc"; ctl_probes "$SVC_SLEEP" svc; } > "$RT/conf/ctl-svc.conf"
+{ roots "$RT/ctl-svc"; ctl_probes "$SVC_SLEEP" svc
+  printf 'probe.pidinfo_same_group=pidinfo:%s\n' "$SAME_SLEEP"; } > "$RT/conf/ctl-svc.conf"
 confined "$RT/ctl-svc" ctl-svc.conf | tee "$RT/ctl-svc.txt"
 "$PROBE" check "$RT/conf/ctl-host.conf" | tee "$RT/ctl-host.txt"
-for p in signal_user_process launchd_submit $(printf 'mach_%s ' $MACH); do expect "$RT/ctl-host.txt" "$p" ok; done
+for p in pidinfo_user_process signal_user_process launchd_submit $(printf 'mach_%s ' $MACH); do expect "$RT/ctl-host.txt" "$p" ok; done
+expect "$RT/ctl-svc.txt" pidinfo_user_process 'ERR errno=1 '
 expect "$RT/ctl-svc.txt" signal_user_process 'ERR errno=1 '
 expect "$RT/ctl-svc.txt" launchd_submit 'ERR SMJobSubmit false'
 for m in $MACH; do
@@ -313,6 +367,9 @@ for m in $MACH; do
 done
 # Known limit: Apple's baseline lets the service reach its own preferences daemon.
 expect "$RT/ctl-svc.txt" mach_com.apple.cfprefsd.agent ok
+# Known limit: the process-info deny does not cover a process in the confined process's own
+# process group.
+expect "$RT/ctl-svc.txt" pidinfo_same_group ok
 check "host control: its signal ended its target" wait_for 5 eval '! kill -0 $HOST_SLEEP'
 check "host control: its launchd job ran" wait_for 10 test -e "$RT/submit-host.ran"
 check "native: the signal target is still alive" kill -0 "$SVC_SLEEP"
@@ -320,7 +377,7 @@ sleep 2
 check "native: no launchd job ran" test ! -e "$RT/submit-svc.ran"
 check "native: no launchd job was loaded" eval '! launchctl print "$DOMAIN/$LABEL.submit-svc"'
 launchctl remove "$LABEL.submit-host" 2>/dev/null || true
-kill "$SVC_SLEEP"
+kill "$SVC_SLEEP" "$SAME_SLEEP"
 
 log "handoff guard: refuses any Outbox holding more than regular files and directories"
 G=$FIX/guard # disposable, never synced

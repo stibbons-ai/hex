@@ -10,7 +10,8 @@
 //!
 //! Probe ops: read, list, open-write, create, rmdir, rename:FROM,TO, link:EXISTING,NEW,
 //! symlink:TARGET,NEW, mkfifo:PATH, bind:PATH, swap:A,B (macOS), clone:SRC,DST (macOS), unix,
-//! tcp, exec, signal:PID (SIGTERM), mach:NAME (macOS bootstrap lookup),
+//! tcp, exec, signal:PID (SIGTERM), pidinfo:PID (macOS; whether `proc_pidinfo` BSD info of
+//! the process is returned, nothing of it printed), mach:NAME (macOS bootstrap lookup),
 //! launchd-submit:LABEL,FILE (macOS; a user launchd job that runs `touch FILE` once).
 
 use std::fs::{self, File, OpenOptions};
@@ -37,6 +38,8 @@ unsafe extern "C" {
     fn renamex_np(from: *const std::ffi::c_char, to: *const std::ffi::c_char, flags: u32) -> i32;
     #[cfg(target_os = "macos")]
     fn clonefile(from: *const std::ffi::c_char, to: *const std::ffi::c_char, flags: u32) -> i32;
+    #[cfg(target_os = "macos")]
+    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buf: *mut u8, size: i32) -> i32;
     #[cfg(target_os = "macos")]
     static bootstrap_port: u32;
     #[cfg(target_os = "macos")]
@@ -329,6 +332,16 @@ fn probe(op: &str, target: &str) -> io::Result<()> {
             let pid = target.parse().map_err(io::Error::other)?;
             match unsafe { kill(pid, 15) } {
                 0 => Ok(()),
+                _ => Err(io::Error::last_os_error()),
+            }
+        }
+        // Status only: the buffer is discarded. 3 = PROC_PIDTBSDINFO, 136 = its struct size.
+        #[cfg(target_os = "macos")]
+        "pidinfo" => {
+            let pid = target.parse().map_err(io::Error::other)?;
+            let mut buf = [0u8; 136];
+            match unsafe { proc_pidinfo(pid, 3, 0, buf.as_mut_ptr(), 136) } {
+                136 => Ok(()),
                 _ => Err(io::Error::last_os_error()),
             }
         }

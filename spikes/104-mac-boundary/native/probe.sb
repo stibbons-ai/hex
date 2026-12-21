@@ -10,8 +10,9 @@
 ;; Apple's baseline for any process. It includes, among others: reads of system libraries and
 ;; frameworks (/System, /usr/lib, /usr/share, a few /private/etc files), writes to /dev/null,
 ;; /dev/zero, /dev/fd and /cores, the syslog socket, mach-register, and lookups of system Mach
-;; services (cfprefsd, logd, trustd, opendirectoryd and others, plus any XPC service by name
-;; prefix ""). Not probed one by one; the walkthrough probes a set of control-relevant lookups.
+;; services (cfprefsd, logd, trustd, opendirectoryd and others) and of the process's own XPC
+;; services (xpc-service-name-prefix "", not a grant for arbitrary global lookups). Not probed
+;; one by one; the walkthrough probes a set of control-relevant lookups.
 (import "system.sb")
 
 (allow process-exec (literal (param "PROGRAM")))
@@ -19,15 +20,19 @@
 (allow file-read* (subpath (param "CONFIG")))
 ;; Writable trees, but never their roots: the service must not remove, rename or replace the
 ;; STATE or OUTBOX directory itself (e.g. with a symlink that the unconfined hex-sync would
-;; follow). Later rules win, so the literal denies override the subpath allow. No file-link
-;; allow: no hard links to files outside these trees.
+;; follow). Later rules win, so the literal denies override the subpath allow. A hard link or
+;; swap into the trees needs write access to its source too, and nothing outside them is
+;; writable, so readable files (program, config) cannot be linked or swapped in; links within
+;; one tree work, which the V1 server's `.bound` marker relies on.
 (allow file-read* file-write* (subpath (param "STATE")) (subpath (param "OUTBOX")))
 (deny file-write* (literal (param "STATE")) (literal (param "OUTBOX")))
 ;; Below the roots, only regular files and directories may come into being: no symlink, FIFO,
 ;; socket or device node that the unconfined, path-based hex-sync could follow or block on. The
-;; check also applies to the destination of a rename, so nothing else can be moved in from STATE;
-;; and STATE itself admits no such entry except the control socket at its fixed path and the
-;; V1 server's `<socket>.bound` hard link to it (stale-socket marker).
+;; check also applies to the destination of a rename or hard link; STATE itself admits no such
+;; entry except the control socket at its fixed path and the V1 server's `<socket>.bound` hard
+;; link to it (stale-socket marker). RENAME_SWAP is checked against the entries already at both
+;; paths, so that socket can still be swapped into the Outbox (directly, or in a state folder
+;; that is then moved); the result is a socket, nothing else.
 (deny file-write-create
   (require-all (subpath (param "OUTBOX")) (require-not (vnode-type REGULAR-FILE DIRECTORY))))
 (deny file-write-create
@@ -37,6 +42,11 @@
 ;; clonefile(2) checks only the top entry it creates; cloning a directory copies its children,
 ;; symlinks included, past the entry-type rule above. No clones at all.
 (deny file-clone)
+;; No metadata of other processes (proc_pidinfo, proc_pidpath and the like); a process in the
+;; service's own process group was still answered (pinned by the walkthrough). The command lines
+;; of same-user processes stay readable all the same (sysctl KERN_PROCARGS2, seen outside the
+;; walkthrough, which does not read argv): processes of this user must not pass secrets in argv.
+(deny process-info* (target others))
 
 ;; Control socket in STATE; host clients connect to it.
 (allow network-bind network-inbound (local unix-socket (subpath (param "STATE"))))
