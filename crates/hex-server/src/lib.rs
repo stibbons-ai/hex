@@ -1,19 +1,24 @@
 //! hex service: the composition root. Selects the concrete services, then serves the local
-//! control socket until SIGINT or SIGTERM.
+//! control socket, and accepts mail if a mailbox is configured, until SIGINT or SIGTERM.
+
+mod mail;
 
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread;
 
+use hex_adapters::clock::SystemClock;
 use hex_adapters::config::{self, Settings};
 use hex_adapters::control::Endpoint;
 use hex_adapters::diagnose;
+use hex_adapters::imap::{ImapMailbox, Stop};
+use hex_adapters::intake::SqliteIntakeStore;
 use hex_adapters::signal::ShutdownSignal;
 use hex_application::{
-    Clock, DispatchAborted, DispatchPending, Dispatched, FailedPage, LedgerError, OperationLedger,
-    Perform, PerformFailed, RecoverRuns, Recovery, RegisterOperation, ReportStatus, Retry, RunView,
-    StartFailed, StartOperation, Started, Unrecorded,
+    AcceptMail, Clock, DispatchAborted, DispatchPending, Dispatched, FailedPage, LedgerError,
+    OperationLedger, Perform, PerformFailed, RecoverRuns, Recovery, RegisterOperation,
+    ReportStatus, Retry, RunView, StartFailed, StartOperation, Started, Unrecorded,
 };
 use hex_domain::{OperationId, OperationName, RunId};
 
@@ -49,33 +54,70 @@ fn serve(settings: &Settings, operations: Option<Operations<'_>>) -> Result<(), 
     // Before binding, so a signal as soon as the socket exists still shuts down cleanly.
     let shutdown = ShutdownSignal::install()
         .map_err(|e| diagnose!("hex-server: cannot install signal handlers: {e}"))?;
+    // Set up before binding, so a mailbox that cannot work stops startup.
+    let stop = Stop::new();
+    let mail = match &settings.mailbox {
+        Some(mailbox) => {
+            let state = settings
+                .state
+                .as_ref()
+                .expect("settings require state with a mailbox");
+            let store = SqliteIntakeStore::open(state)
+                .map_err(|e| diagnose!("hex-server: state {}: {e}", state.display()))?;
+            let imap = ImapMailbox::new(mailbox, &stop)
+                .map_err(|e| diagnose!("hex-server: mailbox: {e}"))?;
+            Some((store, imap, mailbox))
+        }
+        None => None,
+    };
     let endpoint = Endpoint::bind(&settings.socket)
         .map_err(|e| diagnose!("hex-server: control socket {socket}: {e}"))?;
     let status = ReportStatus::start();
     diagnose!("hex-server: serving status on {socket}");
-    let served = match operations {
-        None => endpoint.serve(&status, None, None, &shutdown),
-        Some(operations) => thread::scope(|scope| {
-            // One pending wake-up suffices: each pass reads every pending run.
-            let (wake, woken) = mpsc::sync_channel(1);
-            scope.spawn(move || {
-                let dispatch =
-                    DispatchPending::new(operations.ledger, operations.perform, operations.clock);
-                // Recovery is the first pass; it ends once the last wake handle is gone.
-                loop {
-                    report(dispatch.dispatch());
-                    if woken.recv().is_err() {
-                        break;
-                    }
-                }
+    let served = thread::scope(|scope| {
+        if let Some((store, imap, settings)) = &mail {
+            diagnose!("hex-server: accepting mail from INBOX");
+            scope.spawn(|| {
+                let source = imap.source();
+                let accept = AcceptMail::new(
+                    store,
+                    &SystemClock,
+                    &source,
+                    settings.category,
+                    settings.max_bytes,
+                );
+                mail::watch(imap, &accept, &stop);
             });
-            let waking = Waking {
-                operations: &operations,
-                wake,
-            };
-            endpoint.serve(&status, Some(&waking), Some(&waking), &shutdown)
-        }),
-    };
+        }
+        let served = match operations {
+            None => endpoint.serve(&status, None, None, &shutdown),
+            Some(operations) => {
+                // One pending wake-up suffices: each pass reads every pending run.
+                let (wake, woken) = mpsc::sync_channel(1);
+                scope.spawn(move || {
+                    let dispatch = DispatchPending::new(
+                        operations.ledger,
+                        operations.perform,
+                        operations.clock,
+                    );
+                    // Recovery is the first pass; it ends once the last wake handle is gone.
+                    loop {
+                        report(dispatch.dispatch());
+                        if woken.recv().is_err() {
+                            break;
+                        }
+                    }
+                });
+                let waking = Waking {
+                    operations: &operations,
+                    wake,
+                };
+                endpoint.serve(&status, Some(&waking), Some(&waking), &shutdown)
+            }
+        };
+        stop.trigger();
+        served
+    });
     drop(endpoint);
     served.map_err(|e| diagnose!("hex-server: control socket {socket} failed: {e}"))
 }

@@ -1,6 +1,6 @@
 [package]
 name = "hex-adapters"
-description = "hex Adapters: configuration, control socket, OS signals and SQLite state"
+description = "hex Adapters: configuration, control socket, OS signals, SQLite state and the IMAP mailbox"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,8 @@ hex-application = { path = "../hex-application" }
 hex-domain = { path = "../hex-domain" }
 libc = "0.2.191"
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8.5"
 toml = "1.1.8"
 
 [dev-dependencies]

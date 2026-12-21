@@ -1,0 +1,560 @@
+//! Accepting mail durably before moving it out of INBOX.
+//!
+//! A delivery leaves INBOX only after its outcome is committed: its exact raw bytes and pending
+//! Intake work ([`Placement::Accepted`]), or a definitive refusal with its Run ID
+//! ([`Placement::Failed`]). A crash, or a failed move, after that commit leaves the delivery in
+//! INBOX with its outcome recorded; the next attempt finds the record and only moves it, so
+//! the same delivery never gets a second Intake. Every other failure, including a failed
+//! commit, leaves the delivery in INBOX untouched for a later attempt.
+
+use std::error::Error;
+use std::fmt;
+use std::io;
+
+use hex_domain::{
+    AcceptanceFailed, Category, EventId, IntakeAccepted, MailDelivery, MailSource, Placement,
+    Refusal, RunId,
+};
+
+use crate::{Clock, LedgerError};
+
+/// A delivery in INBOX and the size the server reports for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Listed {
+    pub delivery: MailDelivery,
+    pub size: u64,
+}
+
+/// Why the mailbox failed. Carries no server text, which may quote mail or credentials.
+#[derive(Debug)]
+pub enum MailError {
+    /// The connection failed or ended while doing `during`; the session is unusable.
+    Connection {
+        during: &'static str,
+        cause: ConnectionCause,
+    },
+    /// The server refused `during` (IMAP `NO` or `BAD`); the session stays usable.
+    Refused { during: &'static str },
+    /// The server refused the credentials.
+    Authentication,
+    /// The server lacks a capability hex requires, such as `MOVE`.
+    Unsupported(&'static str),
+    /// The email is larger than the limit; the session is unusable, as its bytes were not read.
+    TooLarge { size: u64 },
+    /// The service is shutting down.
+    Stopped,
+}
+
+/// Why a connection failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionCause {
+    /// No complete answer within the time bound.
+    TimedOut,
+    /// The server closed the connection.
+    Closed,
+    /// A socket operation failed.
+    Io(io::ErrorKind),
+    /// TLS failed, for example an untrusted certificate.
+    Tls,
+    /// The server's answer did not follow the protocol hex speaks.
+    Protocol,
+}
+
+impl MailError {
+    /// Whether the session can no longer be used.
+    pub fn ends_session(&self) -> bool {
+        !matches!(self, Self::Refused { .. })
+    }
+}
+
+impl fmt::Display for ConnectionCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TimedOut => f.write_str("timed out"),
+            Self::Closed => f.write_str("closed by the server"),
+            Self::Io(kind) => write!(f, "{kind}"),
+            Self::Tls => f.write_str("TLS failed"),
+            Self::Protocol => f.write_str("unexpected server response"),
+        }
+    }
+}
+
+impl fmt::Display for MailError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Connection { during, cause } => write!(f, "cannot {during}: {cause}"),
+            Self::Refused { during } => write!(f, "the server refused to {during}"),
+            Self::Authentication => f.write_str("the server refused the credentials"),
+            Self::Unsupported(capability) => {
+                write!(
+                    f,
+                    "the server does not support {capability}; nothing is moved"
+                )
+            }
+            Self::TooLarge { size } => write!(f, "the email has {size} bytes"),
+            Self::Stopped => f.write_str("stopped"),
+        }
+    }
+}
+
+impl Error for MailError {}
+
+/// One authenticated session with the configured mailbox's INBOX selected.
+pub trait InboxSession {
+    /// Every delivery in INBOX, read or unread, under the selected UIDVALIDITY.
+    fn list(&mut self) -> Result<Vec<Listed>, MailError>;
+
+    /// The delivery's exact raw bytes, without changing its flags. [`MailError::TooLarge`] if
+    /// it has more than `limit` bytes.
+    fn fetch(&mut self, delivery: MailDelivery, limit: u64) -> Result<Vec<u8>, MailError>;
+
+    /// Moves the delivery, flags unchanged, to `placement`'s folder with IMAP MOVE; refuses a
+    /// delivery from another UIDVALIDITY than the selected one.
+    fn move_to(&mut self, delivery: MailDelivery, placement: Placement) -> Result<(), MailError>;
+
+    /// Blocks until new mail may have arrived or a rescan is due.
+    fn wait(&mut self) -> Result<(), MailError>;
+}
+
+/// A delivery's recorded outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recorded {
+    /// Its raw email is stored and its Intake pending under `run`.
+    Accepted { run: RunId, category: Category },
+    /// Refused for good; `run` names the failure.
+    Failed { run: RunId, refusal: Refusal },
+}
+
+impl Recorded {
+    pub fn placement(self) -> Placement {
+        match self {
+            Self::Accepted { .. } => Placement::Accepted,
+            Self::Failed { .. } => Placement::Failed,
+        }
+    }
+
+    pub fn run(self) -> RunId {
+        match self {
+            Self::Accepted { run, .. } | Self::Failed { run, .. } => run,
+        }
+    }
+}
+
+/// Durable outcomes of deliveries, at most one per source and delivery.
+pub trait IntakeStore {
+    /// The delivery's recorded outcome, if any.
+    fn recorded(
+        &self,
+        source: &MailSource,
+        delivery: MailDelivery,
+    ) -> Result<Option<Recorded>, LedgerError>;
+
+    /// Atomically: unless the delivery already has an outcome, stores `raw` and the pending
+    /// Intake and appends `accepted`. Returns the delivery's outcome, new or earlier.
+    fn accept(
+        &self,
+        source: &MailSource,
+        accepted: &IntakeAccepted,
+        raw: &[u8],
+    ) -> Result<Recorded, LedgerError>;
+
+    /// Atomically: unless the delivery already has an outcome, records the refusal and appends
+    /// `failed`. Returns the delivery's outcome, new or earlier.
+    fn refuse(
+        &self,
+        source: &MailSource,
+        failed: &AcceptanceFailed,
+    ) -> Result<Recorded, LedgerError>;
+}
+
+/// Why a delivery stayed in INBOX.
+#[derive(Debug)]
+pub enum AcceptFailed {
+    /// Nothing was recorded: the mailbox failed first.
+    Mail(MailError),
+    /// Nothing was recorded: the store failed.
+    Store(LedgerError),
+    /// The outcome is recorded, but the move failed; the next attempt only moves it.
+    Unmoved {
+        recorded: Recorded,
+        cause: MailError,
+    },
+}
+
+impl From<LedgerError> for AcceptFailed {
+    fn from(e: LedgerError) -> Self {
+        Self::Store(e)
+    }
+}
+
+impl AcceptFailed {
+    /// Whether the session can no longer be used.
+    pub fn ends_session(&self) -> bool {
+        match self {
+            Self::Mail(e) | Self::Unmoved { cause: e, .. } => e.ends_session(),
+            Self::Store(_) => false,
+        }
+    }
+}
+
+impl fmt::Display for AcceptFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Mail(e) => e.fmt(f),
+            Self::Store(e) => e.fmt(f),
+            Self::Unmoved { recorded, cause } => {
+                write!(f, "{} is recorded, but not moved: {cause}", recorded.run())
+            }
+        }
+    }
+}
+
+impl Error for AcceptFailed {}
+
+/// Accepts one delivery of the configured mailbox, whose mail is always `category`.
+pub struct AcceptMail<'a> {
+    store: &'a dyn IntakeStore,
+    clock: &'a dyn Clock,
+    source: &'a MailSource,
+    category: Category,
+    limit: u64,
+}
+
+impl<'a> AcceptMail<'a> {
+    /// `limit`: the largest email accepted, in bytes.
+    pub fn new(
+        store: &'a dyn IntakeStore,
+        clock: &'a dyn Clock,
+        source: &'a MailSource,
+        category: Category,
+        limit: u64,
+    ) -> Self {
+        Self {
+            store,
+            clock,
+            source,
+            category,
+            limit,
+        }
+    }
+
+    /// Records the delivery's outcome, unless recorded earlier, then moves it accordingly.
+    pub fn accept(
+        &self,
+        inbox: &mut dyn InboxSession,
+        listed: Listed,
+    ) -> Result<Recorded, AcceptFailed> {
+        let delivery = listed.delivery;
+        let recorded = match self.store.recorded(self.source, delivery)? {
+            Some(recorded) => recorded,
+            None if listed.size > self.limit => self.refuse(delivery, listed.size)?,
+            None => match inbox.fetch(delivery, self.limit) {
+                Ok(raw) => {
+                    let accepted = IntakeAccepted {
+                        id: EventId::generate(),
+                        run: RunId::generate(),
+                        delivery,
+                        category: self.category,
+                        at: self.clock.now(),
+                    };
+                    self.store.accept(self.source, &accepted, &raw)?
+                }
+                Err(MailError::TooLarge { size }) => self.refuse(delivery, size)?,
+                Err(e) => return Err(AcceptFailed::Mail(e)),
+            },
+        };
+        inbox
+            .move_to(delivery, recorded.placement())
+            .map_err(|cause| AcceptFailed::Unmoved { recorded, cause })?;
+        Ok(recorded)
+    }
+
+    fn refuse(&self, delivery: MailDelivery, size: u64) -> Result<Recorded, LedgerError> {
+        let failed = AcceptanceFailed {
+            id: EventId::generate(),
+            run: RunId::generate(),
+            delivery,
+            refusal: Refusal::TooLarge {
+                size,
+                limit: self.limit,
+            },
+            at: self.clock.now(),
+        };
+        self.store.refuse(self.source, &failed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use hex_domain::{OccurredAt, Uid, UidValidity};
+
+    use super::*;
+    use crate::StorageCause;
+
+    const LIMIT: u64 = 100;
+
+    fn delivery(uid: u32) -> MailDelivery {
+        MailDelivery {
+            validity: UidValidity::new(7).unwrap(),
+            uid: Uid::new(uid).unwrap(),
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Call {
+        Fetch(MailDelivery),
+        Move(MailDelivery, Placement),
+    }
+
+    /// An inbox whose fetches return `raw` (or fail) and whose moves succeed unless refused.
+    #[derive(Default)]
+    struct FakeInbox {
+        calls: Vec<Call>,
+        fetch_fails: bool,
+        move_refused: bool,
+    }
+
+    impl InboxSession for FakeInbox {
+        fn list(&mut self) -> Result<Vec<Listed>, MailError> {
+            unreachable!()
+        }
+
+        fn fetch(&mut self, delivery: MailDelivery, limit: u64) -> Result<Vec<u8>, MailError> {
+            self.calls.push(Call::Fetch(delivery));
+            if self.fetch_fails {
+                return Err(MailError::Connection {
+                    during: "fetch the email",
+                    cause: ConnectionCause::TimedOut,
+                });
+            }
+            let raw = vec![b'x'; delivery.uid.get() as usize];
+            if raw.len() as u64 > limit {
+                return Err(MailError::TooLarge {
+                    size: raw.len() as u64,
+                });
+            }
+            Ok(raw)
+        }
+
+        fn move_to(&mut self, delivery: MailDelivery, to: Placement) -> Result<(), MailError> {
+            self.calls.push(Call::Move(delivery, to));
+            if self.move_refused {
+                return Err(MailError::Refused {
+                    during: "move the email",
+                });
+            }
+            Ok(())
+        }
+
+        fn wait(&mut self) -> Result<(), MailError> {
+            unreachable!()
+        }
+    }
+
+    /// A store in memory that can refuse every write.
+    #[derive(Default)]
+    struct FakeStore {
+        outcomes: RefCell<Vec<(MailDelivery, Recorded, Vec<u8>)>>,
+        broken: bool,
+    }
+
+    impl FakeStore {
+        fn write(
+            &self,
+            delivery: MailDelivery,
+            new: Recorded,
+            raw: &[u8],
+        ) -> Result<Recorded, LedgerError> {
+            if self.broken {
+                return Err(LedgerError::Storage {
+                    during: "accept the email",
+                    cause: StorageCause::Full,
+                });
+            }
+            if let Some(earlier) = self.recorded(&source(), delivery)? {
+                return Ok(earlier);
+            }
+            self.outcomes
+                .borrow_mut()
+                .push((delivery, new, raw.to_vec()));
+            Ok(new)
+        }
+    }
+
+    impl IntakeStore for FakeStore {
+        fn recorded(
+            &self,
+            _: &MailSource,
+            delivery: MailDelivery,
+        ) -> Result<Option<Recorded>, LedgerError> {
+            Ok(self
+                .outcomes
+                .borrow()
+                .iter()
+                .find(|(d, ..)| *d == delivery)
+                .map(|(_, recorded, _)| *recorded))
+        }
+
+        fn accept(
+            &self,
+            _: &MailSource,
+            accepted: &IntakeAccepted,
+            raw: &[u8],
+        ) -> Result<Recorded, LedgerError> {
+            let new = Recorded::Accepted {
+                run: accepted.run,
+                category: accepted.category,
+            };
+            self.write(accepted.delivery, new, raw)
+        }
+
+        fn refuse(
+            &self,
+            _: &MailSource,
+            failed: &AcceptanceFailed,
+        ) -> Result<Recorded, LedgerError> {
+            let new = Recorded::Failed {
+                run: failed.run,
+                refusal: failed.refusal,
+            };
+            self.write(failed.delivery, new, &[])
+        }
+    }
+
+    struct Epoch;
+
+    impl Clock for Epoch {
+        fn now(&self) -> OccurredAt {
+            OccurredAt::from_unix_millis(0)
+        }
+    }
+
+    fn source() -> MailSource {
+        MailSource::new("hex", "imap.example.com", 993)
+    }
+
+    fn accept(
+        store: &FakeStore,
+        inbox: &mut FakeInbox,
+        uid: u32,
+        size: u64,
+    ) -> Result<Recorded, AcceptFailed> {
+        let source = source();
+        AcceptMail::new(store, &Epoch, &source, Category::Er, LIMIT).accept(
+            inbox,
+            Listed {
+                delivery: delivery(uid),
+                size,
+            },
+        )
+    }
+
+    #[test]
+    fn mail_moves_to_accepted_only_after_its_bytes_and_intake_are_stored() {
+        let store = FakeStore::default();
+        let mut inbox = FakeInbox::default();
+        let recorded = accept(&store, &mut inbox, 5, 5).unwrap();
+        assert!(matches!(
+            recorded,
+            Recorded::Accepted {
+                category: Category::Er,
+                ..
+            }
+        ));
+        assert_eq!(store.outcomes.borrow()[0].2, b"xxxxx");
+        assert_eq!(
+            inbox.calls,
+            [
+                Call::Fetch(delivery(5)),
+                Call::Move(delivery(5), Placement::Accepted)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_commit_or_fetch_moves_nothing() {
+        let broken = FakeStore {
+            broken: true,
+            ..FakeStore::default()
+        };
+        let mut inbox = FakeInbox::default();
+        let failed = accept(&broken, &mut inbox, 5, 5).unwrap_err();
+        assert!(matches!(failed, AcceptFailed::Store(_)), "{failed:?}");
+        assert!(!failed.ends_session());
+        // Too large, but the refusal cannot be recorded either: nothing moves.
+        assert!(matches!(
+            accept(&broken, &mut inbox, 500, 500),
+            Err(AcceptFailed::Store(_))
+        ));
+        assert_eq!(inbox.calls, [Call::Fetch(delivery(5))]);
+
+        let store = FakeStore::default();
+        let mut stalled = FakeInbox {
+            fetch_fails: true,
+            ..FakeInbox::default()
+        };
+        let failed = accept(&store, &mut stalled, 5, 5).unwrap_err();
+        assert!(matches!(failed, AcceptFailed::Mail(_)) && failed.ends_session());
+        assert!(store.outcomes.borrow().is_empty());
+        assert_eq!(stalled.calls, [Call::Fetch(delivery(5))]);
+    }
+
+    #[test]
+    fn oversized_mail_is_refused_durably_then_moved_to_failed() {
+        let store = FakeStore::default();
+        let mut inbox = FakeInbox::default();
+        // Over the limit by its listed size: never fetched.
+        let listed = accept(&store, &mut inbox, 7, LIMIT + 1).unwrap();
+        // Listed small, but its body is over the limit.
+        let fetched = accept(&store, &mut inbox, 150, 10).unwrap();
+        assert!(matches!(
+            listed,
+            Recorded::Failed {
+                refusal: Refusal::TooLarge {
+                    size: 101,
+                    limit: LIMIT
+                },
+                ..
+            }
+        ));
+        assert!(matches!(
+            fetched,
+            Recorded::Failed {
+                refusal: Refusal::TooLarge {
+                    size: 150,
+                    limit: LIMIT
+                },
+                ..
+            }
+        ));
+        assert_eq!(
+            inbox.calls,
+            [
+                Call::Move(delivery(7), Placement::Failed),
+                Call::Fetch(delivery(150)),
+                Call::Move(delivery(150), Placement::Failed),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_recorded_delivery_is_only_moved_again_never_accepted_twice() {
+        let store = FakeStore::default();
+        let mut refused = FakeInbox {
+            move_refused: true,
+            ..FakeInbox::default()
+        };
+        let failed = accept(&store, &mut refused, 5, 5).unwrap_err();
+        assert!(!failed.ends_session());
+        let AcceptFailed::Unmoved { recorded, .. } = failed else {
+            panic!("{failed:?}");
+        };
+
+        let mut inbox = FakeInbox::default();
+        assert_eq!(accept(&store, &mut inbox, 5, 5).unwrap(), recorded);
+        assert_eq!(inbox.calls, [Call::Move(delivery(5), Placement::Accepted)]);
+        assert_eq!(store.outcomes.borrow().len(), 1);
+    }
+}

@@ -62,7 +62,7 @@ pub struct SqliteLedger {
 }
 
 /// Classifies a SQLite failure by its result code alone; its message may quote stored data.
-fn storage(during: &'static str) -> impl FnOnce(rusqlite::Error) -> LedgerError {
+pub(crate) fn storage(during: &'static str) -> impl FnOnce(rusqlite::Error) -> LedgerError {
     move |e| {
         let cause = match e.sqlite_error_code() {
             Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => return LedgerError::InUse,
@@ -81,50 +81,57 @@ fn storage(during: &'static str) -> impl FnOnce(rusqlite::Error) -> LedgerError 
     }
 }
 
+/// Opens or creates the SQLite file at `path`, takes its exclusive lock for the connection's
+/// lifetime and creates `schema` (which sets `PRAGMA user_version` to `version`) in a new file.
+/// A file of another version is refused unchanged.
+pub(crate) fn open_exclusive(
+    path: &Path,
+    schema: &str,
+    version: i64,
+) -> Result<Connection, LedgerError> {
+    let mut connection = Connection::open(path).map_err(storage("open the state file"))?;
+    connection
+        .busy_timeout(Duration::ZERO)
+        .and_then(|()| {
+            connection.execute_batch(
+                // `fullfsync`: on macOS a plain fsync leaves commits in the drive cache.
+                "PRAGMA locking_mode = EXCLUSIVE;
+                 PRAGMA synchronous = FULL;
+                 PRAGMA fullfsync = ON;
+                 PRAGMA foreign_keys = ON;",
+            )
+        })
+        .map_err(storage("configure the state file"))?;
+    // A write transaction takes the exclusive lock, which then stays held.
+    let tx = connection
+        .transaction_with_behavior(TransactionBehavior::Exclusive)
+        .map_err(storage("lock the state file"))?;
+    let found: i64 = tx
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(storage("read the schema version"))?;
+    match found {
+        0 => tx
+            .execute_batch(schema)
+            .map_err(storage("create the schema"))?,
+        found if found == version => {}
+        found => {
+            return Err(LedgerError::UnsupportedSchema {
+                found,
+                expected: version,
+            });
+        }
+    }
+    tx.commit().map_err(storage("create the schema"))?;
+    Ok(connection)
+}
+
 impl SqliteLedger {
     /// Opens or creates the ledger at `path` and takes its exclusive lock. The caller keeps
     /// the file in a private directory.
     pub fn open(path: &Path) -> Result<Self, LedgerError> {
-        let connection = Connection::open(path).map_err(storage("open the state file"))?;
-        connection
-            .busy_timeout(Duration::ZERO)
-            .and_then(|()| {
-                connection.execute_batch(
-                    // `fullfsync`: on macOS a plain fsync leaves commits in the drive cache.
-                    "PRAGMA locking_mode = EXCLUSIVE;
-                     PRAGMA synchronous = FULL;
-                     PRAGMA fullfsync = ON;
-                     PRAGMA foreign_keys = ON;",
-                )
-            })
-            .map_err(storage("configure the state file"))?;
-        let ledger = Self {
-            connection: Mutex::new(connection),
-        };
-        {
-            let mut connection = ledger.connection();
-            // A write transaction takes the exclusive lock, which then stays held.
-            let tx = connection
-                .transaction_with_behavior(TransactionBehavior::Exclusive)
-                .map_err(storage("lock the state file"))?;
-            let version: i64 = tx
-                .query_row("PRAGMA user_version", [], |row| row.get(0))
-                .map_err(storage("read the schema version"))?;
-            match version {
-                0 => tx
-                    .execute_batch(SCHEMA)
-                    .map_err(storage("create the schema"))?,
-                SCHEMA_VERSION => {}
-                found => {
-                    return Err(LedgerError::UnsupportedSchema {
-                        found,
-                        expected: SCHEMA_VERSION,
-                    });
-                }
-            }
-            tx.commit().map_err(storage("create the schema"))?;
-        }
-        Ok(ledger)
+        Ok(Self {
+            connection: Mutex::new(open_exclusive(path, SCHEMA, SCHEMA_VERSION)?),
+        })
     }
 
     fn connection(&self) -> MutexGuard<'_, Connection> {
@@ -241,12 +248,12 @@ fn view(
     )
 }
 
-fn millis(at: OccurredAt) -> Result<i64, LedgerError> {
+pub(crate) fn millis(at: OccurredAt) -> Result<i64, LedgerError> {
     i64::try_from(at.unix_millis()).map_err(|_| LedgerError::Corrupt("occurrence time"))
 }
 
 /// A stored identity: a 16-byte BLOB holding a UUID of the column's type, else corruption.
-fn id<T>(
+pub(crate) fn id<T>(
     value: ValueRef<'_>,
     decode: fn([u8; 16]) -> Result<T, IdError>,
     what: &'static str,
@@ -259,7 +266,7 @@ fn id<T>(
         .ok_or(LedgerError::Corrupt(what))
 }
 
-fn text<'a>(value: ValueRef<'a>, what: &'static str) -> Result<&'a str, LedgerError> {
+pub(crate) fn text<'a>(value: ValueRef<'a>, what: &'static str) -> Result<&'a str, LedgerError> {
     value.as_str().map_err(|_| LedgerError::Corrupt(what))
 }
 

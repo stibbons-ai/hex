@@ -1,6 +1,24 @@
 # hex service settings (README "Run the service"). Copy to config/hex.toml, which git ignores,
-# or anywhere outside the repository, and replace the path. No secrets belong in this file yet.
+# or anywhere outside the repository, and replace the paths. Secrets never belong in this
+# file: the mailbox password lives in its own private file.
 
 # Control socket for the local CLI. Absolute path; its directory must already exist, belong to
 # the user running hex-server and have mode 700 (`mkdir -m 700 ~/.local/state/hex`).
 socket = "/Users/you/.local/state/hex/hex.sock"
+
+# Accepting mail (README "Accept mail"). Without a [mailbox] table hex only serves status.
+# `state` is the private directory (yours, mode 700) holding accepted mail and its Intakes.
+# state = "/Users/you/.local/state/hex"
+#
+# [mailbox]
+# host = "imap.example.com"                    # IMAP over implicit TLS
+# port = 993                                   # default 993
+# user = "invoices@example.com"
+# password_file = "/Users/you/.config/hex/imap-password"   # yours, mode 600, one line
+# category = "ER"                              # every Intake from this mailbox is ER
+# accepted = "hex/accepted"                    # default; must exist on the server
+# failed = "hex/failed"                        # default; must exist on the server
+# max_message_bytes = 26214400                 # default 25 MiB; larger mail goes to `failed`
+# timeout_secs = 30                            # default; bound of each connection step
+# poll_secs = 60                               # default; rescan interval without IMAP IDLE
+# ca_file = "/Users/you/.config/hex/ca.pem"    # optional: trust these PEM CAs, not the system's
