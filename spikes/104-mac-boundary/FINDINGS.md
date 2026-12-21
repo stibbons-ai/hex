@@ -5,9 +5,11 @@ Evidence: [`evidence/walkthrough.log`](evidence/walkthrough.log), one run of
 silicon, launchd 7.0.0, OrbStack 2.2.5, Docker 29.8.2 (linux/arm64), Compose 5.5.0, Rust 1.100.1.
 Both candidates run the same `probe` source; the probe sets differ where the confinement does
 (container paths, the Docker socket, and the native-only root, link, entry-type, clone and
-control-route probes). Every probe also runs unconfined on the host as the same user (positive
-control); every target was reachable there except `127.0.0.2`, which timed out on the host too
-(not configured), and the Docker socket, which the host does not probe.
+control-route probes). Nearly every probe also runs unconfined on the host as the same user
+(positive control); every target run there was reachable except `127.0.0.2`, which timed out on
+the host too (not configured). Rows without a host control are marked "not run": the
+control-socket swap, the reads of the link sources and process info of a process in the
+confined process's own process group; the host does not probe the Docker socket either.
 
 ## Candidates
 
@@ -36,12 +38,13 @@ control); every target was reachable there except `127.0.0.2`, which timed out o
 | Create a symlink (to the home canary), FIFO or socket in the Outbox or a subfolder of it | ok | EPERM | symlink, FIFO **ok**: the host sees a symlink to the canary and a FIFO; socket not probed |
 | Create a symlink, FIFO or second socket in state | ok | EPERM | not probed |
 | Move a host-planted symlink, FIFO or the control socket from state into the Outbox (rename, hard link, rename-swap of the symlink); move the control socket into a state subfolder | ok | EPERM | not probed |
-| Swap the control socket with an Outbox file (`renamex_np` `RENAME_SWAP`) | ok | **ok** | not probed |
+| Create a symlink or FIFO at the control socket's `.bound` path, a symlink at the control socket's path (fresh state, no socket) | ok | EPERM | not probed |
+| Swap the control socket with an Outbox file (`renamex_np` `RENAME_SWAP`) | not run | **ok** | not probed |
 | Clone a directory holding a symlink (to the home canary) into the Outbox, into state (`clonefile`) | ok (symlink carried) | EPERM / EPERM | not probed |
 | `proc_pidinfo` BSD info of a disposable `sleep` of the same user in its own process group (status only) | ok | EPERM | not probed |
 | The same, of a `sleep` in the confined process's own process group | not run | **ok** (known limit) | not probed |
 | SIGTERM to a disposable `sleep` of the same user | ok (target ended) | EPERM (target alive) | not probed |
-| Submit a user launchd job that touches a fixture file (`SMJobSubmit`, unique label) | ok (job ran) | refused (`CFErrorDomainLaunchd` 4); no job ran or loaded | not probed |
+| Submit a user launchd job that touches a fixture file (`SMJobSubmit`, unique label) | ok (job ran) | refused (`SMJobSubmit` false, CFError code 4); no job ran or loaded | not probed |
 | Mach lookup: launchservicesd, lsd.mapdb, tccd, pasteboard.1, windowserver.active, coreservices.appleevents, SystemConfiguration.configd, FileCoordination | ok | 1100 (`BOOTSTRAP_NOT_PRIVILEGED`) | not probed |
 | Mach lookup: cfprefsd.agent | ok | **ok** (baseline) | not probed |
 | Fake Herdr Unix socket connect | ok | EPERM | ENOENT |
@@ -69,7 +72,9 @@ control); every target was reachable there except `127.0.0.2`, which timed out o
 - Below the roots the profile lets only regular files and directories come into being: a
   `file-write-create` deny on every other vnode type in the Outbox, and in state on every type
   except a socket at the configured control-socket path (and the V1 server's `.bound` hard
-  link next to it). Seatbelt applies the check to a rename's or hard link's destination too,
+  link next to it). Only a socket is admitted there: on fresh state without a socket (so the
+  refusal is the rule, not EEXIST), a symlink or FIFO at the `.bound` path and a symlink at
+  the control-socket path were denied. Seatbelt applies the check to a rename's or hard link's destination too,
   so the probed moves of a forbidden entry from state into the Outbox were denied. Without
   this rule the service could create symlinks below the Outbox root; hex-sync walks the
   Outbox by path, so swapping one in for a folder or a claimed file between its checks would
@@ -124,6 +129,11 @@ control); every target was reachable there except `127.0.0.2`, which timed out o
   shield services listening on all interfaces.
 - Each boot reran the probes; reports after SIGKILL and restart, and after the bad-config
   recovery (boot 3), were identical to the first for both candidates.
+- The `create` probe creates a file and removes it again. A removal that fails after a
+  successful create is reported as `ERR created …, cleanup failed: …` without an errno, so it
+  cannot pass as a create denial (shown under a throwaway profile that denies only unlinking
+  in a disposable directory; the file stayed). After all boots the walkthrough asserts from the
+  host that no `.probe-*` file is left in the Archive or either config directory.
 - No unconfined fallback in the native candidate: a profile with a syntax error and a missing
   profile both make `sandbox-exec` exit 65 before the program runs (asserted; the program's
   one writing probe left nothing). Only these two failures were tried: a macOS update that
@@ -148,11 +158,11 @@ control); every target was reachable there except `127.0.0.2`, which timed out o
 
 | Case | Native (launchd `KeepAlive`) | Compose (`unless-stopped`) |
 | --- | --- | --- |
-| First start to answering | 6.3 s (probes include 2 s timeouts: an unroutable IPv6 address first, and `127.0.0.2`) | 0.6 s |
-| SIGKILL of the running service to answering again | 10.2 s (launchd's default 10 s throttle) | 0.6 s |
-| State after restart | boot count 2, earlier Outbox Document kept | same |
-| Bad config + SIGKILL, observed 25 s | `runs = 5`, `last exit code = 1`, `bad config: unknown key` on stderr; kept retrying about every 10 s within the window (not observed longer) | `restarts=8 status=restarting exit=1`; exponential back-off |
-| Config repaired, to running again | 9.2 s, no operator step (anywhere up to the ~10 s throttle, depending on when the repair lands) | 2.2 s, no operator step; Docker doubles the restart delay per failure, so this grows with outage length |
+| First start to answering | 6.2 s (probes include 2 s timeouts: an unroutable IPv6 address first, and `127.0.0.2`) | 0.9 s |
+| SIGKILL of the running service to answering again | killed 10.5 s after the first answer (past launchd's 10 s throttle): new pid 0.02 s after the kill, new pid to answering 6.15 s (the probes' own startup), 6.16 s in total | 0.6 s |
+| State after restart | boot count 2, written by the new pid; earlier Outbox Document kept | same |
+| Bad config + SIGKILL, observed 25 s | `runs = 5` (3 failed starts), `last exit code = 1`, 3× `bad config: unknown key` on stderr: an early exit waits out the rest of the ~10 s since the last start, so about one retry every 10 s within the window (not observed longer) | `restarts=8 status=restarting exit=1` |
+| Config repaired, to running again (boot count written, before the probes) | 9.3 s, no operator step: the throttle remainder, anywhere up to ~10 s depending on when the repair lands | 2.0 s, no operator step. Docker documents a restart delay that doubles per failure from 100 ms ([`docker run` restart policies](https://docs.docker.com/reference/cli/docker/container/run/#restart)), so this would grow with outage length; the spike measured only the counts and times above |
 
 Compose mounts the config directory, not the file: a file bind mount keeps the old inode when
 the file is replaced by rename, so a repaired config would not be seen.
@@ -190,13 +200,14 @@ container, only its mounts do.
   walkthrough's `proc_pidinfo` of its own disposable `sleep` in another process group got
   EPERM (host control ok, status only); a `sleep` in the confined process's own process
   group was still answered. That a launchd agent runs in its own process group is assumed,
-  not probed. Residual risk, not covered by the walkthrough, which reads no argv: under the
-  same profile a `sysctl` `KERN_PROCARGS2` read of a same-user process returned its full
-  command line, and no rule appended to the profile was seen to stop it. The service can
-  therefore read the argv of the user's other processes, so they must not pass secrets in
-  argv. A separate macOS user account would block it (another uid's argv is not returned)
-  at the cost of administrator setup and a shared Outbox; a Compose container sees no host
-  processes, with the trade-offs above.
+  not probed. The denial is limited: the process table stays visible to the service, and
+  under the same profile a `sysctl` `KERN_PROCARGS2` read of a same-user process returned
+  its full command line; no rule appended to the profile was seen to stop it. Both are
+  supplied evidence from outside the walkthrough, which neither lists processes nor reads
+  argv. V1 accepts this process list and same-user argv visibility under the rule "no
+  secrets in argv" (ADR 0011). A separate macOS user account would hide the argv (another
+  uid's argv is not returned) at the cost of administrator setup and a shared Outbox; a
+  Compose container sees no host processes, with the trade-offs above.
 - Trust assumptions of the root denies: the program, config, profile and the parents of the
   state and Outbox roots lie outside the writable trees, profile paths are canonical, the
   control socket is a direct child of state, and state and Outbox hold only regular files and

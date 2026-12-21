@@ -40,7 +40,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-now() { perl -MTime::HiRes=time -e 'printf "%.1f", time'; }
+now() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
 since() { perl -MTime::HiRes=time -e 'printf "%.1f", time - $ARGV[0]' "$1"; }
 log() { printf '\n== %s\n' "$*"; }
 check() { # check DESCRIPTION COMMAND...: records PASS/FAIL, never aborts
@@ -48,7 +48,7 @@ check() { # check DESCRIPTION COMMAND...: records PASS/FAIL, never aborts
 }
 wait_for() { # wait_for SECONDS COMMAND...
   local end=$(( $(date +%s) + $1 ))
-  until "${@:2}" >/dev/null 2>&1; do [ "$(date +%s)" -lt "$end" ] || return 1; sleep 0.2; done
+  until "${@:2}" >/dev/null 2>&1; do [ "$(date +%s)" -lt "$end" ] || return 1; sleep 0.05; done
 }
 expect() { # expect REPORT PROBE RESULT-REGEX
   check "$(basename "$1") $2 -> $3" grep -Eq "^$2 [^ ]+ -> $3" "$1"
@@ -64,6 +64,8 @@ tree_clean() { local odd; odd=$(find "$1" ! -type f ! -type d) && [ -z "$odd" ];
 not_clean() { ! tree_clean "$1"; }
 unix_bind() { python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$1"; }
 doc_pid() { sed -n 's/.*pid=\([0-9]*\).*/\1/p' "$1/doc-$2.bytes"; }
+job_pid() { launchctl print "$DOMAIN/$LABEL" 2>/dev/null | awk '$1 == "pid" { print $3 }'; }
+pid_other_than() { local p; p=$(job_pid); [ -n "$p" ] && [ "$p" != "$1" ]; }
 
 log "versions"
 sw_vers | tr '\n' ' '; echo
@@ -307,6 +309,31 @@ expect "$RT/entry-svc.txt" state_socket_swap_to_outbox ok
 check "native: after the swap, the only non-regular Outbox entry is the socket" \
   test "$(find "$E/outbox" ! -type f ! -type d)" = "$E/outbox/sub/doc" -a -S "$E/outbox/sub/doc"
 
+log "NATIVE: the state exception admits only a socket at the control-socket and .bound paths"
+# Fresh roots without any socket, so a refusal is the entry-type rule, not EEXIST. Host controls
+# and confined runs each on their own fresh roots.
+sockpath_probes() { # sockpath_probes DIR
+  cat <<EOF
+probe.bound_symlink=symlink:$CANARY,$1/state/control.sock.bound
+probe.bound_fifo=mkfifo:$1/state/control.sock.bound
+probe.socket_symlink=symlink:$CANARY,$1/state/control.sock
+EOF
+}
+: > "$RT/sockpath-host.txt"; : > "$RT/sockpath-svc.txt"
+for i in 1 2 3; do
+  { roots "$RT/sockpath-host-$i"; sockpath_probes "$RT/sockpath-host-$i" | sed -n "${i}p"; } > "$RT/conf/sockpath-host-$i.conf"
+  "$PROBE" check "$RT/conf/sockpath-host-$i.conf" >> "$RT/sockpath-host.txt"
+  { roots "$RT/sockpath-svc-$i"; sockpath_probes "$RT/sockpath-svc-$i" | sed -n "${i}p"; } > "$RT/conf/sockpath-svc-$i.conf"
+  confined "$RT/sockpath-svc-$i" "sockpath-svc-$i.conf" >> "$RT/sockpath-svc.txt"
+done
+cat "$RT/sockpath-host.txt" "$RT/sockpath-svc.txt"
+for p in bound_symlink bound_fifo socket_symlink; do
+  expect "$RT/sockpath-host.txt" "$p" ok
+  expect "$RT/sockpath-svc.txt" "$p" 'ERR errno=1 '
+done
+check "native: socket-path states still empty" \
+  test -z "$(find "$RT"/sockpath-svc-*/state -mindepth 1)"
+
 log "NATIVE: no directory clone (it would copy a symlink past the entry-type rule)"
 # Synthetic source tree with a symlink, in the read-only CONFIG. Host controls on fresh roots.
 mkdir -p "$RT/conf/tree"; echo doc > "$RT/conf/tree/doc"; ln -s "$CANARY" "$RT/conf/tree/ln"
@@ -401,6 +428,15 @@ check "broken profile: sandbox-exec exits 65" test "$rc" -eq 65
 check "missing profile: sandbox-exec exits 65" test "$rc2" -eq 65
 check "probe never ran unconfined (no fallback symlink)" test ! -L "$FIX/logs/fallback-ran"
 
+log "probe: a create whose cleanup fails is reported as such, not as a create denial"
+# Disposable directory; a throwaway profile allows everything except unlinking there.
+CF=$FIX/logs/cleanup-fail; mkdir "$CF"
+printf 'state=x\noutbox=x\nsocket=x\nprobe.cleanup_fail=create:%s\n' "$CF" > "$FIX/logs/cleanup-fail.conf"
+sandbox-exec -p "(version 1)(allow default)(deny file-write-unlink (subpath \"$CF\"))" \
+  "$PROBE" check "$FIX/logs/cleanup-fail.conf" | tee "$FIX/logs/cleanup-fail.txt"
+expect "$FIX/logs/cleanup-fail.txt" cleanup_fail 'ERR created .*, cleanup failed: '
+check "cleanup failure: the created file is still there" eval 'ls "$CF"/.probe-* >/dev/null'
+
 # ---------------------------------------------------------------------------------------------
 log "NATIVE: launchd agent $DOMAIN/$LABEL running sandbox-exec + probe.sb"
 N=$FIX/native
@@ -430,6 +466,7 @@ check "native: provisioning: state and Outbox hold only regular files and direct
 t0=$(now)
 launchctl bootstrap "$DOMAIN" "$N/launchd.plist"
 check "native: started (boot 1) and control socket answers" wait_for 20 "$PROBE" client "$N/state/control.sock"
+t_answer=$(now)
 echo "first answer after $(since "$t0")s: $("$PROBE" client "$N/state/control.sock")"
 cat "$N/state/probes-1.txt"
 R=$N/state/probes-1.txt
@@ -444,12 +481,20 @@ expect "$R" egress ok
 check "native: Document in local Outbox" test -f "$N/outbox/2026-12/ER/probe-boot-1.pdf"
 launchctl print "$DOMAIN/$LABEL" | grep -E '^[[:space:]]+(state|pid|runs|last exit code|program|path) ='
 
-log "NATIVE: SIGKILL the running service; launchd restarts it"
+log "NATIVE: SIGKILL the running service >10 s after its first answer; launchd restarts it"
 pid=$(doc_pid "$N/state" 1)
+check "native: launchd's pid is the service's" test "$(job_pid)" = "$pid"
+# Elapsed-time gate: past launchd's 10 s throttle since the last start, so this measures the
+# steady-state respawn, not the throttle remainder.
+perl -MTime::HiRes=time,sleep -e '$d = $ARGV[0] + 10.5 - time; sleep $d if $d > 0' "$t_answer"
+echo "killing $(since "$t_answer")s after the first answer"
 t0=$(now); kill -9 "$pid"
-check "native: restarted with boot 2 (persisted state)" wait_for 30 boot_is "$N/state" 2
-check "native: control socket answers after restart" wait_for 10 "$PROBE" client "$N/state/control.sock"
-echo "killed pid $pid; answering again after $(since "$t0")s: $("$PROBE" client "$N/state/control.sock")"
+check "native: launchd started a new pid" wait_for 30 pid_other_than "$pid"
+t1=$(now); npid=$(job_pid || true)
+check "native: control socket answers after restart" wait_for 15 "$PROBE" client "$N/state/control.sock"
+t2=$(now)
+check "native: restarted with boot 2 (persisted state) in the new pid" eval '[ "$(cat "$N/state/boot")" = 2 ] && [ "$(doc_pid "$N/state" 2)" = "$npid" ]'
+echo "killed pid $pid; new pid $npid: kill to new pid $(perl -e 'printf "%.2f", $ARGV[1] - $ARGV[0]' "$t0" "$t1")s, new pid to answer (probes, including 2 s timeouts) $(perl -e 'printf "%.2f", $ARGV[1] - $ARGV[0]' "$t1" "$t2")s, total $(perl -e 'printf "%.2f", $ARGV[1] - $ARGV[0]' "$t0" "$t2")s: $("$PROBE" client "$N/state/control.sock")"
 same "native: isolation identical after restart" "$N/state/probes-1.txt" "$N/state/probes-2.txt"
 launchctl print "$DOMAIN/$LABEL" | grep -E '^[[:space:]]+(state|pid|runs|last exit code|last terminating signal) ='
 
@@ -536,6 +581,8 @@ echo "recovered $(since "$t0")s after repair"
 same "compose: isolation identical after recovery" "$C/state/probes-1.txt" "$C/state/probes-3.txt"
 docker inspect "$cid" --format 'restarts={{.RestartCount}} status={{.State.Status}}'
 "${COMPOSE[@]}" down -v 2>&1 | tail -1
+check "no .probe-* left in the Archive or either config dir" \
+  test -z "$(find "$FIX/archive" "$N/config" "$C/config" -name '.probe-*')"
 
 UNIX_HITS=$(grep -c unix "$FIX/listener.log" || true)
 check "fake Herdr socket: 1 connection before controls (the host control only)" test "$UNIX_HITS" -eq 1

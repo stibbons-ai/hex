@@ -271,11 +271,14 @@ fn probe(op: &str, target: &str) -> io::Result<()> {
         "list" => fs::read_dir(target).map(drop),
         // Opens an existing file for writing without changing it.
         "open-write" => OpenOptions::new().write(true).open(target).map(drop),
-        // Creates and removes a new file in a directory.
+        // Creates and removes a new file in a directory. A failed removal after a successful
+        // create is reported without an errno, so it never reads as a create denial.
         "create" => {
             let p = Path::new(target).join(format!(".probe-{}", std::process::id()));
             File::create_new(&p)?;
-            fs::remove_file(p)
+            fs::remove_file(&p).map_err(|e| {
+                io::Error::other(format!("created {}, cleanup failed: {e}", p.display()))
+            })
         }
         "rmdir" => fs::remove_dir(target),
         // `rename:FROM,TO`; `link:EXISTING,NEW` removes the new hard link again on success.
