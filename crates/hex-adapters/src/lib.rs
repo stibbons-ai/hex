@@ -1,8 +1,11 @@
-//! Adapters: configuration, the local control socket, OS signals, the clock and SQLite state.
+//! Adapters: configuration, the local control socket, OS signals, the clock, SQLite state and
+//! the IMAP mailbox.
 
 pub mod clock;
 pub mod config;
 pub mod control;
+pub mod imap;
+pub mod intake;
 pub mod ledger;
 pub mod signal;
 

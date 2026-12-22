@@ -1,6 +1,6 @@
 [package]
 name = "hex-server"
-description = "hex service: composes Application and Adapters and serves the local control socket"
+description = "hex service: composes Application and Adapters, serves the local control socket and accepts mail"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,7 @@ hex-domain = { path = "../hex-domain" }
 [dev-dependencies]
 libc = "0.2.191"
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 tempfile = "3.27.0"
 toml = "1.1.8"
 

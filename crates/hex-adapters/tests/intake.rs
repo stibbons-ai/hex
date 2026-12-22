@@ -1,0 +1,174 @@
+//! Intake store contract: an outcome per delivery, committed atomically with its event,
+//! readable after reopening, never replaced, and only in a private directory.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+
+use hex_adapters::intake::{FILE, SqliteIntakeStore, StoredFailure, StoredIntake};
+use hex_application::{IntakeStore, LedgerError, Recorded};
+use hex_domain::{
+    AcceptanceFailed, Category, EventId, IntakeAccepted, IntakeId, MailDelivery, MailSource,
+    OccurredAt, Refusal, RunId, Uid, UidValidity,
+};
+use tempfile::TempDir;
+
+fn private_dir() -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+fn delivery(validity: u32, uid: u32) -> MailDelivery {
+    MailDelivery {
+        validity: UidValidity::new(validity).unwrap(),
+        uid: Uid::new(uid).unwrap(),
+    }
+}
+
+fn accepted(delivery: MailDelivery) -> IntakeAccepted {
+    IntakeAccepted {
+        id: EventId::generate(),
+        intake: IntakeId::generate(),
+        run: RunId::generate(),
+        delivery,
+        category: Category::Er,
+        at: OccurredAt::from_unix_millis(1),
+    }
+}
+
+fn refused(delivery: MailDelivery) -> AcceptanceFailed {
+    AcceptanceFailed {
+        id: EventId::generate(),
+        run: RunId::generate(),
+        delivery,
+        refusal: Refusal::TooLarge { size: 9, limit: 8 },
+        at: OccurredAt::from_unix_millis(1),
+    }
+}
+
+#[test]
+fn each_delivery_keeps_its_first_outcome_across_reopening() {
+    let dir = private_dir();
+    let source = MailSource::new("hex", "imap.example.com", 993);
+    let other = MailSource::new("hex", "imap.example.org", 993);
+    let raw = b"From: a\r\n\r\nbody \x00\xff".to_vec();
+    let first = accepted(delivery(1, 1));
+    let failure = refused(delivery(1, 2));
+    {
+        let store = SqliteIntakeStore::open(dir.path()).unwrap();
+        let want = Recorded::Accepted {
+            intake: first.intake,
+            run: first.run,
+            category: Category::Er,
+        };
+        assert_eq!(store.accept(&source, &first, &raw).unwrap(), want);
+        // Repeating the delivery, as after a crash before its move, keeps the first outcome.
+        assert_eq!(
+            store
+                .accept(&source, &accepted(delivery(1, 1)), b"other")
+                .unwrap(),
+            want
+        );
+        assert_eq!(
+            store.refuse(&source, &refused(delivery(1, 1))).unwrap(),
+            want
+        );
+
+        let refusal = Recorded::Failed {
+            run: failure.run,
+            refusal: failure.refusal,
+        };
+        assert_eq!(store.refuse(&source, &failure).unwrap(), refusal);
+        assert_eq!(
+            store
+                .accept(&source, &accepted(delivery(1, 2)), &raw)
+                .unwrap(),
+            refusal
+        );
+
+        // Another UIDVALIDITY or another account is another delivery.
+        assert_ne!(
+            store
+                .accept(&source, &accepted(delivery(2, 1)), &raw)
+                .unwrap(),
+            want
+        );
+        assert_eq!(store.recorded(&other, delivery(1, 1)).unwrap(), None);
+        assert!(
+            store
+                .accept(&other, &accepted(delivery(1, 1)), &raw)
+                .is_ok()
+        );
+
+        // One process at a time.
+        assert!(matches!(
+            SqliteIntakeStore::open(dir.path()),
+            Err(LedgerError::InUse)
+        ));
+    }
+
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    assert_eq!(
+        store.recorded(&source, delivery(1, 1)).unwrap(),
+        Some(Recorded::Accepted {
+            intake: first.intake,
+            run: first.run,
+            category: Category::Er
+        })
+    );
+    let intakes = store.intakes(&source).unwrap();
+    assert_eq!(intakes.len(), 2);
+    assert_eq!(
+        intakes[0],
+        StoredIntake {
+            id: first.intake,
+            run: first.run,
+            delivery: delivery(1, 1),
+            category: Category::Er,
+            raw,
+        }
+    );
+    assert_eq!(
+        store.failures(&source).unwrap(),
+        [StoredFailure {
+            run: failure.run,
+            delivery: delivery(1, 2),
+            refusal: Refusal::TooLarge { size: 9, limit: 8 },
+        }]
+    );
+    let mode = fs::metadata(dir.path().join(FILE))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+}
+
+#[test]
+fn only_a_private_directory_holds_the_store() {
+    let dir = private_dir();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o750)).unwrap();
+    let err = SqliteIntakeStore::open(dir.path()).err().unwrap();
+    assert_eq!(
+        err.to_string(),
+        "cannot use the state directory (it must be yours, mode 700): permission denied"
+    );
+    assert!(!dir.path().join(FILE).exists());
+    assert!(SqliteIntakeStore::open(&dir.path().join("missing")).is_err());
+}
+
+#[test]
+fn another_schema_version_is_refused_unchanged() {
+    let dir = private_dir();
+    let path = dir.path().join(FILE);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 9")
+        .unwrap();
+    assert!(matches!(
+        SqliteIntakeStore::open(dir.path()),
+        Err(LedgerError::UnsupportedSchema {
+            found: 9,
+            expected: 1
+        })
+    ));
+}
