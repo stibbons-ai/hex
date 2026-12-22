@@ -224,7 +224,10 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
   another name, a stalled email beside
   another and a slow one, an email trickled within one TLS record, mail announced during a
   move or before IDLE starts, an email larger than listed, an oversized literal of another
-  email, literals too large only together, a missing or changed UIDVALIDITY, and a
+  email, literals too large only together, a line without end, other emails' bodies beside
+  the fetched one, a reply of too many lines, refused or `BAD` credentials with growing
+  reconnect delays, `LOGINDISABLED`, shutdown during a long poll, unusable password and CA
+  files at startup, a missing or changed UIDVALIDITY, and a
   kill while the peer holds the `MOVE`: the email's bytes and Intake are read back through the
   intake store, and the restart moves it without fetching it again or adding a second Intake.
   A file size limit on the service makes the store fail to write one large email: it stays in

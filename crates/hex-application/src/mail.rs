@@ -172,6 +172,12 @@ pub enum AcceptFailed {
     Mail(MailError),
     /// Nothing was recorded: the store failed.
     Store(LedgerError),
+    /// Nothing was recorded: the store failed to record a refusal after `cause`, here
+    /// [`MailError::TooLarge`], spent the session.
+    Spent {
+        store: LedgerError,
+        cause: MailError,
+    },
     /// The outcome is recorded, but not moved: the move failed, or, with
     /// [`MailError::TooLarge`], the session could not be used for it. The next attempt only
     /// moves it.
@@ -193,6 +199,7 @@ impl AcceptFailed {
         match self {
             Self::Mail(e) | Self::Unmoved { cause: e, .. } => e.ends_session(),
             Self::Store(_) => false,
+            Self::Spent { .. } => true,
         }
     }
 }
@@ -202,6 +209,7 @@ impl fmt::Display for AcceptFailed {
         match self {
             Self::Mail(e) => e.fmt(f),
             Self::Store(e) => e.fmt(f),
+            Self::Spent { store, cause } => write!(f, "{store} (session spent: {cause})"),
             Self::Unmoved {
                 recorded: Recorded::Accepted { intake, .. },
                 cause,
@@ -266,9 +274,11 @@ impl<'a> AcceptMail<'a> {
                     self.store.accept(self.source, &accepted, &raw)?
                 }
                 Err(MailError::TooLarge { size }) => {
-                    let recorded = self.refuse(delivery, size)?;
                     let cause = MailError::TooLarge { size };
-                    return Err(AcceptFailed::Unmoved { recorded, cause });
+                    return Err(match self.refuse(delivery, size) {
+                        Ok(recorded) => AcceptFailed::Unmoved { recorded, cause },
+                        Err(store) => AcceptFailed::Spent { store, cause },
+                    });
                 }
                 Err(e) => return Err(AcceptFailed::Mail(e)),
             },
@@ -499,7 +509,22 @@ mod tests {
             accept(&broken, &mut inbox, 500, 500),
             Err(AcceptFailed::Store(_))
         ));
-        assert_eq!(inbox.calls, [Call::Fetch(delivery(5))]);
+        // Listed small but fetched too large, which spent the session: it must end too.
+        let spent = accept(&broken, &mut inbox, 150, 10).unwrap_err();
+        assert!(
+            matches!(
+                spent,
+                AcceptFailed::Spent {
+                    store: LedgerError::Storage { .. },
+                    cause: MailError::TooLarge { size: 150 }
+                }
+            ) && spent.ends_session(),
+            "{spent:?}"
+        );
+        assert_eq!(
+            inbox.calls,
+            [Call::Fetch(delivery(5)), Call::Fetch(delivery(150))]
+        );
 
         let store = FakeStore::default();
         let mut stalled = FakeInbox {

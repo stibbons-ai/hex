@@ -30,6 +30,13 @@ use crate::control::euid;
 const MAX_LINE: usize = 1024 * 1024;
 /// Longest literal accepted outside a message body.
 const MAX_LITERAL: u64 = 64 * 1024;
+/// Bookkeeping charged per kept line and literal on top of its bytes, so many tiny records
+/// count as the memory they take.
+const RECORD: u64 = 64;
+/// Most a reply other than a body fetch may hold, records included.
+/// shortcut: an INBOX of more than about 100,000 emails cannot be listed; list it in UID
+/// ranges once one is seen.
+const MAX_REPLY: u64 = 16 * 1024 * 1024;
 /// Largest password or CA file read.
 const MAX_FILE: u64 = 1024 * 1024;
 /// An IDLE is renewed this often (RFC 2177 asks for less than 29 minutes), which also rescans.
@@ -221,7 +228,7 @@ impl<'a> ImapMailbox<'a> {
             stop: self.stop,
             broken: false,
         };
-        let greeting = conn.response("connect", MAX_LITERAL, None)?;
+        let greeting = conn.response("connect", MAX_LITERAL, None, MAX_REPLY)?;
         if !greeting.line.starts_with(b"* OK") {
             return Err(connection("connect", ConnectionCause::Protocol));
         }
@@ -488,23 +495,32 @@ impl Conn<'_> {
         }
     }
 
-    /// One response line with its literals, each at most `limit` bytes and all together at
-    /// most `limit + MAX_LITERAL`; anything larger ends the connection unread. Only when the
-    /// larger literal is certainly the `BODY[]` of UID `body` is that [`MailError::TooLarge`];
-    /// otherwise its framing is unexpected, which is no verdict on any email.
+    /// One response line with its literals, each at most `limit` bytes and all together, as
+    /// [`Line::held`], at most `room`; anything larger ends the connection unread. Only when
+    /// the larger literal is certainly the `BODY[]` of UID `body` is that
+    /// [`MailError::TooLarge`]; otherwise its framing is unexpected, which is no verdict on
+    /// any email.
     fn response(
         &mut self,
         during: &'static str,
         limit: u64,
         body: Option<Uid>,
+        room: u64,
     ) -> Result<Line, MailError> {
         let mut line = self.line(during)?;
         let mut literals = Vec::new();
-        let mut total: u64 = 0;
-        while let Some(size) = literal_size(&line) {
+        let mut held = RECORD + line.len() as u64;
+        loop {
+            if held > room {
+                self.broken = true;
+                return Err(connection(during, ConnectionCause::Protocol));
+            }
+            let Some(size) = literal_size(&line) else {
+                break;
+            };
             literals.push((line.len(), Vec::new()));
-            total = total.saturating_add(size);
-            if size > limit || total > limit.saturating_add(MAX_LITERAL) {
+            held = held.saturating_add(RECORD + size);
+            if size > limit || held > room {
                 self.broken = true;
                 let partial = Line { line, literals };
                 return Err(
@@ -522,13 +538,38 @@ impl Conn<'_> {
             }
             let rest = self.buf.split_off(size);
             literals.last_mut().expect("pushed").1 = std::mem::replace(&mut self.buf, rest);
-            line.extend_from_slice(&self.line(during)?);
+            let more = self.line(during)?;
+            held += more.len() as u64;
+            line.extend_from_slice(&more);
         }
         Ok(Line { line, literals })
     }
 }
 
 impl Line {
+    /// The memory this line is charged as: its bytes plus [`RECORD`] per line and literal.
+    fn held(&self) -> u64 {
+        self.literals
+            .iter()
+            .map(|(_, literal)| RECORD + literal.len() as u64)
+            .sum::<u64>()
+            + RECORD
+            + self.line.len() as u64
+    }
+
+    /// The index of this FETCH line's `BODY[]` literal, if the line is for `uid`.
+    fn body(&self, uid: Uid) -> Option<usize> {
+        let pairs = fetch_pairs(&self.line, &self.literals, false)?;
+        match item(&pairs, "BODY[]") {
+            Some(&Value::Literal(index))
+                if number(item(&pairs, "UID")) == Some(uid.get().into()) =>
+            {
+                Some(index)
+            }
+            _ => None,
+        }
+    }
+
     /// Whether this FETCH line, cut at its last literal, says that literal is the `BODY[]`
     /// of `uid`: its UID item came first.
     fn announces_body(&self, uid: Uid) -> bool {
@@ -609,7 +650,9 @@ impl ImapSession<'_> {
         Ok(())
     }
 
-    /// Reads until the tagged status of `tag`.
+    /// Reads until the tagged status of `tag`, keeping the untagged lines, together at most
+    /// [`MAX_REPLY`]; for the body fetch of UID `body`, only its first `BODY[]`, at most
+    /// `limit + MAX_LITERAL`. Exceeding that ends the connection as unexpected.
     fn finish(
         &mut self,
         during: &'static str,
@@ -622,8 +665,12 @@ impl ImapSession<'_> {
             fetched: Vec::new(),
             status: Status::Ok,
         };
+        let mut room = match body {
+            Some(_) => limit.saturating_add(MAX_LITERAL),
+            None => MAX_REPLY,
+        };
         loop {
-            let response = self.conn.response(during, limit, body)?;
+            let response = self.conn.response(during, limit, body, room)?;
             let line = &response.line;
             if let Some(rest) = line
                 .strip_prefix(tag.as_bytes())
@@ -646,10 +693,17 @@ impl ImapSession<'_> {
                 return Err(connection(during, ConnectionCause::Closed));
             }
             self.notice(line, during)?;
-            if fetch_items(line).is_some() {
-                reply.fetched.push(response);
-            } else {
-                reply.untagged.push(response.line);
+            match body {
+                Some(uid) if !reply.fetched.is_empty() || response.body(uid).is_none() => {}
+                _ => {
+                    // `response` fit in `room`.
+                    room -= response.held();
+                    if fetch_items(line).is_some() {
+                        reply.fetched.push(response);
+                    } else {
+                        reply.untagged.push(response.line);
+                    }
+                }
             }
         }
     }
@@ -839,27 +893,18 @@ impl InboxSession for ImapSession<'_> {
         let during = "fetch the email";
         self.selected(delivery, during)?;
         let command = format!("UID FETCH {} (UID BODY.PEEK[])", delivery.uid);
-        let mut reply = self.command(during, &command, limit, Some(delivery.uid))?;
+        let reply = self.command(during, &command, limit, Some(delivery.uid))?;
         reply.ok(during)?;
-        let uid = u64::from(delivery.uid.get());
-        for response in &mut reply.fetched {
-            let body =
-                fetch_pairs(&response.line, &response.literals, false).and_then(
-                    |pairs| match item(&pairs, "BODY[]") {
-                        Some(&Value::Literal(index))
-                            if number(item(&pairs, "UID")) == Some(uid) =>
-                        {
-                            Some(index)
-                        }
-                        _ => None,
-                    },
-                );
-            if let Some(index) = body {
-                return Ok(std::mem::take(&mut response.literals[index].1));
-            }
-        }
         // Expunged meanwhile, or the server answered without the body.
-        Err(MailError::Refused { during })
+        let mut response = reply
+            .fetched
+            .into_iter()
+            .next()
+            .ok_or(MailError::Refused { during })?;
+        let index = response
+            .body(delivery.uid)
+            .expect("kept only with its body");
+        Ok(std::mem::take(&mut response.literals[index].1))
     }
 
     fn move_to(&mut self, delivery: MailDelivery, placement: Placement) -> Result<(), MailError> {
@@ -887,7 +932,7 @@ impl InboxSession for ImapSession<'_> {
         let mut started = false;
         self.conn.budget = Budget::new(Instant::now(), IDLE_RENEWAL, 0);
         loop {
-            let line = match self.conn.response(during, MAX_LITERAL, None) {
+            let line = match self.conn.response(during, MAX_LITERAL, None, MAX_REPLY) {
                 Ok(response) => response.line,
                 // Renewal is due: end this IDLE and rescan.
                 Err(MailError::Connection {
@@ -1025,6 +1070,16 @@ mod tests {
         assert_eq!(budget.deadline, start + 5 * second);
         assert_eq!(budget.wait(start + 5 * second), Duration::ZERO);
         assert_eq!(earned(MIN_RATE / 2), second / 2);
+    }
+
+    #[test]
+    fn stopping_wakes_a_long_sleep_at_once() {
+        let stop = Arc::new(Stop::new());
+        let sleeper = stop.clone();
+        let (done, slept) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(sleeper.sleep(Duration::from_secs(3600))));
+        stop.trigger();
+        assert_eq!(slept.recv_timeout(Duration::from_secs(5)), Ok(false));
     }
 
     #[test]
