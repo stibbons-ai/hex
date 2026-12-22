@@ -68,6 +68,10 @@ struct State {
     /// Commands hex must never send.
     violations: Vec<String>,
     logins: usize,
+    /// When each LOGIN, accepted or not, arrived.
+    login_times: Vec<Instant>,
+    /// LOGIN is answered with `BAD`.
+    login_bad: bool,
     tls_failures: usize,
     /// Clients currently in IDLE.
     idling: usize,
@@ -88,6 +92,10 @@ struct State {
     underreport_sizes: bool,
     /// Body fetches send this instead of a reply, then hold the connection.
     fetch_prelude: Option<Vec<u8>>,
+    /// Sent once before the next body fetch's reply.
+    fetch_noise: Option<Vec<u8>>,
+    /// Sent once before the next `* SEARCH` reply.
+    search_noise: Option<Vec<u8>>,
     /// Delivered while the next MOVE runs, announced in its reply.
     deliver_on_move: Option<Vec<u8>>,
     /// Delivered at the next IDLE, announced before its continuation.
@@ -318,7 +326,10 @@ impl Session {
                     format!("* CAPABILITY {}\r\n{tag} OK done\r\n", self.capabilities)
                 }
                 ["LOGIN", ..] => {
-                    if command == format!("LOGIN \"{USER}\" \"{PASSWORD}\"") {
+                    self.changed(|state| state.login_times.push(Instant::now()));
+                    if self.lock().login_bad {
+                        format!("{tag} BAD {SECRET}\r\n")
+                    } else if command == format!("LOGIN \"{USER}\" \"{PASSWORD}\"") {
                         self.changed(|state| state.logins += 1);
                         format!("{tag} OK logged in\r\n")
                     } else {
@@ -340,6 +351,10 @@ impl Session {
                     )
                 }
                 ["UID", "SEARCH", "ALL"] if self.selected => {
+                    let noise = self.lock().search_noise.take();
+                    if let Some(noise) = noise {
+                        self.send(&noise)?;
+                    }
                     let uids: Vec<String> = self
                         .lock()
                         .inbox()
@@ -391,6 +406,10 @@ impl Session {
                         self.send(format!("{tag} OK nothing\r\n").as_bytes())?;
                         continue;
                     };
+                    let noise = self.lock().fetch_noise.take();
+                    if let Some(noise) = noise {
+                        self.send(&noise)?;
+                    }
                     if self.lock().trickle_record == Some(uid) {
                         let mut reply =
                             format!("* {seq} FETCH (UID {uid} BODY[] {{{}}}\r\n", raw.len())
@@ -1041,6 +1060,172 @@ fn refuses_nothing(prelude: Vec<u8>) {
     peer.wait_for("the email after restart", |s| s.folder(ACCEPTED).len() == 1);
     server.stop();
     assert_eq!(peer.state().folder(ACCEPTED)[0].raw, raw);
+}
+
+#[test]
+fn a_line_without_end_refuses_nothing() {
+    refuses_nothing(vec![b'x'; 2 * 1024 * 1024]);
+}
+
+#[test]
+fn other_fetch_lines_are_not_kept_so_the_body_still_fits() {
+    // Each line within the limit, together far beyond what a body fetch may keep.
+    let mut noise = Vec::new();
+    for _ in 0..5 {
+        noise.extend_from_slice(b"* 9 FETCH (UID 999 BODY[] {90000}\r\n");
+        noise.resize(noise.len() + 90_000, b'x');
+        noise.extend_from_slice(b")\r\n");
+    }
+    let raw = email("wanted", 5);
+    let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(1, vec![], raw.clone())]);
+    peer.state().fetch_noise = Some(noise);
+    let home = Home::new(&peer, "max_message_bytes = 100000\n");
+    let server = home.spawn();
+    peer.wait_for("the email", |s| s.folder(ACCEPTED).len() == 1);
+    server.stop();
+    let state = peer.state();
+    assert!(state.fetch_noise.is_none());
+    assert_eq!(state.folder(ACCEPTED)[0].raw, raw);
+    assert_eq!(state.logins, 1);
+}
+
+#[test]
+fn a_reply_of_too_many_lines_ends_the_session_and_moves_nothing() {
+    // Tiny lines, 1.8 MB in all, but each kept line costs its bookkeeping too.
+    let noise = b"* OK\r\n".repeat(300_000);
+    let raw = email("listed", 5);
+    let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(1, vec![], raw.clone())]);
+    peer.state().search_noise = Some(noise);
+    let home = Home::new(&peer, "");
+    let server = home.spawn();
+    peer.wait_for("the email on the next session", |s| {
+        s.folder(ACCEPTED).len() == 1 && s.logins == 2
+    });
+    let log = server.stop();
+    assert!(
+        log.contains("mailbox: cannot list INBOX: unexpected server response; reconnecting"),
+        "{log}"
+    );
+    let state = peer.state();
+    // The flooded session moved and fetched nothing.
+    let second = state
+        .commands
+        .iter()
+        .rposition(|c| c == "CAPABILITY")
+        .unwrap();
+    assert!(
+        state.commands[..second]
+            .iter()
+            .all(|c| !c.contains("FETCH") && !c.contains("MOVE")),
+        "{:?}",
+        state.commands
+    );
+    assert_eq!(state.folder(ACCEPTED)[0].raw, raw);
+}
+
+#[test]
+fn without_idle_shutdown_ends_a_long_poll_at_once() {
+    let peer = Peer::start("IMAP4rev1 MOVE", vec![]);
+    let home = Home::new(&peer, "poll_secs = 3600\n");
+    let server = home.spawn();
+    peer.wait_for("the first scan", |s| {
+        s.commands.iter().any(|c| c == "UID SEARCH ALL")
+    });
+    // `stop` fails unless the service exits within 5 s.
+    server.stop();
+}
+
+#[test]
+fn refused_credentials_are_logged_redacted_and_retried_ever_later() {
+    const WRONG: &str = "SENTINEL-wrong-55e1";
+    let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![]);
+    let home = Home::new(&peer, "");
+    fs::write(home.path("password"), format!("{WRONG}\n")).unwrap();
+    let server = home.spawn();
+    peer.wait_for("three logins", |s| s.login_times.len() >= 3);
+    let log = server.stop();
+    let times = peer.state().login_times.clone();
+    // The delays are at least 1 s, then 2 s.
+    assert!(times[1] - times[0] >= Duration::from_secs(1), "{times:?}");
+    assert!(times[2] - times[1] >= Duration::from_secs(2), "{times:?}");
+    assert!(
+        log.contains("mailbox: the server refused the credentials; reconnecting in 1s"),
+        "{log}"
+    );
+    assert!(
+        log.contains("mailbox: the server refused the credentials; reconnecting in 2s"),
+        "{log}"
+    );
+    assert!(!log.contains(WRONG), "{log}");
+    let state = peer.state();
+    assert_eq!(state.logins, 0);
+    assert!(state.commands.iter().all(|c| !c.contains("SELECT")));
+}
+
+#[test]
+fn a_server_disabling_login_never_receives_the_password() {
+    let peer = Peer::start("IMAP4rev1 MOVE IDLE LOGINDISABLED", vec![]);
+    let home = Home::new(&peer, "");
+    let server = home.spawn();
+    peer.wait_for("a second session", |s| {
+        s.commands.iter().filter(|c| *c == "CAPABILITY").count() >= 2
+    });
+    let log = server.stop();
+    assert!(
+        log.contains("does not support LOGIN over TLS; nothing is moved"),
+        "{log}"
+    );
+    let state = peer.state();
+    assert!(state.login_times.is_empty(), "{:?}", state.commands);
+    assert!(state.commands.iter().all(|c| c == "CAPABILITY"));
+}
+
+#[test]
+fn a_login_answered_bad_is_an_unexpected_response() {
+    let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![]);
+    peer.state().login_bad = true;
+    let home = Home::new(&peer, "");
+    let server = home.spawn();
+    peer.wait_for("a second login", |s| s.login_times.len() >= 2);
+    let log = server.stop();
+    assert!(
+        log.contains("mailbox: cannot log in: unexpected server response; reconnecting"),
+        "{log}"
+    );
+    assert!(!log.contains("refused the credentials"), "{log}");
+    assert!(peer.state().commands.iter().all(|c| !c.contains("SELECT")));
+}
+
+#[test]
+fn startup_refuses_an_unusable_password_or_ca_file() {
+    let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![]);
+    let home = Home::new(&peer, "");
+    let refused = |expected: &str| {
+        let out = wait(home.spawn().0.take().unwrap());
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let log = String::from_utf8(out.stderr).unwrap();
+        assert!(log.contains(expected), "{log}");
+        assert!(!log.contains(PASSWORD), "{log}");
+    };
+    let invalid = "`password_file` must hold one line of printable ASCII";
+    for password in [&b""[..], format!("{PASSWORD}\u{e9}\n").as_bytes()] {
+        fs::write(home.path("password"), password).unwrap();
+        refused(invalid);
+    }
+    fs::remove_file(home.path("password")).unwrap();
+    refused("mailbox: cannot read `password_file`: ");
+
+    fs::write(home.path("password"), format!("{PASSWORD}\n")).unwrap();
+    fs::set_permissions(home.path("password"), fs::Permissions::from_mode(0o600)).unwrap();
+    let ca = |path: &Path| format!("ca_file = \"{}\"\n", path.display());
+    home.configure(&peer, &ca(&home.path("missing.pem")));
+    refused("mailbox: cannot read `ca_file`: ");
+    fs::write(home.path("not.pem"), "not a certificate\n").unwrap();
+    home.configure(&peer, &ca(&home.path("not.pem")));
+    refused("`ca_file` holds no valid PEM certificate");
+
+    let state = peer.state();
+    assert!(state.commands.is_empty(), "{:?}", state.commands);
 }
 
 #[test]
