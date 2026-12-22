@@ -75,6 +75,10 @@ struct State {
     tls_failures: usize,
     /// Clients currently in IDLE.
     idling: usize,
+    /// This many IDLEs end the connection unanswered.
+    drop_idles: usize,
+    /// IDLE is answered with `NO`.
+    refuse_idle: bool,
     /// The body fetch of this UID is never answered.
     stall_fetch: Option<u32>,
     /// MOVEs are received but neither answered nor applied.
@@ -480,8 +484,19 @@ impl Session {
                     }
                 }
                 ["IDLE"] if self.selected => {
-                    self.idle(&tag)?;
-                    continue;
+                    let mut state = self.lock();
+                    if state.drop_idles > 0 {
+                        state.drop_idles -= 1;
+                        return Err(End::Closed);
+                    }
+                    if state.refuse_idle {
+                        drop(state);
+                        format!("{tag} NO {SECRET} too many IDLE sessions\r\n")
+                    } else {
+                        drop(state);
+                        self.idle(&tag)?;
+                        continue;
+                    }
                 }
                 ["NOOP"] => format!("{tag} OK done\r\n"),
                 ["LOGOUT"] => {
@@ -1121,6 +1136,40 @@ fn a_reply_of_too_many_lines_ends_the_session_and_moves_nothing() {
         state.commands
     );
     assert_eq!(state.folder(ACCEPTED)[0].raw, raw);
+}
+
+#[test]
+fn a_session_that_listed_inbox_resets_the_reconnect_delay() {
+    let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![]);
+    peer.state().drop_idles = 2;
+    let home = Home::new(&peer, "");
+    let server = home.spawn();
+    peer.wait_for("a third session in IDLE", |s| {
+        s.logins == 3 && s.idling == 1
+    });
+    let log = server.stop();
+    // Each session listed INBOX before the server dropped it, so neither delay grew.
+    assert_eq!(log.matches("; reconnecting in 1s").count(), 2, "{log}");
+    assert!(!log.contains("reconnecting in 2s"), "{log}");
+}
+
+#[test]
+fn a_refused_idle_falls_back_to_polling_without_rescanning_at_once() {
+    let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![]);
+    peer.state().refuse_idle = true;
+    let home = Home::new(&peer, "poll_secs = 3600\n");
+    let server = home.spawn();
+    peer.wait_for("the refused IDLE", |s| {
+        s.commands.iter().any(|c| c == "IDLE")
+    });
+    sleep(Duration::from_secs(2));
+    let searches = |s: &State| s.commands.iter().filter(|c| *c == "UID SEARCH ALL").count();
+    assert_eq!(searches(&peer.state()), 1);
+    // Shutdown ends the long poll at once.
+    server.stop();
+    let state = peer.state();
+    assert_eq!(searches(&state), 1, "{:?}", state.commands);
+    assert_eq!(state.logins, 1);
 }
 
 #[test]

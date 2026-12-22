@@ -125,6 +125,7 @@ table names (`ER`, the only one). Use a dedicated mailbox, not one you read mail
 
 ```sh
 mkdir -p -m 700 ~/.local/state/hex                                 # `state`: yours, mode 700
+mkdir -p -m 700 ~/.config/hex
 install -m 600 /dev/null ~/.config/hex/imap-password               # then write the password into it
 ```
 
@@ -145,19 +146,27 @@ moved and the service keeps reporting why.
   is then not downloaded, and the email is moved after reconnecting. An oversized answer that
   is not certainly that email's body only ends the connection.
 - **Left in INBOX**: anything else that goes wrong (connection, timeout, a full disk, a refused
-  move) leaves the email where it is, to be tried again: that email after a growing delay (1
-  minute, doubling up to an hour) or after a restart, other mail at once. A connection that
-  fails is reopened after 1 second, doubling up to 5 minutes.
+  move) leaves the email where it is, to be tried again on the first INBOX scan after a growing
+  delay (1 minute, doubling up to an hour) or after a restart, other mail at once. With IDLE
+  and a quiet INBOX, scans come only every 5 minutes, so a retry may wait that long past its
+  delay. A connection that fails is reopened after 1 second, doubling up to 5 minutes, and
+  back to 1 second once a session lists INBOX again.
 - New mail is noticed at once with IMAP IDLE (renewed every 5 minutes), including mail the
   server announces while hex is busy; without IDLE, INBOX is scanned every `poll_secs`. One
   email is handled at a time on a single connection.
 - Time bounds: a connection step or command fails after `timeout_secs` without receiving a
-  byte. Beyond its first `timeout_secs` it must average 16 KiB/s: each 16 KiB received extends
-  its deadline by a second, up to `timeout_secs` plus `max_message_bytes` at 16 KiB/s (about
+  byte; resolving the host name is bounded by the system resolver instead. Beyond its first
+  `timeout_secs` it must average 16 KiB/s: each 16 KiB received extends its deadline by a
+  second, up to `timeout_secs` plus `max_message_bytes` at 16 KiB/s (about
   27 minutes for 25 MiB with the defaults). A slower link cannot accept the largest emails.
 - A crash or restart loses nothing: an email whose bytes were committed but which was not yet
   moved is moved on the next start without a second Intake. The same email delivered twice is
   two deliveries; recognizing repeats is not done yet.
+- INBOX size: each scan lists all of INBOX in one search and one size listing, each bounded
+  (1 MiB per line, 16 MiB per reply). An INBOX of very many emails, roughly a hundred thousand,
+  exceeds them: every scan then fails with `cannot list INBOX: unexpected server response` and
+  no mail is accepted, though none is lost. Move part of INBOX into another folder on the
+  server, and back in smaller batches once hex has accepted the rest.
 - Diagnostics name deliveries by UIDVALIDITY and UID, never mail content, server text or the
   password. Only one service may use a state directory at a time.
 

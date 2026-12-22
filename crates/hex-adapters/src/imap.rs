@@ -166,6 +166,8 @@ pub struct ImapMailbox<'a> {
     password: Secret,
     tls: Arc<ClientConfig>,
     stop: &'a Stop,
+    /// [`IDLE_RENEWAL`]; only tests shorten it.
+    idle_renewal: Duration,
 }
 
 impl<'a> ImapMailbox<'a> {
@@ -207,6 +209,7 @@ impl<'a> ImapMailbox<'a> {
             password,
             tls: Arc::new(tls),
             stop,
+            idle_renewal: IDLE_RENEWAL,
         })
     }
 
@@ -227,6 +230,7 @@ impl<'a> ImapMailbox<'a> {
             budget: Budget::new(Instant::now(), self.settings.timeout, 0),
             stop: self.stop,
             broken: false,
+            in_literal: false,
         };
         let greeting = conn.response("connect", MAX_LITERAL, None, MAX_REPLY)?;
         if !greeting.line.starts_with(b"* OK") {
@@ -406,6 +410,9 @@ struct Conn<'a> {
     stop: &'a Stop,
     /// A read was cut short; the stream position is unknown.
     broken: bool,
+    /// A literal or the rest of its line is still being read: a read cut short now leaves the
+    /// stream mid-response, not merely mid-line.
+    in_literal: bool,
 }
 
 impl Conn<'_> {
@@ -532,16 +539,21 @@ impl Conn<'_> {
                 );
             }
             let size = usize::try_from(size).expect("bounded by limit");
+            self.in_literal = true;
             self.buf.reserve(size.saturating_sub(self.buf.len()));
             while self.buf.len() < size {
                 self.fill(during)?;
             }
             let rest = self.buf.split_off(size);
-            literals.last_mut().expect("pushed").1 = std::mem::replace(&mut self.buf, rest);
+            let mut literal = std::mem::replace(&mut self.buf, rest);
+            // It took the buffer's whole allocation; keep only its bytes, as `held` charges.
+            literal.shrink_to_fit();
+            literals.last_mut().expect("pushed").1 = literal;
             let more = self.line(during)?;
             held += more.len() as u64;
             line.extend_from_slice(&more);
         }
+        self.in_literal = false;
         Ok(Line { line, literals })
     }
 }
@@ -930,15 +942,17 @@ impl InboxSession for ImapSession<'_> {
         let during = "wait for new mail";
         let tag = self.begin(during, "IDLE")?;
         let mut started = false;
-        self.conn.budget = Budget::new(Instant::now(), IDLE_RENEWAL, 0);
+        let renewal = self.mailbox.idle_renewal;
+        self.conn.budget = Budget::new(Instant::now(), renewal, 0);
         loop {
             let line = match self.conn.response(during, MAX_LITERAL, None, MAX_REPLY) {
                 Ok(response) => response.line,
-                // Renewal is due: end this IDLE and rescan.
+                // Renewal is due: end this IDLE and rescan. Cut inside a literal, the stream
+                // is out of step, so the session ends instead.
                 Err(MailError::Connection {
                     cause: ConnectionCause::TimedOut,
                     ..
-                }) if started => break,
+                }) if started && !self.conn.in_literal => break,
                 Err(e) => return Err(e),
             };
             self.notice(&line, during)?;
@@ -948,7 +962,7 @@ impl InboxSession for ImapSession<'_> {
                 if self.new_mail {
                     break;
                 }
-                self.conn.budget = Budget::new(Instant::now(), IDLE_RENEWAL, 0);
+                self.conn.budget = Budget::new(Instant::now(), renewal, 0);
             } else if line.starts_with(tag.as_bytes()) {
                 // The server ended or refused the IDLE; poll rather than rescan at once.
                 return self.poll();
@@ -959,7 +973,8 @@ impl InboxSession for ImapSession<'_> {
                 break;
             }
         }
-        // A renewal timeout leaves any partial line buffered; the stream itself is intact.
+        // A renewal timeout leaves any partial line buffered, outside a literal; the stream
+        // itself is intact.
         self.conn.broken = false;
         self.conn.budget = Budget::new(Instant::now(), self.mailbox.settings.timeout, 0);
         self.conn.send(during, b"DONE\r\n")?;
@@ -970,6 +985,7 @@ impl InboxSession for ImapSession<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hex_application::InboxSession;
 
     /// A line as [`Conn::response`] joins it: `parts` are the line's pieces, each but the last
     /// ending in a literal, here `literal`.
@@ -1080,6 +1096,185 @@ mod tests {
         std::thread::spawn(move || done.send(sleeper.sleep(Duration::from_secs(3600))));
         stop.trigger();
         assert_eq!(slept.recv_timeout(Duration::from_secs(5)), Ok(false));
+    }
+
+    /// Lines a [`peer`] received, in order; `DONE` included.
+    type Received = Arc<Mutex<Vec<String>>>;
+
+    /// A one-connection IMAP server over TLS on loopback. It greets, then sends what `answer`
+    /// returns for each `(tag, command)`; `DONE` comes with the tag of the IDLE it ends.
+    fn peer(mut answer: impl FnMut(&str, &str) -> String + Send + 'static) -> (u16, Received) {
+        use rustls::pki_types::PrivateKeyDer;
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../hex-server/tests/fixtures/tls");
+        let certs = CertificateDer::pem_file_iter(fixtures.join("server.pem"))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_file(fixtures.join("server.key")).unwrap();
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = Received::default();
+        let log = received.clone();
+        std::thread::spawn(move || {
+            let socket = listener.accept().unwrap().0;
+            let conn = rustls::ServerConnection::new(Arc::new(tls)).unwrap();
+            let mut stream = StreamOwned::new(conn, socket);
+            let (mut buf, mut tag) = (Vec::new(), String::new());
+            let mut chunk = [0u8; 4096];
+            let _ = stream.write_all(b"* OK ready\r\n");
+            loop {
+                while let Some(end) = buf.windows(2).position(|w| w == b"\r\n") {
+                    let line = String::from_utf8(buf.drain(..end + 2).collect()).unwrap();
+                    let line = line.trim_end();
+                    log.lock().unwrap().push(line.to_owned());
+                    let command = match line.split_once(' ') {
+                        Some((t, command)) => {
+                            tag = t.to_owned();
+                            command
+                        }
+                        None => line,
+                    };
+                    let _ = stream.write_all(answer(&tag, command).as_bytes());
+                }
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+        });
+        (port, received)
+    }
+
+    /// What a server with MOVE and IDLE and an empty INBOX answers to logging in and listing.
+    fn session(tag: &str, command: &str) -> String {
+        match command {
+            "CAPABILITY" => format!("* CAPABILITY IMAP4rev1 MOVE IDLE\r\n{tag} OK\r\n"),
+            "SELECT INBOX" => format!("* 0 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n{tag} OK\r\n"),
+            "UID SEARCH ALL" => format!("* SEARCH\r\n{tag} OK\r\n"),
+            _ => format!("{tag} OK\r\n"),
+        }
+    }
+
+    /// Settings for a [`peer`] on `port`, with `dir` holding the password file.
+    fn settings(port: u16, dir: &Path) -> MailboxSettings {
+        use std::os::unix::fs::PermissionsExt;
+        let password_file = dir.join("password");
+        fs::write(&password_file, "secret\n").unwrap();
+        fs::set_permissions(&password_file, fs::Permissions::from_mode(0o600)).unwrap();
+        let ca =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../hex-server/tests/fixtures/tls/ca.pem");
+        MailboxSettings {
+            host: "127.0.0.1".to_owned(),
+            server_name: rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap(),
+            port,
+            user: "hex@example.test".to_owned(),
+            password_file,
+            ca_file: Some(ca),
+            category: hex_domain::Category::Er,
+            accepted: "hex/accepted".to_owned(),
+            failed: "hex/failed".to_owned(),
+            max_bytes: 1024 * 1024,
+            timeout: Duration::from_secs(5),
+            poll: Duration::from_secs(3600),
+        }
+    }
+
+    #[test]
+    fn kept_literals_hold_only_their_own_bytes() {
+        // Many FETCH lines with 1-byte literals arrive together, so each literal is cut from
+        // a buffer holding far more.
+        let flood = "* 1 FETCH (UID 1 X {1}\r\na)\r\n".repeat(2000);
+        let (port, _) = peer(move |tag, command| match command {
+            "UID SEARCH ALL" => format!("{flood}* SEARCH\r\n{tag} OK\r\n"),
+            _ => session(tag, command),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(port, dir.path());
+        let stop = Stop::new();
+        let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+        let mut session = mailbox.open().unwrap();
+        let reply = session
+            .command("list INBOX", "UID SEARCH ALL", MAX_LITERAL, None)
+            .unwrap();
+        assert_eq!(reply.fetched.len(), 2000);
+        for line in &reply.fetched {
+            let literal = &line.literals[0].1;
+            assert_eq!(literal, b"a");
+            // Within the bookkeeping `held` charges for it.
+            assert!(
+                literal.capacity() as u64 <= RECORD,
+                "{}",
+                literal.capacity()
+            );
+        }
+    }
+
+    #[test]
+    fn a_due_idle_renewal_ends_the_idle_and_rescans_in_the_same_session() {
+        let (port, received) = peer(|tag, command| match command {
+            "IDLE" => "+ idling\r\n".to_owned(),
+            "DONE" => format!("{tag} OK idle done\r\n"),
+            _ => session(tag, command),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(port, dir.path());
+        let stop = Stop::new();
+        let mut mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+        mailbox.idle_renewal = Duration::from_millis(300);
+        let mut session = mailbox.open().unwrap();
+        session.list().unwrap();
+        let started = Instant::now();
+        session.wait().unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        session.list().unwrap();
+        let received = received.lock().unwrap();
+        let idle = received.iter().position(|l| l.ends_with(" IDLE")).unwrap();
+        assert_eq!(received[idle + 1], "DONE");
+        assert!(
+            received[idle + 2].ends_with(" UID SEARCH ALL"),
+            "{received:?}"
+        );
+        assert_eq!(received.iter().filter(|l| l.contains(" LOGIN ")).count(), 1);
+    }
+
+    #[test]
+    fn a_renewal_due_inside_a_literal_ends_the_session_without_done() {
+        // Cut inside the literal, then inside the rest of its line.
+        for during in ["* 1 FETCH (X {10}\r\nabc", "* 1 FETCH (X {3}\r\nabc"] {
+            let (port, received) = peer(move |tag, command| match command {
+                "IDLE" => format!("+ idling\r\n{during}"),
+                _ => session(tag, command),
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let settings = settings(port, dir.path());
+            let stop = Stop::new();
+            let mut mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+            mailbox.idle_renewal = Duration::from_millis(300);
+            let mut session = mailbox.open().unwrap();
+            session.list().unwrap();
+            let ended = session.wait().unwrap_err();
+            assert!(
+                matches!(
+                    ended,
+                    MailError::Connection {
+                        cause: ConnectionCause::TimedOut,
+                        ..
+                    }
+                ),
+                "{ended:?}"
+            );
+            assert!(session.list().is_err());
+            assert!(!received.lock().unwrap().iter().any(|l| l == "DONE"));
+        }
     }
 
     #[test]
