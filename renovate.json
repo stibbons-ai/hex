@@ -1,0 +1,13 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "enabledManagers": ["cargo"],
+  "constraints": { "rust": "1.100.1" },
+  "schedule": ["* * * * 1"],
+  "updateNotScheduled": false,
+  "minimumReleaseAge": "7 days",
+  "minimumReleaseAgePackageManagerSync": true,
+  "rangeStrategy": "bump",
+  "separateMajorMinor": false,
+  "vulnerabilityAlerts": { "enabled": false },
+  "automerge": false
+}

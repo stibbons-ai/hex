@@ -10,13 +10,14 @@ disposable runner VMs, one job per VM:
 
 The switches are independent. An enabled platform runs **instead of** its hosted checks in
 [`hex-sync.yml`](../workflows/hex-sync.yml) for pushes to `main` and for pull requests into
-`main` from branches of this repository. Fork pull requests always use the hosted checks.
+`main` from branches of this repository, except PRs authored by `renovate[bot]`. Those and
+fork pull requests always use the hosted checks.
 
 ## What runs where
 
 | Event | Linux | macOS |
 | --- | --- | --- |
-| Fork pull request, any switch | hosted `check (ubuntu-latest)`, `msrv` | hosted `check (macos-latest)` |
+| Fork or Renovate pull request, any switch | hosted `check (ubuntu-latest)`, `msrv` | hosted `check (macos-latest)` |
 | Same-repository PR into `main` or push to `main`, switch off | hosted | hosted |
 | Same-repository PR into `main` or push to `main`, switch on | self-hosted `linux` | self-hosted `macos` |
 | Every event above, either switch setting | hosted `accounts (ubuntu-latest)`, `licences` | hosted `accounts (macos-latest)` |
@@ -40,7 +41,12 @@ A hosted `gate` job runs [`gate.mjs`](gate.mjs) from the trusted commit (the bas
 has a read-only token. It approves one exact commit only when all hold, else both build jobs are
 skipped. Any API error fails the gate. A refusal fails the gate when an enabled switch made
 `hex-sync.yml` skip hosted checks for the event (a push to `main` or a same-repository PR into
-`main`); a refused fork PR gets a notice.
+`main` except Renovate); fork and Renovate PRs get a notice.
+
+Before compilation, hosted builds depend on `licences`, and `gate` checks the approved
+commit's [dependency policy](../../docs/adr/0011-delay-new-crate-releases.md) using trusted
+code and Git blobs, without checking out the PR. Both checks use checksum-pinned Bun on
+hosted Ubuntu only. No VM installation or Actions cache. A failed check blocks dispatch.
 
 - Repository `stibbons-ai/hex`, ref `main`, `SELF_HOSTED_LINUX_ENABLED` or
   `SELF_HOSTED_MACOS_ENABLED` is `true` (case-insensitive, like Actions).

@@ -173,7 +173,7 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
   `cargo build --locked -p hex-cli && cargo test --locked -p hex-server --test walkthrough -- --ignored`.
   [CI](.github/workflows/hex-sync.yml) checks stable Rust on macOS and Linux, plus Linux on the
   minimum supported Rust version ([`rust-version`](Cargo.toml)). Main pushes and same-repository
-  PRs use the runner selected by the platform switch; fork PRs stay hosted. See
+  PRs use the runner selected by the platform switch; fork and Renovate PRs stay hosted. See
   [Self-hosted CI](.github/self-hosted/README.md#what-runs-where) for which workflow version
   runs on a PR. The distinct-user tests and licence gate always run on hosted runners.
 

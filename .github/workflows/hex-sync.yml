@@ -9,14 +9,16 @@ permissions:
   contents: read
 
 # With a SELF_HOSTED_*_ENABLED switch on, self-hosted.yml checks that platform instead for main
-# pushes and same-repository pull requests into main; forks stay hosted
+# pushes and same-repository pull requests into main; forks and Renovate stay hosted
 # (.github/self-hosted/README.md). Skipped jobs still report their required check names.
 jobs:
   check-linux:
     name: check (ubuntu-latest)
+    needs: licences
     if: >-
       vars.SELF_HOSTED_LINUX_ENABLED != 'true' || github.event_name == 'pull_request' &&
-      (github.event.pull_request.head.repo.full_name != github.repository || github.base_ref != 'main')
+      (github.event.pull_request.head.repo.full_name != github.repository || github.base_ref != 'main' ||
+       github.event.pull_request.user.login == 'renovate[bot]')
     runs-on: ubuntu-latest
     steps: &check
       - uses: actions/checkout@v4
@@ -29,16 +31,20 @@ jobs:
 
   check-macos:
     name: check (macos-latest)
+    needs: licences
     if: >-
       vars.SELF_HOSTED_MACOS_ENABLED != 'true' || github.event_name == 'pull_request' &&
-      (github.event.pull_request.head.repo.full_name != github.repository || github.base_ref != 'main')
+      (github.event.pull_request.head.repo.full_name != github.repository || github.base_ref != 'main' ||
+       github.event.pull_request.user.login == 'renovate[bot]')
     runs-on: macos-latest
     steps: *check
 
   msrv:
+    needs: licences
     if: >-
       vars.SELF_HOSTED_LINUX_ENABLED != 'true' || github.event_name == 'pull_request' &&
-      (github.event.pull_request.head.repo.full_name != github.repository || github.base_ref != 'main')
+      (github.event.pull_request.head.repo.full_name != github.repository || github.base_ref != 'main' ||
+       github.event.pull_request.user.login == 'renovate[bot]')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -52,6 +58,7 @@ jobs:
   # passwordless sudo or Node. Both are required checks (.github/self-hosted/README.md).
   accounts:
     name: accounts (${{ matrix.os }})
+    needs: licences
     strategy:
       fail-fast: false
       matrix:
@@ -69,7 +76,14 @@ jobs:
   licences:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: bash .github/dependencies/check.sh
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
       - uses: dtolnay/rust-toolchain@stable
       - run: node --test tools/licences/gate.test.mjs
       - run: node tools/licences/gate.mjs
