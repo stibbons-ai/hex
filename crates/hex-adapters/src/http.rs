@@ -659,6 +659,40 @@ mod tests {
     }
 
     #[test]
+    fn an_established_stream_outlives_its_connect_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::websocket(&format!(
+            "ws://127.0.0.1:{}/link",
+            listener.local_addr().unwrap().port()
+        ))
+        .unwrap();
+        thread::spawn(move || {
+            let mut socket = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+            let message = socket.read().unwrap();
+            socket.send(message).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let stream =
+            Stream::connect(&url, None, deadline, &mut Dialer::default(), &|| false).unwrap();
+        let mut handshake = tungstenite::client::client(url.as_str(), stream);
+        let mut socket = loop {
+            match handshake {
+                Ok((socket, _)) => break socket,
+                Err(tungstenite::HandshakeError::Interrupted(mid)) => handshake = mid.handshake(),
+                Err(tungstenite::HandshakeError::Failure(e)) => panic!("handshake: {e}"),
+            }
+        };
+        socket
+            .get_mut()
+            .established(Duration::from_secs(5), Duration::from_secs(5))
+            .unwrap();
+        thread::sleep(Duration::from_millis(500));
+        assert!(Instant::now() > deadline);
+        socket.send(tungstenite::Message::text("later")).unwrap();
+        assert_eq!(socket.read().unwrap(), tungstenite::Message::text("later"));
+    }
+
+    #[test]
     fn urls_are_secure_or_loopback() {
         let url = Url::http("https://slack.com/api/").unwrap();
         assert_eq!(

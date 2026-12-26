@@ -585,6 +585,39 @@ fn a_busy_model_never_holds_acknowledgements_and_overflow_is_dropped() {
     assert_eq!(log.matches("reply posted").count(), 17, "{log}");
 }
 
+/// SIGTERM ends the wait between refused connection attempts at once, not after the backoff.
+#[test]
+fn shutdown_interrupts_the_reconnect_backoff() {
+    let peer = HttpPeer::start(1);
+    peer.script_opens(vec![json!({"ok": false, "error": "invalid_auth"}); 10]);
+    let home = Home::new();
+    let service = home.spawn(&home.configure(peer.port, |c| c), &TOKENS);
+    // After the third refusal the service waits 4 s before the next attempt.
+    peer.wait_for("/api/apps.connections.open", 3);
+    sleep(Duration::from_millis(200));
+    // SAFETY: plain kill(2) on our own child's pid.
+    assert_eq!(unsafe { libc::kill(service.pid(), libc::SIGTERM) }, 0);
+    let signalled = Instant::now();
+    assert_eq!(service.exit_code(), Some(0));
+    assert!(
+        signalled.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        signalled.elapsed()
+    );
+    assert_eq!(peer.seen("/api/apps.connections.open").len(), 3);
+    let log = home.stderr();
+    assert_clean(&log);
+    assert_eq!(
+        log.matches(
+            "connection failed: apps.connections.open: channel refused the call: invalid_auth"
+        )
+        .count(),
+        3,
+        "{log}"
+    );
+    assert!(log.ends_with("hex-server: stopped\n"), "{log}");
+}
+
 #[test]
 fn only_the_allowed_user_gets_one_answer_in_the_originating_thread() {
     let ws = WsPeer::start();
