@@ -1,0 +1,869 @@
+//! Slack as the assistant's channel: events arrive over Socket Mode, an outbound WebSocket the
+//! service opens itself (no public endpoint), and answers go out through the Web API.
+//!
+//! Admission happens here, before anything is logged, queued or answered: only a plain,
+//! unedited `message` event from the one allowed human, in the configured direct message (the
+//! Main channel), in the configured workspace becomes a [`ChatRequest`]. Everything else is acknowledged and dropped with a fixed
+//! reason that names no ID and quotes no text. Every envelope is acknowledged as soon as it is
+//! read, before it is decoded, so Slack never redelivers because hex was busy.
+
+use std::fmt;
+use std::io;
+use std::time::{Duration, Instant};
+
+use hex_application::{ChannelError, ChatChannel, ChatRequest};
+use hex_domain::{ChatId, Conversation, MessageText, MessageTs};
+use serde::Deserialize;
+use tungstenite::protocol::WebSocketConfig;
+use tungstenite::{Message, WebSocket};
+use ureq::Agent;
+
+use crate::diagnose;
+use crate::http::{self, CallError, Dialer, Stream, Tls, Url};
+use crate::secret::Secret;
+use crate::signal::ShutdownSignal;
+
+/// Deadline for a Web API call that posts or opens a connection.
+pub const API_DEADLINE: Duration = Duration::from_secs(10);
+/// Deadline for the best-effort typing indication; a stall delays an answer at most this long.
+pub const TYPING_DEADLINE: Duration = Duration::from_secs(3);
+/// Deadline for connecting, name resolution, TLS and the WebSocket handshake together, and for
+/// each later write.
+const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
+/// How often the reader wakes without traffic, to notice shutdown.
+const TICK: Duration = Duration::from_millis(250);
+/// Silence after which the service pings Slack, and after which it reconnects.
+const PING_AFTER: Duration = Duration::from_secs(30);
+const DEAD_AFTER: Duration = Duration::from_secs(60);
+/// Longest wait between reconnect attempts.
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Largest WebSocket message accepted, in bytes.
+const MAX_MESSAGE: usize = 512 * 1024;
+/// Status shown while an answer is prepared; Slack prefixes the app's name.
+const TYPING_STATUS: &str = "is thinking…";
+/// Slack's limit on a posted text, in characters. Counted here in UTF-16 code units, which are
+/// never fewer than characters however Slack counts them.
+const MAX_POST: usize = 40_000;
+/// Ends a reply cut to [`MAX_POST`]; free of Slack's control characters.
+const TRUNCATED: &str = "\n\n[Answer truncated: too long for Slack.]";
+
+/// Who may reach the assistant, from where.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlackSettings {
+    /// The one workspace hex serves (`T…`).
+    pub team: ChatId,
+    /// The one human allowed to talk to the assistant (`U…` or `W…`).
+    pub allowed_user: ChatId,
+    /// The direct message where hex reaches that user unprompted (`D…`), and the only one it
+    /// answers in. Answers go to the Conversation they answer, never to this setting.
+    pub main_channel: ChatId,
+    pub api: Url,
+}
+
+/// Parses a Slack ID whose first letter is one of `prefixes`, e.g. `D` for a direct message.
+pub fn slack_id(text: &str, prefixes: &str) -> Option<ChatId> {
+    ChatId::parse(text)
+        .ok()
+        .filter(|_| text.len() > 1 && prefixes.contains(&text[..1]))
+}
+
+/// Why an event was not admitted. Fixed text only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Denied {
+    NotAnEvent,
+    NotAMessage,
+    OtherWorkspace,
+    EditedOrSystem,
+    FromABot,
+    NotADirectMessage,
+    NotTheMainChannel,
+    SenderNotAllowed,
+    Malformed,
+}
+
+impl fmt::Display for Denied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotAnEvent => "not an event callback",
+            Self::NotAMessage => "not a message event",
+            Self::OtherWorkspace => "from another workspace",
+            Self::EditedOrSystem => "an edit, deletion or system message",
+            Self::FromABot => "from a bot or app",
+            Self::NotADirectMessage => "not in a direct message",
+            Self::NotTheMainChannel => "not in the configured direct message",
+            Self::SenderNotAllowed => "sender not allowed",
+            Self::Malformed => "malformed message",
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct EventCallback {
+    #[serde(rename = "type")]
+    kind: String,
+    team_id: Option<String>,
+    event: Option<Event>,
+}
+
+#[derive(Deserialize)]
+struct Event {
+    #[serde(rename = "type")]
+    kind: String,
+    subtype: Option<String>,
+    bot_id: Option<String>,
+    app_id: Option<String>,
+    bot_profile: Option<serde::de::IgnoredAny>,
+    user: Option<String>,
+    channel: Option<String>,
+    channel_type: Option<String>,
+    text: Option<String>,
+    ts: Option<String>,
+    thread_ts: Option<String>,
+}
+
+/// Admits an Events API payload as a request, or says why not. Checks the sender and the
+/// conversation before reading the text.
+pub fn admit(settings: &SlackSettings, payload: &serde_json::Value) -> Result<ChatRequest, Denied> {
+    let callback = EventCallback::deserialize(payload).map_err(|_| Denied::NotAnEvent)?;
+    if callback.kind != "event_callback" {
+        return Err(Denied::NotAnEvent);
+    }
+    let event = callback.event.ok_or(Denied::NotAnEvent)?;
+    if event.kind != "message" {
+        return Err(Denied::NotAMessage);
+    }
+    if callback.team_id.as_deref() != Some(settings.team.as_str()) {
+        return Err(Denied::OtherWorkspace);
+    }
+    if event.subtype.is_some() {
+        return Err(Denied::EditedOrSystem);
+    }
+    if event.bot_id.is_some() || event.app_id.is_some() || event.bot_profile.is_some() {
+        return Err(Denied::FromABot);
+    }
+    let channel = event.channel.as_deref().unwrap_or("");
+    if event.channel_type.as_deref() != Some("im") || !channel.starts_with('D') {
+        return Err(Denied::NotADirectMessage);
+    }
+    if channel != settings.main_channel.as_str() {
+        return Err(Denied::NotTheMainChannel);
+    }
+    if event.user.as_deref() != Some(settings.allowed_user.as_str()) {
+        return Err(Denied::SenderNotAllowed);
+    }
+    let ts = |raw: Option<&str>| raw.map(MessageTs::parse).transpose();
+    let (Ok(channel), Ok(Some(ts)), Ok(thread)) = (
+        ChatId::parse(channel),
+        ts(event.ts.as_deref()),
+        ts(event.thread_ts.as_deref()),
+    ) else {
+        return Err(Denied::Malformed);
+    };
+    // Slack sends `&`, `<` and `>` that are not markup as entities; decode them once, `&amp;`
+    // last, so the model sees what the user typed. Markup such as `<@U…>` stays as sent.
+    let text = event
+        .text
+        .as_deref()
+        .unwrap_or("")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    let text = MessageText::parse(&text).map_err(|_| Denied::Malformed)?;
+    Ok(ChatRequest {
+        // A reply carries its root's timestamp; a root is its own.
+        conversation: Conversation {
+            channel,
+            root: thread.unwrap_or(ts),
+        },
+        text,
+    })
+}
+
+/// The Web API side: replies and the typing indication, with the bot token.
+pub struct SlackWeb {
+    api: Url,
+    bot: Secret,
+    agent: Agent,
+    typing_agent: Agent,
+}
+
+impl SlackWeb {
+    pub fn new(api: &Url, bot: Secret, tls: Option<&Tls>) -> Self {
+        Self {
+            api: api.clone(),
+            bot,
+            agent: http::agent(tls, API_DEADLINE),
+            typing_agent: http::agent(tls, TYPING_DEADLINE),
+        }
+    }
+}
+
+impl ChatChannel for SlackWeb {
+    fn typing(&self, conversation: &Conversation) -> Result<(), ChannelError> {
+        let body = serde_json::json!({
+            "channel_id": conversation.channel.as_str(),
+            "thread_ts": conversation.root.as_str(),
+            "status": TYPING_STATUS,
+        });
+        call(
+            &self.typing_agent,
+            &self.api,
+            "assistant.threads.setStatus",
+            &self.bot,
+            &body,
+        )
+        .map(drop)
+    }
+
+    fn reply(&self, conversation: &Conversation, text: &MessageText) -> Result<(), ChannelError> {
+        let body = serde_json::json!({
+            "channel": conversation.channel.as_str(),
+            "thread_ts": conversation.root.as_str(),
+            "text": slack_text(text.as_str()),
+        });
+        call(&self.agent, &self.api, "chat.postMessage", &self.bot, &body).map(drop)
+    }
+}
+
+/// `text` as Slack shows it literally: `&`, `<` and `>` become entities, so nothing in it
+/// turns into a link, mention or broadcast. Escaped text over [`MAX_POST`] is cut before the
+/// character or entity that would cross the limit, and marked with [`TRUNCATED`].
+fn slack_text(text: &str) -> String {
+    let entity = |c| match c {
+        '&' => Some("&amp;"),
+        '<' => Some("&lt;"),
+        '>' => Some("&gt;"),
+        _ => None,
+    };
+    let units = |c: char| entity(c).map_or(c.len_utf16(), str::len);
+    let budget = if text.chars().map(units).sum::<usize>() <= MAX_POST {
+        MAX_POST
+    } else {
+        MAX_POST - TRUNCATED.encode_utf16().count()
+    };
+    let (mut posted, mut used) = (String::with_capacity(text.len()), 0);
+    for c in text.chars() {
+        used += units(c);
+        if used > budget {
+            posted.push_str(TRUNCATED);
+            break;
+        }
+        match entity(c) {
+            Some(entity) => posted.push_str(entity),
+            None => posted.push(c),
+        }
+    }
+    posted
+}
+
+#[derive(Deserialize)]
+struct ApiResponse {
+    ok: bool,
+    error: Option<String>,
+    url: Option<String>,
+}
+
+/// Calls Web API `method` with a JSON body; returns the parsed response if `ok`.
+fn call(
+    agent: &Agent,
+    api: &Url,
+    method: &str,
+    token: &Secret,
+    body: &serde_json::Value,
+) -> Result<ApiResponse, ChannelError> {
+    let authorization = format!("Bearer {}", token.expose());
+    let (status, body) = http::post_json(
+        agent,
+        &api.join(method),
+        &[("authorization", &authorization)],
+        body,
+    )
+    .map_err(|e| match e {
+        CallError::Timeout => ChannelError::Timeout,
+        CallError::Transport => ChannelError::Transport,
+        CallError::TooLarge => ChannelError::InvalidResponse,
+    })?;
+    match status {
+        200 => {}
+        429 => return Err(ChannelError::RateLimited),
+        status => return Err(ChannelError::Status(status)),
+    }
+    let response: ApiResponse =
+        serde_json::from_slice(&body).map_err(|_| ChannelError::InvalidResponse)?;
+    if response.ok {
+        return Ok(response);
+    }
+    // Slack error codes are short snake_case identifiers; anything else is not echoed.
+    let code = response
+        .error
+        .filter(|code| {
+            (1..=64).contains(&code.len())
+                && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        })
+        .unwrap_or_else(|| "unknown".into());
+    Err(ChannelError::Refused(code))
+}
+
+/// Why a Socket Mode connection ended.
+#[derive(Debug)]
+enum Ended {
+    Shutdown,
+    /// Slack asked to reconnect, closed the socket or went silent.
+    Reconnect(&'static str),
+    Failed(String),
+}
+
+/// What an acknowledged envelope was.
+enum Handled {
+    Hello,
+    Disconnect,
+    Other,
+}
+
+/// Wait before the first reconnect, and again after each connection Slack greeted.
+const MIN_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Receives events over Socket Mode with the app-level token until shutdown, reconnecting
+/// with backoff, and hands each admitted request to `deliver`.
+pub struct SocketMode<'a> {
+    pub settings: &'a SlackSettings,
+    pub app: &'a Secret,
+    pub tls: Option<&'a Tls>,
+    pub shutdown: &'a ShutdownSignal,
+}
+
+impl SocketMode<'_> {
+    pub fn run(&self, deliver: &dyn Fn(ChatRequest)) {
+        let agent = http::agent(self.tls, API_DEADLINE);
+        let mut dialer = Dialer::default();
+        let mut backoff = MIN_BACKOFF;
+        loop {
+            match self.connection(&agent, &mut dialer, deliver, &mut backoff) {
+                Ended::Shutdown => return,
+                Ended::Reconnect(why) => diagnose!("hex-server: slack: reconnecting: {why}"),
+                Ended::Failed(why) => diagnose!("hex-server: slack: connection failed: {why}"),
+            }
+            if self.shutdown.wait(backoff) {
+                return;
+            }
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+        }
+    }
+
+    /// One connection; resets `backoff` once Slack says hello on it.
+    fn connection(
+        &self,
+        agent: &Agent,
+        dialer: &mut Dialer,
+        deliver: &dyn Fn(ChatRequest),
+        backoff: &mut Duration,
+    ) -> Ended {
+        let mut socket = match self.open(agent, dialer, CONNECT_DEADLINE) {
+            Ok(socket) => socket,
+            Err(ended) => return ended,
+        };
+        let mut heard = Instant::now();
+        let mut pinged = false;
+        loop {
+            if self.shutdown.wait(Duration::ZERO) {
+                let _ = socket.close(None);
+                let _ = socket.flush();
+                return Ended::Shutdown;
+            }
+            match socket.read() {
+                Ok(Message::Text(text)) => {
+                    (heard, pinged) = (Instant::now(), false);
+                    match self.envelope(&mut socket, text.as_bytes(), deliver) {
+                        Ok(Handled::Hello) => *backoff = MIN_BACKOFF,
+                        Ok(Handled::Disconnect) => {
+                            return Ended::Reconnect("Slack asked to reconnect");
+                        }
+                        Ok(Handled::Other) => {}
+                        Err(e) => return Ended::Failed(format!("acknowledgement not sent: {e}")),
+                    }
+                }
+                Ok(Message::Close(_)) => return Ended::Reconnect("Slack closed the connection"),
+                Ok(_) => (heard, pinged) = (Instant::now(), false),
+                Err(tungstenite::Error::Io(e))
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    match liveness(heard.elapsed(), pinged) {
+                        Liveness::Dead => return Ended::Reconnect("no traffic from Slack"),
+                        Liveness::Ping => {
+                            pinged = true;
+                            if let Err(e) = socket.send(Message::Ping(Default::default())) {
+                                return Ended::Failed(format!("ping not sent: {}", ws_error(&e)));
+                            }
+                        }
+                        Liveness::Wait => {
+                            if let Err(e) = socket.flush() {
+                                return Ended::Failed(format!("write failed: {}", ws_error(&e)));
+                            }
+                        }
+                    }
+                }
+                Err(e) => return Ended::Failed(format!("read failed: {}", ws_error(&e))),
+            }
+        }
+    }
+
+    /// Opens a Socket Mode connection: asks the Web API for a URL, then connects to it within
+    /// `within`, or until shutdown.
+    fn open(
+        &self,
+        agent: &Agent,
+        dialer: &mut Dialer,
+        within: Duration,
+    ) -> Result<WebSocket<Stream>, Ended> {
+        let opened = call(
+            agent,
+            &self.settings.api,
+            "apps.connections.open",
+            self.app,
+            &serde_json::json!({}),
+        )
+        .map_err(|e| Ended::Failed(format!("apps.connections.open: {e}")))?;
+        // The URL carries a connection ticket, so it is never logged.
+        let url = opened
+            .url
+            .as_deref()
+            .and_then(|raw| Url::websocket(raw).ok())
+            .ok_or_else(|| Ended::Failed("apps.connections.open: unusable URL".into()))?;
+        let deadline = Instant::now() + within;
+        let shutdown = || self.shutdown.wait(Duration::ZERO);
+        let stream = Stream::connect(&url, self.tls, deadline, dialer, &shutdown).map_err(|e| {
+            match e.kind() {
+                io::ErrorKind::Interrupted => Ended::Shutdown,
+                kind => Ended::Failed(format!("connect: {kind}")),
+            }
+        })?;
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_MESSAGE))
+            .max_frame_size(Some(MAX_MESSAGE));
+        let mut handshake =
+            tungstenite::client::client_with_config(url.as_str(), stream, Some(config));
+        // The stream fails past the deadline, and pauses (`Interrupted`) to let shutdown in.
+        let mut socket = loop {
+            match handshake {
+                Ok((socket, _)) => break socket,
+                Err(tungstenite::HandshakeError::Interrupted(_)) if shutdown() => {
+                    return Err(Ended::Shutdown);
+                }
+                Err(tungstenite::HandshakeError::Interrupted(mid)) => handshake = mid.handshake(),
+                Err(tungstenite::HandshakeError::Failure(e)) => {
+                    return Err(Ended::Failed(format!("handshake: {}", ws_error(&e))));
+                }
+            }
+        };
+        socket
+            .get_mut()
+            .established(TICK, CONNECT_DEADLINE)
+            .map_err(|e| Ended::Failed(format!("configure: {}", e.kind())))?;
+        Ok(socket)
+    }
+
+    /// Acknowledges one envelope, then handles it.
+    fn envelope(
+        &self,
+        socket: &mut WebSocket<Stream>,
+        text: &[u8],
+        deliver: &dyn Fn(ChatRequest),
+    ) -> Result<Handled, String> {
+        #[derive(Deserialize)]
+        struct Envelope {
+            #[serde(rename = "type")]
+            kind: Option<String>,
+            envelope_id: Option<String>,
+            #[serde(default)]
+            payload: serde_json::Value,
+        }
+        let Ok(envelope) = serde_json::from_slice::<Envelope>(text) else {
+            diagnose!("hex-server: slack: unreadable envelope ignored");
+            return Ok(Handled::Other);
+        };
+        if let Some(id) = &envelope.envelope_id {
+            let ack = serde_json::json!({ "envelope_id": id }).to_string();
+            socket.send(Message::text(ack)).map_err(|e| ws_error(&e))?;
+        }
+        match envelope.kind.as_deref() {
+            Some("hello") => return Ok(Handled::Hello),
+            Some("disconnect") => return Ok(Handled::Disconnect),
+            Some("events_api") => {}
+            _ => {
+                diagnose!("hex-server: slack: envelope ignored: not an Events API event");
+                return Ok(Handled::Other);
+            }
+        }
+        match admit(self.settings, &envelope.payload) {
+            Ok(request) => deliver(request),
+            Err(denied) => diagnose!("hex-server: slack: event ignored: {denied}"),
+        }
+        Ok(Handled::Other)
+    }
+}
+
+/// What a quiet connection does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Liveness {
+    Wait,
+    Ping,
+    Dead,
+}
+
+/// After `silent` without traffic: ping once after [`PING_AFTER`], give up at [`DEAD_AFTER`].
+fn liveness(silent: Duration, pinged: bool) -> Liveness {
+    if silent >= DEAD_AFTER {
+        Liveness::Dead
+    } else if silent >= PING_AFTER && !pinged {
+        Liveness::Ping
+    } else {
+        Liveness::Wait
+    }
+}
+
+/// A WebSocket error without anything the peer sent.
+fn ws_error(e: &tungstenite::Error) -> String {
+    match e {
+        tungstenite::Error::Io(e) => format!("I/O: {}", e.kind()),
+        tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed => {
+            "connection closed".into()
+        }
+        tungstenite::Error::Capacity(_) => "message too large".into(),
+        tungstenite::Error::Http(response) => format!("HTTP {}", response.status().as_u16()),
+        _ => "protocol error".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    use super::*;
+
+    fn settings() -> SlackSettings {
+        SlackSettings {
+            team: slack_id("T1", "T").unwrap(),
+            allowed_user: slack_id("U1", "UW").unwrap(),
+            main_channel: slack_id("D1", "D").unwrap(),
+            api: Url::http("https://slack.com/api").unwrap(),
+        }
+    }
+
+    fn payload(event: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"type": "event_callback", "team_id": "T1", "event": event})
+    }
+
+    fn dm(changes: serde_json::Value) -> serde_json::Value {
+        let mut event = serde_json::json!({
+            "type": "message", "channel": "D1", "channel_type": "im", "user": "U1",
+            "text": "hi", "ts": "1.000200",
+        });
+        for (key, value) in changes.as_object().unwrap() {
+            if value.is_null() {
+                event.as_object_mut().unwrap().remove(key);
+            } else {
+                event[key] = value.clone();
+            }
+        }
+        event
+    }
+
+    #[test]
+    fn slack_ids_need_their_kind() {
+        assert!(slack_id("W0A", "UW").is_some());
+        for (bad, prefixes) in [("C1", "D"), ("D", "D"), ("", "T"), ("Tx", "T")] {
+            assert_eq!(slack_id(bad, prefixes), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn only_plain_direct_messages_from_the_allowed_user_are_admitted() {
+        let root = admit(&settings(), &payload(dm(serde_json::json!({})))).unwrap();
+        assert_eq!(root.conversation.root.as_str(), "1.000200");
+        assert_eq!(root.text.as_str(), "hi");
+        let reply = admit(
+            &settings(),
+            &payload(dm(serde_json::json!({"thread_ts": "1.000100"}))),
+        )
+        .unwrap();
+        assert_eq!(reply.conversation.root.as_str(), "1.000100");
+
+        let other_team = serde_json::json!({
+            "type": "event_callback", "team_id": "T2", "event": dm(serde_json::json!({})),
+        });
+        for (changes, want) in [
+            (serde_json::json!({"user": "U2"}), Denied::SenderNotAllowed),
+            (
+                serde_json::json!({"channel": "D2"}),
+                Denied::NotTheMainChannel,
+            ),
+            (serde_json::json!({"user": null}), Denied::SenderNotAllowed),
+            (
+                serde_json::json!({"channel_type": "channel", "channel": "C1"}),
+                Denied::NotADirectMessage,
+            ),
+            (
+                serde_json::json!({"channel_type": "mpim", "channel": "G1"}),
+                Denied::NotADirectMessage,
+            ),
+            (
+                serde_json::json!({"channel_type": null}),
+                Denied::NotADirectMessage,
+            ),
+            (
+                serde_json::json!({"subtype": "message_changed"}),
+                Denied::EditedOrSystem,
+            ),
+            (
+                serde_json::json!({"subtype": "bot_message"}),
+                Denied::EditedOrSystem,
+            ),
+            (serde_json::json!({"bot_id": "B1"}), Denied::FromABot),
+            (serde_json::json!({"app_id": "A1"}), Denied::FromABot),
+            (serde_json::json!({"bot_profile": {}}), Denied::FromABot),
+            (
+                serde_json::json!({"type": "reaction_added"}),
+                Denied::NotAMessage,
+            ),
+            (serde_json::json!({"text": "  "}), Denied::Malformed),
+            (serde_json::json!({"ts": "x"}), Denied::Malformed),
+            (serde_json::json!({"thread_ts": "x"}), Denied::Malformed),
+        ] {
+            assert_eq!(
+                admit(&settings(), &payload(dm(changes.clone()))).unwrap_err(),
+                want,
+                "{changes}"
+            );
+        }
+        assert_eq!(
+            admit(&settings(), &other_team).unwrap_err(),
+            Denied::OtherWorkspace
+        );
+        for other in [
+            serde_json::Value::Null,
+            serde_json::json!({"type": "url_verification"}),
+            serde_json::json!({"type": "event_callback", "team_id": "T1"}),
+        ] {
+            assert_eq!(admit(&settings(), &other).unwrap_err(), Denied::NotAnEvent);
+        }
+    }
+
+    #[test]
+    fn admitted_text_has_slack_entities_decoded_once() {
+        let text = |sent: &str| {
+            admit(&settings(), &payload(dm(serde_json::json!({"text": sent}))))
+                .map(|request| request.text.as_str().to_owned())
+        };
+        assert_eq!(
+            text("a &lt; b &amp;&amp; Vec&lt;T&gt; &amp;lt; <@U2> <https://x.test|x>").unwrap(),
+            "a < b && Vec<T> &lt; <@U2> <https://x.test|x>"
+        );
+        // The length limit applies to the decoded text.
+        assert_eq!(text(&"&lt;".repeat(10_001)).unwrap(), "<".repeat(10_001));
+        assert_eq!(text(&"x".repeat(40_001)), Err(Denied::Malformed));
+        assert_eq!(text("&amp;nbsp;").unwrap(), "&nbsp;");
+        // A denied sender's text is never decoded or read.
+        assert_eq!(
+            admit(
+                &settings(),
+                &payload(dm(serde_json::json!({"user": "U2", "text": "&lt;"})))
+            )
+            .unwrap_err(),
+            Denied::SenderNotAllowed
+        );
+    }
+
+    #[test]
+    fn replies_escape_slack_markup_within_slacks_limit() {
+        assert_eq!(
+            slack_text("a < b && Vec<T> <!here> <@U1> &amp; ✓"),
+            "a &lt; b &amp;&amp; Vec&lt;T&gt; &lt;!here&gt; &lt;@U1&gt; &amp;amp; ✓"
+        );
+        let units = |posted: &str| posted.encode_utf16().count();
+        // Exact fits are posted whole: plain, all entities, and two units per emoji.
+        for fits in [
+            "x".repeat(MAX_POST),
+            "&".repeat(MAX_POST / 5),
+            "😀".repeat(MAX_POST / 2),
+        ] {
+            let posted = slack_text(&fits);
+            assert_eq!(units(&posted), MAX_POST);
+            assert!(!posted.ends_with(TRUNCATED));
+        }
+        // One more unit is cut at a whole character or entity, and marked.
+        let room = MAX_POST - units(TRUNCATED);
+        for (over, kept) in [
+            (format!("{}<", "x".repeat(MAX_POST - 3)), "x".repeat(room)),
+            ("&".repeat(MAX_POST / 5 + 1), "&amp;".repeat(room / 5)),
+            ("😀".repeat(MAX_POST / 2) + "x", "😀".repeat(room / 2)),
+        ] {
+            assert_eq!(slack_text(&over), kept + TRUNCATED);
+        }
+    }
+
+    /// A Web API peer whose `apps.connections.open` always hands out `ws_url`.
+    fn api(ws_url: String) -> Url {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                // Read the whole request, so closing does not reset the connection.
+                let mut reader = BufReader::new(&stream);
+                let (mut line, mut length) = (String::new(), 0);
+                while reader.read_line(&mut line).unwrap() > 2 {
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                        length = n.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                let body = format!(r#"{{"ok":true,"url":"{ws_url}"}}"#);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Url::http(&format!("http://127.0.0.1:{port}/api")).unwrap()
+    }
+
+    /// Opens against a WebSocket peer at `scheme://127.0.0.1:{port}`; returns the outcome and
+    /// how long it took.
+    fn open(
+        scheme: &str,
+        port: u16,
+        within: Duration,
+        shutdown: &ShutdownSignal,
+    ) -> (Result<WebSocket<Stream>, Ended>, Duration) {
+        let settings = SlackSettings {
+            api: api(format!("{scheme}://127.0.0.1:{port}/link")),
+            ..settings()
+        };
+        let app = Secret::parse("xapp-x", "xapp-").unwrap();
+        let tls = Tls::trusting_nothing();
+        let socket_mode = SocketMode {
+            settings: &settings,
+            app: &app,
+            tls: Some(&tls),
+            shutdown,
+        };
+        let started = Instant::now();
+        let opened = socket_mode.open(
+            &http::agent(None, API_DEADLINE),
+            &mut Dialer::default(),
+            within,
+        );
+        (opened, started.elapsed())
+    }
+
+    /// A peer answering every connection with `pattern`, repeated one byte every 40 ms, so a
+    /// handshake never completes; it hangs up after 4 s, so a regression fails instead of hanging.
+    fn trickler(pattern: &'static [u8]) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                thread::spawn(move || {
+                    for byte in pattern.iter().cycle().take(100) {
+                        if stream.write_all(&[*byte]).is_err() {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(40));
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// The start of a 16 KiB TLS handshake record, then its body.
+    const TLS_RECORD: &[u8] = b"\x16\x03\x03\x40\x00\0\0\0\0\0\0\0\0\0\0\0";
+
+    #[test]
+    fn a_stalled_or_trickling_handshake_ends_at_one_deadline() {
+        let shutdown = ShutdownSignal::install().unwrap();
+        // Accepted by the kernel, never answered.
+        let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
+        for (scheme, port) in [
+            ("ws", stalled.local_addr().unwrap().port()),
+            ("ws", trickler(b"HTTP/1.1 101 Switching Protocols\r\n")),
+            ("wss", stalled.local_addr().unwrap().port()),
+            // rustls reads a trickling TLS handshake in one loop.
+            ("wss", trickler(TLS_RECORD)),
+        ] {
+            let (opened, took) = open(scheme, port, Duration::from_millis(600), &shutdown);
+            match opened {
+                Err(Ended::Failed(why)) => assert_eq!(why, "handshake: I/O: timed out"),
+                other => panic!("{scheme} {:?}", other.map(drop)),
+            }
+            assert!(took < Duration::from_secs(2), "{scheme} {took:?}");
+        }
+    }
+
+    #[test]
+    fn shutdown_ends_an_open_in_progress() {
+        let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = stalled.local_addr().unwrap().port();
+        for (scheme, port) in [("ws", port), ("wss", trickler(TLS_RECORD))] {
+            let shutdown = ShutdownSignal::install().unwrap();
+            let (opened, took) = thread::scope(|scope| {
+                scope.spawn(|| {
+                    thread::sleep(Duration::from_millis(300));
+                    shutdown.raise();
+                });
+                open(scheme, port, Duration::from_secs(30), &shutdown)
+            });
+            assert!(
+                matches!(opened, Err(Ended::Shutdown)),
+                "{scheme} {:?}",
+                opened.map(drop)
+            );
+            assert!(took < Duration::from_secs(2), "{scheme} {took:?}");
+        }
+    }
+
+    #[test]
+    fn web_api_calls_end_at_their_deadline() {
+        let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = Url::http(&format!(
+            "http://127.0.0.1:{}",
+            stalled.local_addr().unwrap().port()
+        ))
+        .unwrap();
+        let bot = Secret::parse("xoxb-x", "xoxb-").unwrap();
+        let agent = http::agent(None, Duration::from_millis(300));
+        let called = call(
+            &agent,
+            &api,
+            "chat.postMessage",
+            &bot,
+            &serde_json::json!({}),
+        );
+        assert_eq!(called.err(), Some(ChannelError::Timeout));
+    }
+
+    #[test]
+    fn a_quiet_connection_pings_once_then_reconnects() {
+        let s = Duration::from_secs;
+        for (silent, pinged, want) in [
+            (s(0), false, Liveness::Wait),
+            (s(30) - Duration::from_millis(1), false, Liveness::Wait),
+            (s(30), false, Liveness::Ping),
+            (s(30), true, Liveness::Wait),
+            (s(60) - Duration::from_millis(1), false, Liveness::Ping),
+            (s(60) - Duration::from_millis(1), true, Liveness::Wait),
+            (s(60), true, Liveness::Dead),
+            (s(60), false, Liveness::Dead),
+        ] {
+            assert_eq!(liveness(silent, pinged), want, "{silent:?} {pinged}");
+        }
+    }
+}

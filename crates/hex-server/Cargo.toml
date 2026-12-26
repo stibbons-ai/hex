@@ -15,8 +15,10 @@ hex-domain = { path = "../hex-domain" }
 [dev-dependencies]
 libc = "0.2.191"
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
+serde_json = "1.0.157"
 tempfile = "3.27.0"
 toml = "1.1.8"
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 
 # Runs itself as the verification service, so it needs its own `main`.
 [[test]]

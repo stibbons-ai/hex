@@ -2,9 +2,13 @@
 
 use std::time::Duration;
 
+mod chat;
 mod id;
 mod operation;
 
+pub use chat::{
+    ChatId, Conversation, InvalidChatRef, InvalidMessageText, MAX_TEXT, MessageText, MessageTs,
+};
 pub use id::{EventId, IdError, OperationId, PREFIXES, RunId};
 pub use operation::{
     FailureCause, InvalidOperationName, MAX_NAME, OccurredAt, OperationAccepted, OperationFailed,
