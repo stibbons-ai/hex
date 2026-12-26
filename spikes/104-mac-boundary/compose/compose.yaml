@@ -1,0 +1,18 @@
+# #104 Compose candidate: the probe confined by mounts, not by host permissions.
+# Run only through scripts/walkthrough.sh, which sets FIXTURE and a unique project name.
+services:
+  probe:
+    build:
+      context: ..
+      dockerfile: compose/Dockerfile
+    image: hex-spike-104-probe:local
+    command: ["serve", "/etc/hex/probe.conf"]
+    init: true                      # docker-init is PID 1, so the probe itself can be SIGKILLed
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ${FIXTURE:?}/config:/etc/hex:ro   # a directory: a file mount pins the old inode on replace
+      - ${FIXTURE:?}/state:/state
+      - ${FIXTURE:?}/outbox:/outbox
