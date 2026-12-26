@@ -37,7 +37,7 @@ Skipped:
   silently and, like `*.partial` files, they keep their folder in the Outbox;
 - files with a future or unreadable mtime, whatever `min_age_secs` says (logged as
   `skip-bad-mtime`);
-- symlinks (never followed; logged as `skip-symlink`);
+- symlinks found during traversal (logged as `skip-symlink`);
 - sockets, FIFOs and devices (logged as `skip-special`).
 
 A file whose Archive folder is a symlink fails rather than being followed, and so does a source
@@ -150,6 +150,10 @@ code). `HEX_SYNC_LAUNCHCTL` overrides the `launchctl` program (default `/bin/lau
 tests point it at a fake.
 
 ## Limits
+
+- Do not use an Outbox writable by an untrusted process. Skipping symlinks during traversal
+  does not protect later filesystem operations from concurrent path replacement. [#132](https://github.com/stibbons-ai/hex/issues/132)
+  tracks that hardening and blocks the V1 installation in [#105](https://github.com/stibbons-ai/hex/issues/105).
 
 - These paths are covered by code review only; triggering them through the CLI would need a
   fault hook:
