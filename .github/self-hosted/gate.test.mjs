@@ -346,6 +346,16 @@ test("workflows agree on the switches, the replaced events and the build and sta
   const licences = job("hex-sync.yml", "licences");
   assert.ok(licences, "licences missing");
   assert.doesNotMatch(licences, /^    name:/m, "licences renamed");
+  const policy = "bash .github/dependencies/check.sh";
+  const base = "          BASE: ${{ github.event.pull_request.base.sha }}\n";
+  assert.ok(licences.includes(`      - run: ${policy}\n        env:\n${base}          HEAD_SHA: \${{ github.sha }}\n`));
+  const gate = job("self-hosted.yml", "gate");
+  assert.ok(gate.includes("        if: steps.decide.outputs.run == 'true'\n        env:\n" + base +
+    "          HEAD_SHA: ${{ steps.decide.outputs.sha }}\n        run: |\n"));
+  assert.ok(gate.includes('          if [[ -n "$BASE" ]]; then\n' +
+    '            GIT_TERMINAL_PROMPT=0 git fetch --no-tags --unshallow https://github.com/stibbons-ai/hex.git "$BASE" "$HEAD_SHA"\n' +
+    '            BASE=$(git merge-base "$BASE" "$HEAD_SHA")\n          fi\n' +
+    `          ${policy}\n`));
   for (const [id, body, runs] of [
     ["accounts", accounts, [
       "cargo build --locked -p hex-cli",

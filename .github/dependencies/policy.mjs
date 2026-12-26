@@ -1,7 +1,7 @@
 // bun .github/dependencies/policy.mjs [base [head]] — omit base for locks only.
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 const cratesIO = "registry+https://github.com/rust-lang/crates.io-index";
@@ -9,7 +9,9 @@ const git = (...args) => execFileSync("git", args, { encoding: "utf8", maxBuffer
 const paths = (...args) => git(...args).split("\0").slice(0, -1);
 // pull_request_target must never check out the PR or follow its symlinks.
 const read = (rev, path) => Bun.TOML.parse(rev ? git("cat-file", "blob", `${rev}:${path}`) : readFileSync(path, "utf8"));
-const files = (rev) => rev ? paths("ls-tree", "-rz", "--name-only", rev) : paths("ls-files", "-z");
+const files = (rev) => rev ? paths("ls-tree", "-rz", "--name-only", rev) :
+  paths("ls-files", "-z", "--cached", "--others", "--exclude-standard");
+const manifests = (list, rev) => new Map(list.filter(p => /(^|\/)Cargo\.toml$/.test(p)).map(p => [p, read(rev, p)]));
 
 export function sparsePath(crate) {
   if (!/^[a-zA-Z0-9_-]+$/.test(crate)) throw Error(`Invalid crate name: ${crate}`);
@@ -54,7 +56,12 @@ function workspace(path, manifests) {
   if (explicit) return join(dirname(path), explicit, "Cargo.toml");
   for (let dir = dirname(path); ; dir = dirname(dir)) {
     const root = join(dir, "Cargo.toml");
-    if (manifests.get(root)?.workspace) return root;
+    const config = manifests.get(root)?.workspace;
+    if (config) {
+      const member = relative(dir, dirname(path));
+      if (member && config.exclude?.some(pattern => new Bun.Glob(`${pattern}{,/**}`).match(member))) return;
+      return root;
+    }
     if (dir === ".") return;
   }
 }
@@ -82,28 +89,38 @@ export function requirements(current, previous, moves = new Map()) {
 }
 
 async function main(base, head) {
+  const current = files(head);
+  if (!current.includes(".cargo/config.toml")) throw Error("Missing .cargo/config.toml; update your branch from main");
   if (read(head, ".cargo/config.toml").registry["global-min-publish-age"] !== "7 days") {
     throw Error("Expected a seven-day Cargo cooldown");
   }
   const cutoff = Date.now() - 7 * 86400000;
-  const current = files(head);
+  const packages = manifests(current, head);
   const locked = new Map();
   const locks = current.filter(p => /(^|\/)Cargo\.lock$/.test(p));
+  for (const path of packages.keys()) {
+    const root = workspace(path, packages) ?? path;
+    const lock = join(dirname(root), "Cargo.lock");
+    if (!locks.includes(lock)) throw Error(`${path}: missing ${lock}`);
+  }
   for (const path of locks) {
     for (const pkg of read(head, path).package) {
-      if (pkg.source !== cratesIO) continue;
+      if (!pkg.source) continue;
+      if (pkg.source !== cratesIO) {
+        console.warn(`not checked: ${pkg.name} ${pkg.version} (non-crates.io source)`);
+        continue;
+      }
       if (!locked.has(pkg.name)) locked.set(pkg.name, new Set());
       locked.get(pkg.name).add(pkg.version);
     }
   }
   let changed = new Map();
   if (base) {
-    const manifests = (list, rev) => new Map(list.filter(p => /(^|\/)Cargo\.toml$/.test(p)).map(p => [p, read(rev, p)]));
     const diff = paths("diff", "-M", "--diff-filter=R", "--name-status", "-z", base, ...(head ? [head] : []),
       "--", "Cargo.toml", "**/Cargo.toml");
     const moves = new Map();
     for (let i = 0; i < diff.length; i += 3) moves.set(diff[i + 2], diff[i + 1]);
-    changed = requirements(manifests(current, head), manifests(files(base), base), moves);
+    changed = requirements(packages, manifests(files(base), base), moves);
   }
   const names = new Set([...locked.keys(), ...changed.keys()]);
   console.log(`${locks.length} locks, ${names.size} crates, ${changed.size} changed direct crates; cutoff ${new Date(cutoff).toISOString()}`);

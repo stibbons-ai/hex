@@ -1,4 +1,8 @@
 import { expect, test } from "bun:test";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { audit, requirements, sparsePath } from "./policy.mjs";
 
 const cutoff = Date.parse("2026-12-19T00:00:00Z");
@@ -53,3 +57,63 @@ test("sparse index path is confined to crate names", () => {
   expect(["a", "ab", "Syn", "serde"].map(sparsePath)).toEqual(["1/a", "2/ab", "3/s/syn", "se/rd/serde"]);
   expect(() => sparsePath("../bad")).toThrow();
 });
+
+test("Renovate uses the workspace MSRV", () => {
+  const root = Bun.TOML.parse(readFileSync("Cargo.toml", "utf8"));
+  expect(JSON.parse(readFileSync("renovate.json", "utf8")).constraints.rust).toBe(root.workspace.package["rust-version"]);
+});
+
+test("CLI checks nested locks on pushes and changed minima only on PRs", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "cargo-policy-"));
+  const write = (path, text) => writeFileSync(join(cwd, path), text);
+  const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const tree = () => {
+    git("add", "-A");
+    return git("write-tree");
+  };
+  const check = (status, message, ...args) => {
+    const result = spawnSync(process.execPath, ["--preload", "./index.mjs", join(import.meta.dir, "policy.mjs"), ...args],
+      { cwd, encoding: "utf8" });
+    expect(result.stderr + result.stdout).toContain(message);
+    expect(result.status).toBe(status);
+  };
+  try {
+    git("init", "-q");
+    mkdirSync(join(cwd, ".cargo"));
+    write(".cargo/config.toml", '[registry]\nglobal-min-publish-age = "7 days"');
+    write("Cargo.toml", '[workspace]\nexclude = ["spikes"]');
+    write("Cargo.lock", '[[package]]\nname = "remote"\nversion = "1.0.0"\nsource = "git+https://example.org/repo"');
+    const registry = time => write("index.mjs", `Date.now = () => ${time};
+      globalThis.fetch = async () => new Response(${JSON.stringify(index.map(r => JSON.stringify(r)).join("\n"))});`);
+    registry(cutoff + 7 * 86400000);
+    const base = tree();
+    check(0, "not checked: remote 1.0.0", "", base);
+    mkdirSync(join(cwd, "spikes/new"), { recursive: true });
+    write("spikes/new/Cargo.toml", '[package]\nname = "new"\n[dependencies]\ndemo = "1.9.9"');
+    check(1, "spikes/new/Cargo.lock");
+    const lock = version => write("spikes/new/Cargo.lock",
+      `[[package]]\nname = "demo"\nversion = "${version}"\nsource = "registry+https://github.com/rust-lang/crates.io-index"`);
+    lock("1.9.9");
+    check(1, "expected 1.10.0", base, tree());
+    const manifest = '[package]\nname = "new"\n[dependencies]\ndemo = "1.10.0"';
+    write("spikes/new/Cargo.toml", manifest);
+    lock("1.10.0");
+    const approved = tree();
+    check(0, "1 changed direct crates", base, approved);
+    registry(cutoff + 7 * 86400000 + 1000);
+    check(0, "0 changed direct crates", "", approved);
+    check(1, "expected 2.0.0", base, approved);
+    git("mv", "spikes/new", "spikes/moved");
+    check(0, "0 changed direct crates", approved, tree());
+    registry(cutoff + 7 * 86400000);
+    git("mv", "spikes/moved", "spikes/new");
+    lock("2.0.0");
+    check(1, "locked release too recent", "", tree());
+    write("index.mjs", "globalThis.fetch = async () => new Response(null, {status: 503});");
+    check(1, "HTTP 503", "", approved);
+    write(".cargo/config.toml", '[registry]\nglobal-min-publish-age = "1 day"');
+    check(1, "seven-day Cargo cooldown");
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}, 60_000);

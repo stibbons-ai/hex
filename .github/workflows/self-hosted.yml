@@ -49,10 +49,14 @@ jobs:
       - name: Check approved dependencies before dispatch
         if: steps.decide.outputs.run == 'true'
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ steps.decide.outputs.sha }}
         run: |
-          GIT_TERMINAL_PROMPT=0 git fetch --no-tags --depth=1 https://github.com/stibbons-ai/hex.git "$BASE" "$HEAD_SHA"
+          # Push: checkout already contains HEAD_SHA. PR: compare only changes on the branch.
+          if [[ -n "$BASE" ]]; then
+            GIT_TERMINAL_PROMPT=0 git fetch --no-tags --unshallow https://github.com/stibbons-ai/hex.git "$BASE" "$HEAD_SHA"
+            BASE=$(git merge-base "$BASE" "$HEAD_SHA")
+          fi
           bash .github/dependencies/check.sh
 
   linux:

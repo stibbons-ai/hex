@@ -9,4 +9,4 @@ echo "dcb23a18a1c2fff12d57bcef696dbbb42eb67fde29f43816ecb595459a24c463  $dir/bun
 unzip -q "$dir/bun.zip" -d "$dir"
 bun="$dir/bun-linux-x64-baseline/bun"
 "$bun" test ./.github/dependencies/policy.test.mjs
-"$bun" .github/dependencies/policy.mjs "${BASE:?}" "${HEAD_SHA:?}"
+"$bun" .github/dependencies/policy.mjs "${BASE?}" "${HEAD_SHA:?}"

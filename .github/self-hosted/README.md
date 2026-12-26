@@ -43,11 +43,6 @@ skipped. Any API error fails the gate. A refusal fails the gate when an enabled 
 `hex-sync.yml` skip hosted checks for the event (a push to `main` or a same-repository PR into
 `main` except Renovate); fork and Renovate PRs get a notice.
 
-Before compilation, hosted builds depend on `licences`, and `gate` checks the approved
-commit's [dependency policy](../../docs/adr/0011-delay-new-crate-releases.md) using trusted
-code and Git blobs, without checking out the PR. Both checks use checksum-pinned Bun on
-hosted Ubuntu only. No VM installation or Actions cache. A failed check blocks dispatch.
-
 - Repository `stibbons-ai/hex`, ref `main`, `SELF_HOSTED_LINUX_ENABLED` or
   `SELF_HOSTED_MACOS_ENABLED` is `true` (case-insensitive, like Actions).
 - `push`: a commit (not a deletion) on `main`. `pull_request_target`: actions `opened`,
@@ -60,8 +55,13 @@ hosted Ubuntu only. No VM installation or Actions cache. A failed check blocks d
   matched by type `Bot`, numeric id and exact login. Titles, author association and login
   suffixes are never trusted.
 
-A same-repository PR from anyone else (e.g. another bot) fails `gate` while a switch is on and
-has no hosted fallback for enabled platforms. Disable the switch to merge it.
+Except for Renovate, a same-repository PR from anyone else (e.g. another bot) fails `gate`
+while a switch is on and has no hosted fallback for enabled platforms. Disable the switch to merge it.
+
+Before compilation, hosted builds depend on `licences`, and `gate` checks the approved
+commit's [dependency policy](../../docs/adr/0012-delay-new-crate-releases.md) using trusted
+code and Git blobs, without checking out the PR. Both checks use checksum-pinned Bun on
+hosted Ubuntu only. No VM installation or Actions cache. A failed check blocks dispatch.
 
 Each build job checks its own switch again and requires approval from the current run attempt.
 A partial retry that reuses the gate's approval skips every retried build job, and `stale`

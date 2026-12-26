@@ -82,7 +82,7 @@ jobs:
           fetch-depth: 0
       - run: bash .github/dependencies/check.sh
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.sha }}
       - uses: dtolnay/rust-toolchain@stable
       - run: node --test tools/licences/gate.test.mjs
