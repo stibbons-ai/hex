@@ -11,8 +11,8 @@ pub use chat::{
 };
 pub use id::{EventId, IdError, OperationId, PREFIXES, RunId};
 pub use operation::{
-    InvalidOperationName, MAX_NAME, OccurredAt, OperationAccepted, OperationName, OperationRetried,
-    OperationState, OperationSucceeded,
+    FailureCause, InvalidOperationName, MAX_NAME, OccurredAt, OperationAccepted, OperationFailed,
+    OperationName, OperationRetried, OperationState, OperationSucceeded,
 };
 
 /// What a running hex service reports about itself.

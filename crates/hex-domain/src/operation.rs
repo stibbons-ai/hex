@@ -65,6 +65,40 @@ impl OccurredAt {
     }
 }
 
+/// Why a run failed terminally: it fails again until someone acts on the cause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureCause {
+    /// A dependency refused the credentials.
+    Unauthorized,
+    /// A dependency permanently refused the request.
+    Rejected,
+}
+
+impl FailureCause {
+    /// The stable token naming the cause in storage and on the control socket.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unauthorized => "unauthorized",
+            Self::Rejected => "rejected",
+        }
+    }
+
+    pub fn parse(token: &str) -> Option<Self> {
+        [Self::Unauthorized, Self::Rejected]
+            .into_iter()
+            .find(|cause| cause.as_str() == token)
+    }
+}
+
+impl fmt::Display for FailureCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Unauthorized => "credentials refused",
+            Self::Rejected => "request rejected",
+        })
+    }
+}
+
 /// An operation's current state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperationState {
@@ -72,6 +106,8 @@ pub enum OperationState {
     Pending,
     /// Its run's success is recorded; it is never dispatched again.
     Succeeded,
+    /// Its run failed terminally; it is not dispatched until a manual retry.
+    Failed(FailureCause),
 }
 
 /// The operation was durably accepted with its first run.
@@ -83,13 +119,24 @@ pub struct OperationAccepted {
     pub at: OccurredAt,
 }
 
-/// The `failed` run's effect failed; the operation stays pending under the fresh `run`.
+/// After a transient failure, the dispatcher replaces the `failed` run with the fresh pending
+/// `run`; a later dispatch pass performs it. Each run is replaced at most once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OperationRetried {
     pub id: EventId,
     pub operation: OperationId,
     pub failed: RunId,
     pub run: RunId,
+    pub at: OccurredAt,
+}
+
+/// The run's effect failed terminally; the operation stays failed under that run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OperationFailed {
+    pub id: EventId,
+    pub operation: OperationId,
+    pub run: RunId,
+    pub cause: FailureCause,
     pub at: OccurredAt,
 }
 

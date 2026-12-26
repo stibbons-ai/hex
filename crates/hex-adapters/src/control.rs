@@ -7,11 +7,24 @@
 //! account is checked in code. This is an account boundary: root and other processes of the
 //! same account are trusted.
 //!
-//! Protocol: one request line answered by one line. `status` answers
-//! `status running uptime_secs=<n>`. Only when the service was composed with a
+//! Protocol: one request line, answered by lines, then the service closes the connection.
+//! `status` answers `status running uptime_secs=<n>`. Only when the service was composed with a
 //! [`StartOperation`], `start <name>` answers `started <accepted|already-pending|
-//! already-succeeded> <operation id> <run id>` once the operation is durably accepted. Anything
-//! else answers `error <reason>`. Each connection is bounded by [`REQUEST_DEADLINE`] and
+//! already-succeeded|already-failed> <operation id> <run id>` once the operation is durably
+//! accepted. Only when it was composed with [`RecoverRuns`] (else they answer
+//! `error operations-unavailable`):
+//! - `failed [<after run id>]` answers `failed <n> <more|end>`, then `n` lines
+//!   `<run id> <operation id> <name> <cause>`: at most
+//!   [`FAILED_PAGE`](hex_application::FAILED_PAGE) failed runs in run order,
+//!   after the given run; `more` means a next page starts after the last one.
+//! - `inspect <run id>` answers `run <run id> <operation id> <name> <state>`, where state is
+//!   `pending`, `succeeded`, `failed <cause>` or `retried <next run id> [<cause>]`.
+//! - `retry <run id>` answers `retried <accepted|already> <operation id> <new run id>` once
+//!   the retry is durably accepted. A run is retried at most once: repeating the request
+//!   returns the same new run, even after a restart or later outcomes.
+//!
+//! Anything else answers one line `error <reason>`. Replies carry identities, operation names
+//! and cause tokens only. Each connection is bounded by [`REQUEST_DEADLINE`] and
 //! [`MAX_REQUEST`]; at most [`MAX_CONNECTIONS`] are handled at once.
 
 use std::ffi::OsString;
@@ -26,8 +39,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hex_application::{Registration, StartOperation, Started, StatusQuery};
-use hex_domain::{OperationName, OperationState};
+use hex_application::{
+    RecoverRuns, Registration, Retry, RunState, StartOperation, Started, StatusQuery,
+};
+use hex_domain::{OperationName, OperationState, RunId};
 
 use crate::signal::ShutdownSignal;
 
@@ -241,11 +256,13 @@ impl Endpoint {
     }
 
     /// Answers requests until `shutdown` fires, then waits for in-flight connections, each
-    /// bounded by [`REQUEST_DEADLINE`], and returns. Without `starts`, `start` is unknown.
+    /// bounded by [`REQUEST_DEADLINE`], and returns. Without `starts`, `start` is unknown;
+    /// without `recovery`, its requests answer that operations are unavailable.
     pub fn serve(
         &self,
         status: &(dyn StatusQuery + Sync),
         starts: Option<&(dyn StartOperation + Sync)>,
+        recovery: Option<&(dyn RecoverRuns + Sync)>,
         shutdown: &ShutdownSignal,
     ) -> io::Result<()> {
         let active = AtomicUsize::new(0);
@@ -276,7 +293,7 @@ impl Endpoint {
                 // returns or unwinds, or when a failed spawn drops the closure unrun.
                 let spawned = thread::Builder::new().spawn_scoped(scope, move || {
                     let _slot = slot;
-                    handle(stream, status, starts);
+                    handle(stream, status, starts, recovery);
                 });
                 if let Err(e) = spawned {
                     crate::diagnose!("hex-server: control connection dropped: {e}");
@@ -343,6 +360,7 @@ fn handle(
     mut stream: UnixStream,
     status: &dyn StatusQuery,
     starts: Option<&(dyn StartOperation + Sync)>,
+    recovery: Option<&(dyn RecoverRuns + Sync)>,
 ) {
     match peer_uid(&stream) {
         Ok(uid) if uid == euid() => {}
@@ -366,7 +384,7 @@ fn handle(
         ),
         Ok(line) => match (starts, line.strip_prefix(b"start ")) {
             (Some(starts), Some(name)) => start(starts, name),
-            _ => "error unknown-request\n".into(),
+            _ => recover(recovery, &line),
         },
         Err(RequestError::TooLong) => "error request-too-long\n".into(),
         Err(e) => {
@@ -396,14 +414,14 @@ fn start(starts: &dyn StartOperation, name: &[u8]) -> String {
         }) => {
             let (outcome, run) = match registration {
                 Registration::Accepted { run } => ("accepted", run),
-                Registration::Existing {
+                Registration::Existing { run, state } => (
+                    match state {
+                        OperationState::Pending => "already-pending",
+                        OperationState::Succeeded => "already-succeeded",
+                        OperationState::Failed(_) => "already-failed",
+                    },
                     run,
-                    state: OperationState::Pending,
-                } => ("already-pending", run),
-                Registration::Existing {
-                    run,
-                    state: OperationState::Succeeded,
-                } => ("already-succeeded", run),
+                ),
             };
             format!("started {outcome} {operation} {run}\n")
         }
@@ -411,6 +429,91 @@ fn start(starts: &dyn StartOperation, name: &[u8]) -> String {
             crate::diagnose!("hex-server: start failed: {e}");
             "error unavailable\n".into()
         }
+    }
+}
+
+/// Answers a recovery request, or `unknown-request` if `line` is not one.
+fn recover(recovery: Option<&(dyn RecoverRuns + Sync)>, line: &[u8]) -> String {
+    let (verb, arg) = match line.iter().position(|&b| b == b' ') {
+        Some(space) => (&line[..space], Some(&line[space + 1..])),
+        None => (line, None),
+    };
+    if !matches!(verb, b"failed" | b"inspect" | b"retry") {
+        return "error unknown-request\n".into();
+    }
+    let Some(recovery) = recovery else {
+        return "error operations-unavailable\n".into();
+    };
+    let run = match arg.map(|arg| std::str::from_utf8(arg).ok()?.parse::<RunId>().ok()) {
+        None => None,
+        Some(Some(run)) => Some(run),
+        Some(None) => return "error invalid-run\n".into(),
+    };
+    match (verb, run) {
+        (b"failed", after) => list_failed(recovery, after),
+        (b"inspect", Some(run)) => inspect_run(recovery, run),
+        (b"retry", Some(run)) => retry_run(recovery, run),
+        _ => "error invalid-run\n".into(),
+    }
+}
+
+/// Logs why a recovery request failed; the client only learns that it did.
+fn unavailable(e: impl fmt::Display) -> String {
+    crate::diagnose!("hex-server: recovery request failed: {e}");
+    "error unavailable\n".into()
+}
+
+fn list_failed(recovery: &dyn RecoverRuns, after: Option<RunId>) -> String {
+    let page = match recovery.failed(after) {
+        Ok(page) => page,
+        Err(e) => return unavailable(e),
+    };
+    let end = if page.more { "more" } else { "end" };
+    let mut reply = format!("failed {} {end}\n", page.runs.len());
+    for view in page.runs {
+        let RunState::Failed(cause) = view.state else {
+            unreachable!("only failed runs are listed");
+        };
+        reply += &format!(
+            "{} {} {} {}\n",
+            view.run,
+            view.operation,
+            view.name,
+            cause.as_str()
+        );
+    }
+    reply
+}
+
+fn inspect_run(recovery: &dyn RecoverRuns, run: RunId) -> String {
+    let view = match recovery.inspect(run) {
+        Ok(Some(view)) => view,
+        Ok(None) => return "error unknown-run\n".into(),
+        Err(e) => return unavailable(e),
+    };
+    let state = match view.state {
+        RunState::Pending => "pending".into(),
+        RunState::Succeeded => "succeeded".into(),
+        RunState::Failed(cause) => format!("failed {}", cause.as_str()),
+        RunState::Retried { next, cause: None } => format!("retried {next}"),
+        RunState::Retried {
+            next,
+            cause: Some(cause),
+        } => format!("retried {next} {}", cause.as_str()),
+    };
+    format!("run {run} {} {} {state}\n", view.operation, view.name)
+}
+
+fn retry_run(recovery: &dyn RecoverRuns, run: RunId) -> String {
+    match recovery.retry(run) {
+        Ok(Retry::Accepted { operation, run }) => format!("retried accepted {operation} {run}\n"),
+        Ok(Retry::AlreadyRetried { operation, run }) => {
+            format!("retried already {operation} {run}\n")
+        }
+        Ok(Retry::Pending) => "error run-pending\n".into(),
+        Ok(Retry::Succeeded) => "error run-succeeded\n".into(),
+        Ok(Retry::Unknown) => "error unknown-run\n".into(),
+        Err(e) => unavailable(e),
     }
 }
 

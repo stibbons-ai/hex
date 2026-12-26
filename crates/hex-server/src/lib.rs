@@ -17,10 +17,11 @@ use hex_adapters::signal::ShutdownSignal;
 use hex_adapters::slack::{SlackSettings, SlackWeb, SocketMode};
 use hex_application::{
     AnswerChat, Answered, ChatRequest, Clock, DispatchAborted, DispatchPending, Dispatched,
-    OperationLedger, Perform, RegisterOperation, ReportStatus, StartFailed, StartOperation,
-    Started, Unrecorded,
+    FailedPage, LedgerError, OperationLedger, Perform, PerformFailed, RecoverRuns, Recovery,
+    RegisterOperation, ReportStatus, Retry, RunView, StartFailed, StartOperation, Started,
+    Unrecorded,
 };
-use hex_domain::OperationName;
+use hex_domain::{OperationId, OperationName, RunId};
 
 /// Environment variables holding the assistant's credentials.
 const SLACK_APP_TOKEN: &str = "HEX_SLACK_APP_TOKEN";
@@ -29,9 +30,9 @@ const ANTHROPIC_API_KEY: &str = "HEX_ANTHROPIC_API_KEY";
 /// Admitted requests waiting for an answer; further ones are dropped until one is answered.
 const QUEUE: usize = 16;
 
-/// Durable operations: started over the control socket and dispatched on a worker thread,
-/// first every run left pending by an earlier process. `Sync` because the control
-/// connections and the worker share them.
+/// Durable operations: started, inspected and retried over the control socket and dispatched
+/// on a worker thread, first every run left pending by an earlier process. `Sync` because the
+/// control connections and the worker share them.
 pub struct Operations<'a> {
     pub ledger: &'a (dyn OperationLedger + Sync),
     pub perform: &'a (dyn Perform + Sync),
@@ -178,7 +179,7 @@ fn serve_control(
     shutdown: &ShutdownSignal,
 ) -> std::io::Result<()> {
     match operations {
-        None => endpoint.serve(status, None, shutdown),
+        None => endpoint.serve(status, None, None, shutdown),
         Some(operations) => thread::scope(|scope| {
             // One pending wake-up suffices: each pass reads every pending run.
             let (wake, woken) = mpsc::sync_channel(1);
@@ -193,11 +194,11 @@ fn serve_control(
                     }
                 }
             });
-            let starts = WakingStart {
+            let waking = Waking {
                 operations: &operations,
                 wake,
             };
-            endpoint.serve(status, Some(&starts), shutdown)
+            endpoint.serve(status, Some(&waking), Some(&waking), shutdown)
         }),
     }
 }
@@ -213,7 +214,14 @@ fn report(pass: Result<Dispatched, DispatchAborted>) {
         }) => (done, Some((unrecorded, cause))),
     };
     for (run, e) in done.failed {
-        diagnose!("hex-server: {run} failed, pending under a new run: {e}");
+        match e {
+            PerformFailed::Transient => {
+                diagnose!("hex-server: {run} failed transiently, pending under a new run");
+            }
+            PerformFailed::Terminal(cause) => {
+                diagnose!("hex-server: {run} failed: {cause}; it stays failed until retried");
+            }
+        }
     }
     match aborted {
         None => {}
@@ -241,24 +249,53 @@ fn report(pass: Result<Dispatched, DispatchAborted>) {
     }
 }
 
-/// Registers an operation, then wakes the worker to dispatch it.
-struct WakingStart<'a> {
+/// Registers an operation or retries a failed run, then wakes the worker to dispatch it.
+struct Waking<'a> {
     operations: &'a Operations<'a>,
     wake: SyncSender<()>,
 }
 
-impl StartOperation for WakingStart<'_> {
+impl Waking<'_> {
+    fn recovery(&self) -> Recovery<'_> {
+        Recovery::new(self.operations.ledger, self.operations.clock)
+    }
+
+    /// Wakes the worker for `operation`'s accepted run.
+    fn wake(&self, operation: OperationId) -> Result<(), StartFailed> {
+        match self.wake.try_send(()) {
+            // Full means a wake-up is already pending.
+            Ok(()) | Err(TrySendError::Full(())) => Ok(()),
+            // The worker is gone (it panicked): the run stays accepted, for a restart.
+            Err(TrySendError::Disconnected(())) => Err(StartFailed::NotDispatching { operation }),
+        }
+    }
+}
+
+impl StartOperation for Waking<'_> {
     fn start(&self, name: &OperationName) -> Result<Started, StartFailed> {
         let started =
             RegisterOperation::new(self.operations.ledger, self.operations.clock).start(name)?;
-        match self.wake.try_send(()) {
-            // Full means a wake-up is already pending.
-            Ok(()) | Err(TrySendError::Full(())) => Ok(started),
-            // The worker is gone (it panicked): the start stays accepted, for a restart.
-            Err(TrySendError::Disconnected(())) => Err(StartFailed::NotDispatching {
-                operation: started.operation,
-            }),
+        self.wake(started.operation)?;
+        Ok(started)
+    }
+}
+
+impl RecoverRuns for Waking<'_> {
+    fn failed(&self, after: Option<RunId>) -> Result<FailedPage, LedgerError> {
+        self.recovery().failed(after)
+    }
+
+    fn inspect(&self, run: RunId) -> Result<Option<RunView>, LedgerError> {
+        self.recovery().inspect(run)
+    }
+
+    fn retry(&self, failed: RunId) -> Result<Retry, StartFailed> {
+        let retry = self.recovery().retry(failed)?;
+        // A repeat wakes too, so it reports a stopped dispatcher like the first request did.
+        if let Retry::Accepted { operation, .. } | Retry::AlreadyRetried { operation, .. } = retry {
+            self.wake(operation)?;
         }
+        Ok(retry)
     }
 }
 
@@ -266,8 +303,7 @@ impl StartOperation for WakingStart<'_> {
 mod tests {
     use hex_adapters::clock::SystemClock;
     use hex_adapters::ledger::SqliteLedger;
-    use hex_application::{PendingRun, PerformFailed};
-    use hex_domain::OperationId;
+    use hex_application::PendingRun;
 
     use super::*;
 
@@ -289,7 +325,7 @@ mod tests {
             clock: &SystemClock,
         };
         let (wake, woken) = mpsc::sync_channel(1);
-        let starts = WakingStart {
+        let starts = Waking {
             operations: &operations,
             wake,
         };
@@ -321,5 +357,75 @@ mod tests {
             .map(|run| run.name.to_string())
             .collect();
         assert_eq!(pending, ["alpha", "bravo", "charlie"]);
+    }
+
+    #[test]
+    fn a_retry_without_a_worker_is_refused_but_stays_accepted_once() {
+        use hex_domain::{EventId, FailureCause, OperationFailed};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = SqliteLedger::open(&dir.path().join("hex.sqlite")).unwrap();
+        let operations = Operations {
+            ledger: &ledger,
+            perform: &Unused,
+            clock: &SystemClock,
+        };
+        let (wake, woken) = mpsc::sync_channel(1);
+        drop(woken);
+        let recovery = Waking {
+            operations: &operations,
+            wake,
+        };
+        let name = OperationName::parse("alpha").unwrap();
+        let operation = OperationId::derive(&name);
+        assert!(matches!(
+            recovery.start(&name),
+            Err(StartFailed::NotDispatching { .. })
+        ));
+        let [failed] = &ledger.pending().unwrap()[..] else {
+            panic!("one pending run");
+        };
+        ledger
+            .record_failure(&OperationFailed {
+                id: EventId::generate(),
+                operation,
+                run: failed.run,
+                cause: FailureCause::Rejected,
+                at: SystemClock.now(),
+            })
+            .unwrap();
+
+        match recovery.retry(failed.run) {
+            Err(StartFailed::NotDispatching { operation: o }) if o == operation => {}
+            other => panic!("{other:?}"),
+        }
+        let [next] = &ledger.pending().unwrap()[..] else {
+            panic!("one pending run");
+        };
+        assert_ne!(next.run, failed.run);
+        // Repeating it finds the committed retry instead of making another, and still reports
+        // that nothing dispatches it.
+        match recovery.retry(failed.run) {
+            Err(StartFailed::NotDispatching { operation: o }) if o == operation => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(ledger.pending().unwrap(), std::slice::from_ref(next));
+
+        // With a worker again (as after a restart), the repeat returns the original receipt
+        // and wakes it.
+        let (wake, woken) = mpsc::sync_channel(1);
+        let recovery = Waking {
+            operations: &operations,
+            wake,
+        };
+        assert_eq!(
+            recovery.retry(failed.run).unwrap(),
+            Retry::AlreadyRetried {
+                operation,
+                run: next.run
+            }
+        );
+        assert_eq!(woken.try_recv(), Ok(()));
+        assert_eq!(ledger.pending().unwrap(), std::slice::from_ref(next));
     }
 }

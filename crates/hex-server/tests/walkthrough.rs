@@ -187,10 +187,26 @@ fn status_round_trip_shutdown_and_restart() {
         exchange(&home.socket(), b"version\n"),
         "error unknown-request\n"
     );
-    // The production service composes no operations: starting one is not a command.
+    // The production service composes no operations: starting one is not a command, and
+    // recovery says it is unavailable.
     assert_eq!(
         exchange(&home.socket(), b"start alpha\n"),
         "error unknown-request\n"
+    );
+    assert_eq!(
+        exchange(&home.socket(), b"failed\n"),
+        "error operations-unavailable\n"
+    );
+    let failed = Command::new(cli_binary())
+        .arg("--socket")
+        .arg(home.socket())
+        .arg("failed")
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    assert_eq!(
+        text(&failed.stderr),
+        "hex-cli: this hex service runs no operations; nothing to recover\n"
     );
     assert_eq!(
         exchange(&home.socket(), &[b'x'; 200]),
