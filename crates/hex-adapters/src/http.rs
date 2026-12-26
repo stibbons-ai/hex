@@ -435,6 +435,7 @@ mod tests {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
 
+    use rustls::CertificateError;
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use rustls::{ServerConfig, ServerConnection};
@@ -470,30 +471,82 @@ mod tests {
         (port, Tls::trusting_cert(cert))
     }
 
+    /// Like [`tls_peer`], but the peer first finishes its handshake and reports whether it
+    /// completed. Only then does it `serve`, exactly like a trusted peer, so a client that skips
+    /// its certificate check gets a full answer.
+    fn reporting_tls_peer(
+        serve: impl FnOnce(TlsServer) + Send + 'static,
+    ) -> (u16, Tls, mpsc::Receiver<bool>) {
+        let (sent, reported) = mpsc::channel();
+        let (port, tls) = tls_peer(move |mut tls| {
+            while tls.conn.is_handshaking() {
+                if tls.conn.complete_io(&mut tls.sock).is_err() {
+                    let _ = sent.send(false);
+                    return;
+                }
+            }
+            let _ = sent.send(true);
+            serve(tls);
+        });
+        (port, tls, reported)
+    }
+
+    /// Answers one JSON call to `{"q":1}` with `{"ok":true}`.
+    fn answer_json(mut tls: TlsServer) {
+        let mut reader = BufReader::new(&mut tls);
+        let (mut line, mut length) = (String::new(), 0);
+        while reader.read_line(&mut line).unwrap() > 2 {
+            if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                length = n.trim().parse().unwrap();
+            }
+            line.clear();
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        assert_eq!(body, br#"{"q":1}"#);
+        let reply = r#"{"ok":true}"#;
+        write!(
+            tls,
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+            reply.len()
+        )
+        .unwrap();
+        tls.conn.send_close_notify();
+        tls.flush().unwrap();
+    }
+
+    /// Whether a certificate check failed the expected way.
+    type Expected = fn(&CertificateError) -> bool;
+
+    /// Certificate checks that must fail: the host to call, whether the client trusts the
+    /// fixture certificate, and the error the client must see. The fixture names only
+    /// `localhost`, so reaching it by IP must fail even when it is trusted.
+    fn invalid_certificates() -> [(&'static str, bool, Expected); 2] {
+        [
+            ("localhost", false, |e| {
+                matches!(e, CertificateError::UnknownIssuer)
+            }),
+            ("127.0.0.1", true, |e| {
+                matches!(
+                    e,
+                    CertificateError::NotValidForName
+                        | CertificateError::NotValidForNameContext { .. }
+                )
+            }),
+        ]
+    }
+
+    /// The certificate check a TLS I/O error reports, if that is what failed.
+    fn certificate_error(e: &io::Error) -> Option<&CertificateError> {
+        match e.get_ref()?.downcast_ref::<rustls::Error>()? {
+            rustls::Error::InvalidCertificate(e) => Some(e),
+            _ => None,
+        }
+    }
+
     #[test]
     fn json_calls_complete_a_tls_handshake() {
-        let (port, tls) = tls_peer(|mut tls| {
-            let mut reader = BufReader::new(&mut tls);
-            let (mut line, mut length) = (String::new(), 0);
-            while reader.read_line(&mut line).unwrap() > 2 {
-                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
-                    length = n.trim().parse().unwrap();
-                }
-                line.clear();
-            }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
-            assert_eq!(body, br#"{"q":1}"#);
-            let reply = r#"{"ok":true}"#;
-            write!(
-                tls,
-                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
-                reply.len()
-            )
-            .unwrap();
-            tls.conn.send_close_notify();
-            tls.flush().unwrap();
-        });
+        let (port, tls) = tls_peer(answer_json);
         let called = post_json(
             &agent(Some(&tls), Duration::from_secs(5)),
             &format!("https://localhost:{port}/api/x"),
@@ -501,6 +554,32 @@ mod tests {
             &serde_json::json!({"q": 1}),
         );
         assert_eq!(called, Ok((200, br#"{"ok":true}"#.to_vec())));
+    }
+
+    #[test]
+    fn json_calls_refuse_an_untrusted_or_misnamed_certificate() {
+        for (host, trusted, expected) in invalid_certificates() {
+            let (port, fixture, completed) = reporting_tls_peer(answer_json);
+            let tls = if trusted {
+                fixture
+            } else {
+                Tls::trusting_nothing()
+            };
+            // The agent `post_json` uses, called directly to see why it failed.
+            let called = agent(Some(&tls), Duration::from_secs(5))
+                .post(format!("https://{host}:{port}/api/x"))
+                .header("content-type", "application/json")
+                .send(&br#"{"q":1}"#[..]);
+            match called {
+                Err(ureq::Error::Io(e)) if certificate_error(&e).is_some_and(expected) => {}
+                other => panic!("{host}: {:?}", other.map(|r| r.status())),
+            }
+            assert_eq!(
+                completed.recv_timeout(Duration::from_secs(5)),
+                Ok(false),
+                "{host}"
+            );
+        }
     }
 
     #[test]
@@ -533,6 +612,50 @@ mod tests {
             socket.read().unwrap(),
             tungstenite::Message::text("over TLS")
         );
+    }
+
+    #[test]
+    fn websockets_refuse_an_untrusted_or_misnamed_certificate() {
+        for (host, trusted, expected) in invalid_certificates() {
+            let (port, fixture, completed) = reporting_tls_peer(|tls| {
+                let mut socket = tungstenite::accept(tls).unwrap();
+                socket.send(tungstenite::Message::text("served")).unwrap();
+            });
+            let tls = if trusted {
+                fixture
+            } else {
+                Tls::trusting_nothing()
+            };
+            let url = Url::websocket(&format!("wss://{host}:{port}/link")).unwrap();
+            let started = Instant::now();
+            let deadline = started + Duration::from_secs(5);
+            let stream =
+                Stream::connect(&url, Some(&tls), deadline, &mut Dialer::default(), &|| {
+                    false
+                })
+                .unwrap();
+            let mut handshake = tungstenite::client::client(url.as_str(), stream);
+            let failed = loop {
+                match handshake {
+                    Ok(_) => panic!("{host}: handshake completed"),
+                    Err(tungstenite::HandshakeError::Interrupted(mid)) => {
+                        handshake = mid.handshake()
+                    }
+                    Err(tungstenite::HandshakeError::Failure(e)) => break e,
+                }
+            };
+            let tungstenite::Error::Io(e) = failed else {
+                panic!("{host}: {failed}")
+            };
+            assert!(certificate_error(&e).is_some_and(expected), "{host}: {e}");
+            // Refused at once, not ended by the deadline.
+            assert!(started.elapsed() < Duration::from_secs(2), "{host}");
+            assert_eq!(
+                completed.recv_timeout(Duration::from_secs(5)),
+                Ok(false),
+                "{host}"
+            );
+        }
     }
 
     #[test]

@@ -41,6 +41,11 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_MESSAGE: usize = 512 * 1024;
 /// Status shown while an answer is prepared; Slack prefixes the app's name.
 const TYPING_STATUS: &str = "is thinking…";
+/// Slack's limit on a posted text, in characters. Counted here in UTF-16 code units, which are
+/// never fewer than characters however Slack counts them.
+const MAX_POST: usize = 40_000;
+/// Ends a reply cut to [`MAX_POST`]; free of Slack's control characters.
+const TRUNCATED: &str = "\n\n[Answer truncated: too long for Slack.]";
 
 /// Who may reach the assistant, from where.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,8 +159,16 @@ pub fn admit(settings: &SlackSettings, payload: &serde_json::Value) -> Result<Ch
     ) else {
         return Err(Denied::Malformed);
     };
-    let text =
-        MessageText::parse(event.text.as_deref().unwrap_or("")).map_err(|_| Denied::Malformed)?;
+    // Slack sends `&`, `<` and `>` that are not markup as entities; decode them once, `&amp;`
+    // last, so the model sees what the user typed. Markup such as `<@U…>` stays as sent.
+    let text = event
+        .text
+        .as_deref()
+        .unwrap_or("")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    let text = MessageText::parse(&text).map_err(|_| Denied::Malformed)?;
     Ok(ChatRequest {
         // A reply carries its root's timestamp; a root is its own.
         conversation: Conversation {
@@ -206,10 +219,41 @@ impl ChatChannel for SlackWeb {
         let body = serde_json::json!({
             "channel": conversation.channel.as_str(),
             "thread_ts": conversation.root.as_str(),
-            "text": text.as_str(),
+            "text": slack_text(text.as_str()),
         });
         call(&self.agent, &self.api, "chat.postMessage", &self.bot, &body).map(drop)
     }
+}
+
+/// `text` as Slack shows it literally: `&`, `<` and `>` become entities, so nothing in it
+/// turns into a link, mention or broadcast. Escaped text over [`MAX_POST`] is cut before the
+/// character or entity that would cross the limit, and marked with [`TRUNCATED`].
+fn slack_text(text: &str) -> String {
+    let entity = |c| match c {
+        '&' => Some("&amp;"),
+        '<' => Some("&lt;"),
+        '>' => Some("&gt;"),
+        _ => None,
+    };
+    let units = |c: char| entity(c).map_or(c.len_utf16(), str::len);
+    let budget = if text.chars().map(units).sum::<usize>() <= MAX_POST {
+        MAX_POST
+    } else {
+        MAX_POST - TRUNCATED.encode_utf16().count()
+    };
+    let (mut posted, mut used) = (String::with_capacity(text.len()), 0);
+    for c in text.chars() {
+        used += units(c);
+        if used > budget {
+            posted.push_str(TRUNCATED);
+            break;
+        }
+        match entity(c) {
+            Some(entity) => posted.push_str(entity),
+            None => posted.push(c),
+        }
+    }
+    posted
 }
 
 #[derive(Deserialize)]
@@ -606,6 +650,59 @@ mod tests {
             serde_json::json!({"type": "event_callback", "team_id": "T1"}),
         ] {
             assert_eq!(admit(&settings(), &other).unwrap_err(), Denied::NotAnEvent);
+        }
+    }
+
+    #[test]
+    fn admitted_text_has_slack_entities_decoded_once() {
+        let text = |sent: &str| {
+            admit(&settings(), &payload(dm(serde_json::json!({"text": sent}))))
+                .map(|request| request.text.as_str().to_owned())
+        };
+        assert_eq!(
+            text("a &lt; b &amp;&amp; Vec&lt;T&gt; &amp;lt; <@U2> <https://x.test|x>").unwrap(),
+            "a < b && Vec<T> &lt; <@U2> <https://x.test|x>"
+        );
+        // The length limit applies to the decoded text.
+        assert_eq!(text(&"&lt;".repeat(10_001)).unwrap(), "<".repeat(10_001));
+        assert_eq!(text(&"x".repeat(40_001)), Err(Denied::Malformed));
+        assert_eq!(text("&amp;nbsp;").unwrap(), "&nbsp;");
+        // A denied sender's text is never decoded or read.
+        assert_eq!(
+            admit(
+                &settings(),
+                &payload(dm(serde_json::json!({"user": "U2", "text": "&lt;"})))
+            )
+            .unwrap_err(),
+            Denied::SenderNotAllowed
+        );
+    }
+
+    #[test]
+    fn replies_escape_slack_markup_within_slacks_limit() {
+        assert_eq!(
+            slack_text("a < b && Vec<T> <!here> <@U1> &amp; ✓"),
+            "a &lt; b &amp;&amp; Vec&lt;T&gt; &lt;!here&gt; &lt;@U1&gt; &amp;amp; ✓"
+        );
+        let units = |posted: &str| posted.encode_utf16().count();
+        // Exact fits are posted whole: plain, all entities, and two units per emoji.
+        for fits in [
+            "x".repeat(MAX_POST),
+            "&".repeat(MAX_POST / 5),
+            "😀".repeat(MAX_POST / 2),
+        ] {
+            let posted = slack_text(&fits);
+            assert_eq!(units(&posted), MAX_POST);
+            assert!(!posted.ends_with(TRUNCATED));
+        }
+        // One more unit is cut at a whole character or entity, and marked.
+        let room = MAX_POST - units(TRUNCATED);
+        for (over, kept) in [
+            (format!("{}<", "x".repeat(MAX_POST - 3)), "x".repeat(room)),
+            ("&".repeat(MAX_POST / 5 + 1), "&amp;".repeat(room / 5)),
+            ("😀".repeat(MAX_POST / 2) + "x", "😀".repeat(room / 2)),
+        ] {
+            assert_eq!(slack_text(&over), kept + TRUNCATED);
         }
     }
 

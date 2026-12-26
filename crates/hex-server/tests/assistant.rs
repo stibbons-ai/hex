@@ -192,7 +192,7 @@ fn serve_http(stream: TcpStream, state: &(Mutex<PeerState>, Condvar), ws_port: u
             "/v1/messages" => match state.model {
                 Model::Answers => {
                     state.answers += 1;
-                    let text = format!("ANSWER-{} from the model", state.answers);
+                    let text = format!("ANSWER-{} from the model: <!here> & co", state.answers);
                     (
                         200,
                         json!({"content": [{"type": "text", "text": text}], "stop_reason": "end_turn"}),
@@ -649,7 +649,7 @@ fn only_the_allowed_user_gets_one_answer_in_the_originating_thread() {
     // The allowed root message, with typing unsupported by the channel.
     slack.dm(
         USER,
-        "QUESTION-1 what is due this month?",
+        "QUESTION-1 is a &lt; b &amp;&amp; c?",
         "200.000100",
         None,
     );
@@ -661,7 +661,7 @@ fn only_the_allowed_user_gets_one_answer_in_the_originating_thread() {
     assert_eq!(
         asked[0].body,
         json!({"model": MODEL, "max_tokens": 256,
-               "messages": [{"role": "user", "content": "QUESTION-1 what is due this month?"}]})
+               "messages": [{"role": "user", "content": "QUESTION-1 is a < b && c?"}]})
     );
     let typing = peer.seen("/api/assistant.threads.setStatus");
     assert_eq!(typing.len(), 1);
@@ -679,7 +679,7 @@ fn only_the_allowed_user_gets_one_answer_in_the_originating_thread() {
     );
     assert_eq!(
         posts[0].body,
-        json!({"channel": DM, "thread_ts": "200.000100", "text": "ANSWER-1 from the model"})
+        json!({"channel": DM, "thread_ts": "200.000100", "text": "ANSWER-1 from the model: &lt;!here&gt; &amp; co"})
     );
 
     // A reply in that thread, while the typing indication stalls past its deadline.
@@ -693,7 +693,7 @@ fn only_the_allowed_user_gets_one_answer_in_the_originating_thread() {
     let posts = peer.wait_for("/api/chat.postMessage", 2);
     assert_eq!(
         posts[1].body,
-        json!({"channel": DM, "thread_ts": "200.000100", "text": "ANSWER-2 from the model"})
+        json!({"channel": DM, "thread_ts": "200.000100", "text": "ANSWER-2 from the model: &lt;!here&gt; &amp; co"})
     );
 
     // A failing model is explained once in its own thread, with nothing from the provider.
@@ -723,7 +723,7 @@ fn only_the_allowed_user_gets_one_answer_in_the_originating_thread() {
     let posts = peer.wait_for("/api/chat.postMessage", 4);
     assert_eq!(
         posts[3].body,
-        json!({"channel": DM, "thread_ts": "400.000100", "text": "ANSWER-3 from the model"})
+        json!({"channel": DM, "thread_ts": "400.000100", "text": "ANSWER-3 from the model: &lt;!here&gt; &amp; co"})
     );
 
     // Slack closes the connection: the service opens a new one and keeps answering.
@@ -734,7 +734,7 @@ fn only_the_allowed_user_gets_one_answer_in_the_originating_thread() {
     let posts = peer.wait_for("/api/chat.postMessage", 5);
     assert_eq!(
         posts[4].body,
-        json!({"channel": DM, "thread_ts": "500.000100", "text": "ANSWER-4 from the model"})
+        json!({"channel": DM, "thread_ts": "500.000100", "text": "ANSWER-4 from the model: &lt;!here&gt; &amp; co"})
     );
 
     // SIGTERM stops the service promptly.

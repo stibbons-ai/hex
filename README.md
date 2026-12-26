@@ -163,8 +163,15 @@ tool use, message retry or deduplication yet ([#97](https://github.com/stibbons-
 - Slack envelopes with a readable ID are acknowledged before event handling. Only a plain
   message from that user, in the `main_channel` DM in the configured workspace, can reach
   the model. Other events (other users, channels, bots, edits and other workspaces) are neither
-  queued nor sent to the model. Denials log the reason, not the content. Text over 40,000 bytes
-  is also dropped without a reply, even if it fits Slack's character limit.
+  queued nor sent to the model. Denials log the reason, not the content. The model gets `&`,
+  `<` and `>` as typed (Slack's `&amp;`, `&lt;` and `&gt;` decoded); mentions and links stay in
+  Slack's `<…>` form. Text over 40,000 bytes after decoding is also dropped without a reply,
+  even if it fits Slack's character limit.
+- Answers are posted with `&`, `<` and `>` escaped, so Slack shows them literally and an
+  answer cannot use `<…>` markup to mention anyone or broadcast (`<!here>`). Escaping
+  lengthens text; an answer that then exceeds Slack's 40,000-character limit (counted as
+  UTF-16 code units, so an emoji counts two) is cut at a whole character and ends with
+  "[Answer truncated: too long for Slack.]", still in one message.
 - The log never holds message text, answers, tokens, the Socket Mode URL or provider error
   bodies.
 - While answering, the service asks Slack to show "is thinking…" in the thread
