@@ -31,7 +31,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: .github/self-hosted
+          sparse-checkout: |
+            .github/self-hosted
+            .github/dependencies
       - name: Verify trusted gate commit
         run: |
           head=$(git rev-parse HEAD)
@@ -43,6 +45,19 @@ jobs:
           SELF_HOSTED_LINUX_ENABLED: ${{ vars.SELF_HOSTED_LINUX_ENABLED }}
           SELF_HOSTED_MACOS_ENABLED: ${{ vars.SELF_HOSTED_MACOS_ENABLED }}
         run: node .github/self-hosted/gate.mjs
+      # Read approved Git blobs as data. Never check out or execute PR code here.
+      - name: Check approved dependencies before dispatch
+        if: steps.decide.outputs.run == 'true'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ steps.decide.outputs.sha }}
+        run: |
+          # Push: checkout already contains HEAD_SHA. PR: compare only changes on the branch.
+          if [[ -n "$BASE" ]]; then
+            GIT_TERMINAL_PROMPT=0 git fetch --no-tags --unshallow https://github.com/stibbons-ai/hex.git "$BASE" "$HEAD_SHA"
+            BASE=$(git merge-base "$BASE" "$HEAD_SHA")
+          fi
+          bash .github/dependencies/check.sh
 
   linux:
     needs: gate

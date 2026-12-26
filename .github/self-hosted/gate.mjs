@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 
 export const REPO = "stibbons-ai/hex";
 const MAIN = "refs/heads/main";
+const RENOVATE = "renovate[bot]";
 const PR_ACTIONS = new Set(["opened", "synchronize", "reopened"]);
 // GitHub App bot users, by numeric id. The collaborator API reports bots as "none".
 const BOTS = new Map([
@@ -30,6 +31,7 @@ function replacesHosted({ env, event }) {
   return (
     env.GITHUB_EVENT_NAME === "pull_request_target" &&
     pr?.base?.ref === "main" &&
+    pr.user?.login !== RENOVATE &&
     pr.head?.repo?.full_name === env.GITHUB_REPOSITORY
   );
 }
@@ -57,6 +59,7 @@ export async function decide({ env, event, api }) {
     const pr = event.pull_request;
     if (!PR_ACTIONS.has(event.action)) return reject("pull request action not handled");
     if (!samePr(pr)) return reject("pull request is not an open same-repository branch into main");
+    if (pr.user?.login === RENOVATE) return reject("Renovate runs hosted");
     // Re-read: the event may be stale (re-run, later push, retarget, close).
     const now = await api(`/repos/${REPO}/pulls/${pr.number}`);
     if (!samePr(now) || now.number !== pr.number || now.head.sha !== pr.head.sha || now.user?.id !== pr.user?.id) {

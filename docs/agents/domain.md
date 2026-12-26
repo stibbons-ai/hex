@@ -26,6 +26,7 @@ ADRs 0001 to 0009 predate the V1 Rust plan ([#76](https://github.com/stibbons-ai
 | [0009](../adr/0009-hex-reaches-herdr-core-over-ssh-through-a-gate.md) | Preserve the Herdr gate's fixed command set. V1 has no Herdr capability (0011). |
 | [0010](../adr/0010-v1-composes-services-explicitly-without-shaku.md) | Binding for V1. Compose services with plain constructors in Server; no DI container, no DI bounds in inner layers. |
 | [0011](../adr/0011-v1-runs-as-a-seatbelt-confined-launchd-agent.md) | Binding for V1 deployment. A launchd agent started through `sandbox-exec` with the repository's Seatbelt profile; every new access is a named profile rule, never the home folder or an unconfined fallback. |
+| [0012](../adr/0012-delay-new-crate-releases.md) | Binding for every Cargo workspace, including spikes. Delay new crates.io releases by seven days. |
 
 ## Flag ADR conflicts
 
