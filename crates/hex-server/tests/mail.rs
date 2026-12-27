@@ -94,8 +94,12 @@ struct State {
     omit_validity: bool,
     /// The next body fetch is followed by a new UIDVALIDITY, as if INBOX were recreated.
     revalidate_on_fetch: Option<u32>,
-    /// `RFC822.SIZE` reports 1 byte for every email.
-    underreport_sizes: bool,
+    /// `RFC822.SIZE` reports 1 byte for the email of this UID.
+    underreport: Option<u32>,
+    /// Replies name `SEARCH`, `FETCH` and their items in lower case.
+    lowercase: bool,
+    /// The body fetch of each UID here sends these bytes instead of the email's.
+    bodies: HashMap<u32, Vec<u8>>,
     /// Body fetches send this instead of a reply, then hold the connection.
     fetch_prelude: Option<Vec<u8>>,
     /// Sent once before the next body fetch's reply.
@@ -367,7 +371,12 @@ impl Session {
                         .iter()
                         .map(|m| m.uid.to_string())
                         .collect();
-                    format!("* SEARCH {}\r\n{tag} OK done\r\n", uids.join(" "))
+                    let search = if self.lock().lowercase {
+                        "search"
+                    } else {
+                        "SEARCH"
+                    };
+                    format!("* {search} {}\r\n{tag} OK done\r\n", uids.join(" "))
                 }
                 ["UID", "FETCH", "1:*", "(UID", "RFC822.SIZE)"] if self.selected => {
                     let mut reply = String::new();
@@ -377,7 +386,7 @@ impl Session {
                             "* {} FETCH (UID {} RFC822.SIZE {} FLAGS ({}))\r\n",
                             i + 1,
                             m.uid,
-                            if state.underreport_sizes {
+                            if state.underreport == Some(m.uid) {
                                 1
                             } else {
                                 m.raw.len()
@@ -385,7 +394,11 @@ impl Session {
                             m.flags.join(" ")
                         ));
                     }
+                    let lowercase = state.lowercase;
                     drop(state);
+                    if lowercase {
+                        reply = reply.to_ascii_lowercase();
+                    }
                     format!("{reply}{tag} OK done\r\n")
                 }
                 ["UID", "FETCH", uid, "(UID", "BODY.PEEK[])"] if self.selected => {
@@ -413,7 +426,10 @@ impl Session {
                             .iter()
                             .enumerate()
                             .find(|(_, m)| m.uid == uid)
-                            .map(|(i, m)| (i + 1, m.raw.clone()))
+                            .map(|(i, m)| {
+                                let raw = state.bodies.get(&uid).unwrap_or(&m.raw);
+                                (i + 1, raw.clone())
+                            })
                     };
                     let Some((seq, raw)) = found else {
                         self.send(format!("{tag} OK nothing\r\n").as_bytes())?;
@@ -432,9 +448,13 @@ impl Session {
                         self.trickle(&reply)?;
                         continue;
                     }
-                    self.send(
-                        format!("* {seq} FETCH (UID {uid} BODY[] {{{}}}\r\n", raw.len()).as_bytes(),
-                    )?;
+                    let fetch = format!("* {seq} FETCH (UID {uid} BODY[] {{{}}}\r\n", raw.len());
+                    let fetch = if self.lock().lowercase {
+                        fetch.to_ascii_lowercase()
+                    } else {
+                        fetch
+                    };
+                    self.send(fetch.as_bytes())?;
                     if self.lock().slow_fetch == Some(uid) {
                         for chunk in raw.chunks(raw.len().div_ceil(10)) {
                             sleep(Duration::from_millis(250));
@@ -1001,7 +1021,7 @@ fn an_email_larger_than_listed_is_refused_then_moved_to_failed_on_reconnecting()
             message(2, vec![], small.clone()),
         ],
     );
-    peer.state().underreport_sizes = true;
+    peer.state().underreport = Some(1);
     let home = Home::new(&peer, "max_message_bytes = 2048\n");
     let server = home.spawn();
     // Promptly: well before any deferral (a minute) would end.
@@ -1042,7 +1062,8 @@ fn an_email_of_exactly_the_limit_is_accepted_and_one_byte_more_refused() {
     let over = email("above", 101);
     let limit = exact.len();
     assert_eq!(over.len(), limit + 1);
-    // Listed by its true size, and listed as 1 byte so only the fetched body tells.
+    // The larger one listed by its true size, and listed as 1 byte so only the fetched body
+    // tells.
     for underreport in [false, true] {
         let peer = Peer::start(
             "IMAP4rev1 MOVE IDLE",
@@ -1051,7 +1072,7 @@ fn an_email_of_exactly_the_limit_is_accepted_and_one_byte_more_refused() {
                 message(2, vec![], over.clone()),
             ],
         );
-        peer.state().underreport_sizes = underreport;
+        peer.state().underreport = underreport.then_some(2);
         let home = Home::new(&peer, &format!("max_message_bytes = {limit}\n"));
         let server = home.spawn();
         peer.wait_for("both placements", |s| {
@@ -1145,7 +1166,7 @@ fn refuses_nothing(prelude: Vec<u8>) {
     let log = server.stop();
     assert!(
         log.contains(
-            "stays in INBOX, retried in 60s or after a restart: cannot fetch the email: \
+            "stays in INBOX, eligible again after 60s or a restart: cannot fetch the email: \
              unexpected server response"
         ),
         "{log}"
@@ -1413,8 +1434,8 @@ fn a_new_uidvalidity_mid_session_voids_the_fetched_email_before_any_move() {
     let log = server.stop();
     assert!(
         log.contains(&format!(
-            "INBOX {VALIDITY}/1 stays in INBOX, retried in 60s or after a restart: cannot fetch \
-             the email: unexpected server response"
+            "INBOX {VALIDITY}/1 stays in INBOX, eligible again after 60s or a restart: cannot \
+             fetch the email: unexpected server response"
         )),
         "{log}"
     );
@@ -1670,7 +1691,7 @@ fn an_email_the_store_cannot_write_stays_in_inbox_while_other_mail_is_accepted()
     assert!(home.status().starts_with("status running"));
     let log = server.stop();
     // EFBIG is an I/O error; a write cut short at the limit would read as a full disk.
-    let deferred = "INBOX 3857529045/1 stays in INBOX, retried in 60s or after a restart: \
+    let deferred = "INBOX 3857529045/1 stays in INBOX, eligible again after 60s or a restart: \
                     cannot accept the email: ";
     assert!(
         log.contains(&format!("{deferred}I/O error"))

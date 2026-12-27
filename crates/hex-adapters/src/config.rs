@@ -246,6 +246,14 @@ fn parse_mailbox(table: &mut toml::Table) -> Result<MailboxSettings, ConfigError
             255,
             "must be 1 to 255 bytes of printable ASCII",
         )?;
+        // IMAP mailbox names are modified UTF-7, where `&` starts an encoding (RFC 3501
+        // §5.1.3); hex sends names as given, so a literal `&` would name another folder.
+        if folder.contains('&') {
+            return Err(ConfigError::Invalid {
+                setting,
+                rule: "must not contain `&`",
+            });
+        }
         if folder.eq_ignore_ascii_case("INBOX") {
             return Err(ConfigError::Invalid {
                 setting,
@@ -409,6 +417,14 @@ mod tests {
             (
                 "accepted = \"inbox\"".into(),
                 Some(invalid("mailbox.accepted", "must not be INBOX")),
+            ),
+            (
+                format!("accepted = \"R&D/{secret}\""),
+                Some(invalid("mailbox.accepted", "must not contain `&`")),
+            ),
+            (
+                format!("failed = \"{secret}&-\""),
+                Some(invalid("mailbox.failed", "must not contain `&`")),
             ),
             (
                 "failed = \"hex/accepted\"".into(),

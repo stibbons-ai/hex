@@ -120,8 +120,9 @@ Exit codes: `0` stopped by signal (`hex-server`) or success (`hex-cli`), `1` fai
 ### Accept mail
 
 With a `[mailbox]` table (see [config/hex.example.toml](config/hex.example.toml)), the service
-also accepts the mail in that IMAP account's INBOX, read and unread alike, for the Category the
-table names (`ER`, the only one). Use a dedicated mailbox, not one you read mail in.
+also accepts every email in that IMAP account's INBOX, read and unread alike, including ones
+flagged `\Deleted` but not yet expunged, for the Category the table names (`ER`, the only
+one). Use a dedicated mailbox, not one you read mail in.
 
 ```sh
 mkdir -p -m 700 ~/.local/state/hex                                 # `state`: yours, mode 700
@@ -130,9 +131,10 @@ install -m 600 /dev/null ~/.config/hex/imap-password               # then write 
 ```
 
 Create the folders `hex/accepted` and `hex/failed` on the server first (or name others with
-`accepted` and `failed`). The server must offer IMAP over implicit TLS with a certificate the
-system trusts (or one from `ca_file`), and the `MOVE` extension; without `MOVE` nothing is
-moved and the service keeps reporting why.
+`accepted` and `failed`: printable ASCII, sent to the server as written, so without `&`,
+which IMAP folder names use to encode other characters). The server must offer IMAP over
+implicit TLS with a certificate the system trusts (or one from `ca_file`), and the `MOVE`
+extension; without `MOVE` nothing is moved and the service keeps reporting why.
 
 - **Accepted**: each email's exact bytes and its pending Intake are committed together to
   `<state>/intake.sqlite` before the email is moved to `hex/accepted`, logged as `accepted:
@@ -146,8 +148,10 @@ moved and the service keeps reporting why.
   is then not downloaded, and the email is moved after reconnecting. An oversized answer that
   is not certainly that email's body only ends the connection.
 - **Left in INBOX**: anything else that goes wrong (connection, timeout, a full disk, a refused
-  move) leaves the email where it is, to be tried again on the first INBOX scan after a growing
-  delay (1 minute, doubling up to an hour) or after a restart, other mail at once. With IDLE
+  move, a body whose size differs from the server's listed `RFC822.SIZE`, or a listed size out
+  of range) leaves the email where it is, logged as `stays in INBOX, eligible again after …`,
+  to be tried again on the first INBOX scan after a growing delay (1 minute, doubling up to
+  an hour) or after a restart, other mail at once. With IDLE
   and a quiet INBOX, scans come only every 5 minutes, so a retry may wait that long past its
   delay. A connection that fails is reopened after 1 second, doubling up to 5 minutes, and
   back to 1 second once a session lists INBOX again.
@@ -155,13 +159,18 @@ moved and the service keeps reporting why.
   server announces while hex is busy; without IDLE, INBOX is scanned every `poll_secs`. One
   email is handled at a time on a single connection.
 - Time bounds: a connection step or command fails after `timeout_secs` without receiving a
-  byte; resolving the host name is bounded by the system resolver instead. Beyond its first
-  `timeout_secs` it must average 16 KiB/s: each 16 KiB received extends its deadline by a
+  byte; resolving the host name is bounded by the system resolver instead. Stopping the
+  service waits for a name resolution or a connection attempt already under way (at most
+  `timeout_secs`), but starts no further one. Beyond its first `timeout_secs` a command
+  must average 16 KiB/s: each 16 KiB received extends its deadline by a
   second, up to `timeout_secs` plus `max_message_bytes` at 16 KiB/s (about
   27 minutes for 25 MiB with the defaults). A slower link cannot accept the largest emails.
 - A crash or restart loses nothing: an email whose bytes were committed but which was not yet
-  moved is moved on the next start without a second Intake. The same email delivered twice is
-  two deliveries; recognizing repeats is not done yet.
+  moved is moved on the next start without a second Intake. That holds while the email keeps
+  its UIDVALIDITY and UID on the server and the `[mailbox]` `user`, `host` and `port` stay
+  exactly as written: a delivery is recorded under them literally, so changing any of them,
+  even the letter case of `host`, makes the email a new delivery with a second Intake. The
+  same email delivered twice is two deliveries; recognizing repeats is not done yet.
 - INBOX size: each scan lists all of INBOX in one search and one size listing, each bounded
   (1 MiB per line, 16 MiB per reply). An INBOX of very many emails, roughly a hundred thousand,
   exceeds them: every scan then fails with `cannot list INBOX: unexpected server response` and
@@ -169,6 +178,10 @@ moved and the service keeps reporting why.
   server, and back in smaller batches once hex has accepted the rest.
 - Diagnostics name deliveries by UIDVALIDITY and UID, never mail content, server text or the
   password. Only one service may use a state directory at a time.
+- Trust: the password file is checked as opened (a regular file of yours, mode 600, not a
+  symlink). `state` must be yours with mode 700, and every directory above it yours or root's
+  and writable by no one else, unless sticky like /tmp, so no other account can redirect the
+  store. Nothing protects against other processes of your own account.
 
 ## Development
 

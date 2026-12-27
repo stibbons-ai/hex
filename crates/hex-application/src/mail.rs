@@ -41,6 +41,9 @@ pub enum MailError {
     Unsupported(&'static str),
     /// The email is larger than the limit; the session is unusable, as its bytes were not read.
     TooLarge { size: u64 },
+    /// While doing `during`, the server reported an email size out of range, or a body whose
+    /// size differs from the one listed; the session stays usable.
+    InvalidSize { during: &'static str },
     /// The service is shutting down.
     Stopped,
 }
@@ -63,7 +66,7 @@ pub enum ConnectionCause {
 impl MailError {
     /// Whether the session can no longer be used.
     pub fn ends_session(&self) -> bool {
-        !matches!(self, Self::Refused { .. })
+        !matches!(self, Self::Refused { .. } | Self::InvalidSize { .. })
     }
 }
 
@@ -260,8 +263,21 @@ impl<'a> AcceptMail<'a> {
         let delivery = listed.delivery;
         let recorded = match self.store.recorded(self.source, delivery)? {
             Some(recorded) => recorded,
+            // No mailbox reports such a size (IMAP's number64 ends at i64::MAX): it is invalid
+            // data, which leaves the email in INBOX, not an email too large.
+            None if i64::try_from(listed.size).is_err() => {
+                return Err(AcceptFailed::Mail(MailError::InvalidSize {
+                    during: "list INBOX",
+                }));
+            }
             None if listed.size > self.limit => self.refuse(delivery, listed.size)?,
             None => match inbox.fetch(delivery, self.limit) {
+                // A body of another size than listed is not certainly the complete email.
+                Ok(raw) if raw.len() as u64 != listed.size => {
+                    return Err(AcceptFailed::Mail(MailError::InvalidSize {
+                        during: "fetch the email",
+                    }));
+                }
                 Ok(raw) => {
                     let accepted = IntakeAccepted {
                         id: EventId::generate(),

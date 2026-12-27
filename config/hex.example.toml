@@ -7,7 +7,9 @@
 socket = "/Users/you/.local/state/hex/hex.sock"
 
 # Accepting mail (README "Accept mail"). Without a [mailbox] table hex only serves status.
-# `state` is the private directory (yours, mode 700) holding accepted mail and its Intakes.
+# `state` is the private directory (yours, mode 700) holding accepted mail and its Intakes;
+# every directory above it must belong to you or root and be writable by no one else (sticky
+# directories such as /tmp excepted).
 # state = "/Users/you/.local/state/hex"
 #
 # [mailbox]
@@ -16,8 +18,8 @@ socket = "/Users/you/.local/state/hex/hex.sock"
 # user = "invoices@example.com"
 # password_file = "/Users/you/.config/hex/imap-password"   # yours, mode 600, one line
 # category = "ER"                              # every Intake from this mailbox is ER
-# accepted = "hex/accepted"                    # default; must exist on the server
-# failed = "hex/failed"                        # default; must exist on the server
+# accepted = "hex/accepted"                    # default; must exist on the server; no `&`
+# failed = "hex/failed"                        # default; must exist on the server; no `&`
 # max_message_bytes = 26214400                 # default 25 MiB; larger mail goes to `failed`
 # timeout_secs = 30                            # default; silence bound of each connection step
 # poll_secs = 60                               # default; rescan interval without IMAP IDLE

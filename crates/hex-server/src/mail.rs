@@ -1,7 +1,8 @@
 //! The mail worker: scans INBOX on connecting, then waits with IDLE (or polls) and rescans,
 //! accepting each delivery in turn. A delivery that fails is deferred, with a growing delay,
 //! behind every other delivery, so a stalled or failing one cannot starve the rest. Lost
-//! connections are retried with a growing delay as well. [`Stop`] ends it promptly.
+//! connections are retried with a growing delay as well. [`Stop`] ends it promptly, though
+//! only once a name resolution or a connect attempt (at most `timeout_secs`) under way ends.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -99,8 +100,8 @@ fn serve(
                         } => return Some(MailError::Stopped),
                         failed => {
                             diagnose!(
-                                "hex-server: {delivery} stays in INBOX, retried in {delay:?} \
-                                 or after a restart: {failed}"
+                                "hex-server: {delivery} stays in INBOX, eligible again after \
+                                 {delay:?} or a restart: {failed}"
                             );
                             if failed.ends_session() {
                                 return None;

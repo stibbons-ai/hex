@@ -9,10 +9,10 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -80,14 +80,34 @@ impl Stop {
         !state.0
     }
 
-    /// Keeps a handle on `socket` so [`Stop::trigger`] can shut it down.
-    fn watch(&self, socket: &TcpStream) -> Result<(), MailError> {
+    /// Keeps a handle on `socket` so [`Stop::trigger`] can shut it down, until the returned
+    /// guard drops it with the connection.
+    fn watch(&self, socket: &TcpStream) -> Result<Watched<'_>, MailError> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.0 {
             return Err(MailError::Stopped);
         }
         state.1 = Some(socket.try_clone().map_err(|e| io_error("connect", &e))?);
-        Ok(())
+        Ok(Watched(self))
+    }
+
+    fn check(&self) -> Result<(), MailError> {
+        if self.is_stopped() {
+            Err(MailError::Stopped)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Closes [`Stop`]'s handle on a connection's socket when the connection ends, so the server
+/// sees it closed without waiting for the next connection or for Stop.
+struct Watched<'a>(&'a Stop);
+
+impl Drop for Watched<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.1 = None;
     }
 }
 
@@ -145,14 +165,25 @@ fn read_limited(path: &Path, setting: &'static str) -> Result<Vec<u8>, SetupErro
     Ok(bytes)
 }
 
-/// The password in `path`, a private file of the account `owner`.
+/// The password in `path`, a private file of the account `owner`. The opened file itself is
+/// checked, so a path changed meanwhile cannot substitute another; a symlink as the last
+/// component is refused, and a FIFO opens without blocking and is refused too.
 fn read_password(path: &Path, owner: u32) -> Result<Secret, SetupError> {
-    let meta =
-        fs::symlink_metadata(path).map_err(|e| SetupError::Read("password_file", e.kind()))?;
+    let read = |e: io::Error| SetupError::Read("password_file", e.kind());
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) => SetupError::PasswordFileNotPrivate,
+            _ => read(e),
+        })?;
+    let meta = file.metadata().map_err(read)?;
     if !meta.is_file() || meta.uid() != owner || meta.mode() & 0o077 != 0 {
         return Err(SetupError::PasswordFileNotPrivate);
     }
-    let bytes = read_limited(path, "password_file")?;
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE).read_to_end(&mut bytes).map_err(read)?;
     let line = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     if line.is_empty() || line.len() > 1024 || !line.iter().all(|b| (0x20..0x7f).contains(b)) {
@@ -222,7 +253,7 @@ impl<'a> ImapMailbox<'a> {
     /// Connects, authenticates and selects INBOX, within the time bound for each step.
     pub fn open(&self) -> Result<ImapSession<'_>, MailError> {
         let socket = self.connect()?;
-        self.stop.watch(&socket)?;
+        let watched = self.stop.watch(&socket)?;
         let tls = ClientConnection::new(self.tls.clone(), self.settings.server_name.clone())
             .map_err(|_| connection("connect", ConnectionCause::Tls))?;
         let mut conn = Conn {
@@ -230,6 +261,7 @@ impl<'a> ImapMailbox<'a> {
             buf: Vec::new(),
             budget: Budget::new(Instant::now(), self.settings.timeout, 0),
             stop: self.stop,
+            _watched: watched,
             broken: false,
             in_literal: false,
         };
@@ -279,7 +311,11 @@ impl<'a> ImapMailbox<'a> {
         Ok(session)
     }
 
+    /// Tries each resolved address in turn. [`Stop`] is checked before resolving and before
+    /// each address, but cannot interrupt the step under way: stopping waits for the running
+    /// name resolution or for one connect attempt, at most `timeout`.
     fn connect(&self) -> Result<TcpStream, MailError> {
+        self.stop.check()?;
         // shortcut: name resolution uses the system resolver's own time bound; bound it here
         // if a stalled resolver is ever seen.
         let addresses = (self.settings.host.as_str(), self.settings.port)
@@ -287,6 +323,7 @@ impl<'a> ImapMailbox<'a> {
             .map_err(|e| io_error("resolve the server", &e))?;
         let mut last = connection("connect", ConnectionCause::Io(io::ErrorKind::NotFound));
         for address in addresses {
+            self.stop.check()?;
             match TcpStream::connect_timeout(&address, self.settings.timeout) {
                 Ok(socket) => {
                     socket
@@ -409,6 +446,7 @@ struct Conn<'a> {
     buf: Vec<u8>,
     budget: Budget,
     stop: &'a Stop,
+    _watched: Watched<'a>,
     /// A read was cut short; the stream position is unknown.
     broken: bool,
     /// A literal or the rest of its line is still being read: a read cut short now leaves the
@@ -755,7 +793,20 @@ fn fetch_items(line: &[u8]) -> Option<&[u8]> {
     let rest = line.strip_prefix(b"* ")?;
     let space = rest.iter().position(|&b| b == b' ')?;
     rest[..space].iter().all(u8::is_ascii_digit).then_some(())?;
-    rest[space + 1..].strip_prefix(b"FETCH (")
+    keyword(&rest[space + 1..], b"FETCH")?.strip_prefix(b"(")
+}
+
+/// What follows `keyword` at the start of `line`, matched case-insensitively (RFC 3501 §9)
+/// and ending the line or followed by a space, which is skipped.
+fn keyword<'a>(line: &'a [u8], keyword: &[u8]) -> Option<&'a [u8]> {
+    if !line.get(..keyword.len())?.eq_ignore_ascii_case(keyword) {
+        return None;
+    }
+    match &line[keyword.len()..] {
+        [] => Some(&[]),
+        [b' ', rest @ ..] => Some(rest),
+        _ => None,
+    }
 }
 
 /// `n` of `* <n> <kind>`, such as `* 3 EXISTS`.
@@ -874,7 +925,7 @@ impl InboxSession for ImapSession<'_> {
         let empty = !search
             .untagged
             .iter()
-            .filter_map(|line| line.strip_prefix(b"* SEARCH "))
+            .filter_map(|line| keyword(line.strip_prefix(b"* ")?, b"SEARCH"))
             .any(|rest| !rest.is_empty());
         if empty {
             return Ok(Vec::new());
@@ -987,6 +1038,7 @@ impl InboxSession for ImapSession<'_> {
 mod tests {
     use super::*;
     use hex_application::InboxSession;
+    use std::fs;
 
     /// A line as [`Conn::response`] joins it: `parts` are the line's pieces, each but the last
     /// ending in a literal, here `literal`.
@@ -1147,12 +1199,30 @@ mod tests {
                     let _ = stream.write_all(answer(&tag, command).as_bytes());
                 }
                 match stream.read(&mut chunk) {
-                    Ok(0) | Err(_) => return,
+                    Ok(0) | Err(_) => {
+                        log.lock().unwrap().push(CLOSED.to_owned());
+                        return;
+                    }
                     Ok(n) => buf.extend_from_slice(&chunk[..n]),
                 }
             }
         });
         (port, received)
+    }
+
+    /// Logged by a [`peer`] once the client closed the connection.
+    const CLOSED: &str = "<closed>";
+
+    /// Waits up to 5 s for the [`peer`] to see the connection closed.
+    fn closed(received: &Received) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if received.lock().unwrap().iter().any(|l| l == CLOSED) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
     }
 
     /// What a server with MOVE and IDLE and an empty INBOX answers to logging in and listing.
@@ -1211,6 +1281,104 @@ mod tests {
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&file, &link).unwrap();
         assert!(refused(&link, euid()));
+        // A FIFO no one writes to is refused at once, not waited on.
+        let fifo = dir.path().join("fifo");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(refused(&fifo, euid()));
+        // Readable by the group, or by others.
+        for mode in [0o640, 0o604] {
+            fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(refused(&file, euid()), "{mode:o}");
+        }
+        assert!(matches!(
+            read_password(&dir.path().join("missing"), euid()),
+            Err(SetupError::Read("password_file", io::ErrorKind::NotFound))
+        ));
+    }
+
+    #[test]
+    fn search_and_fetch_replies_are_read_in_any_letter_case() {
+        let (port, received) = peer(|tag, command| match command {
+            "UID SEARCH ALL" => format!("* search 4\r\n{tag} OK\r\n"),
+            "UID FETCH 1:* (UID RFC822.SIZE)" => {
+                format!("* 1 Fetch (uid 4 rfc822.size 5)\r\n{tag} OK\r\n")
+            }
+            "UID FETCH 4 (UID BODY.PEEK[])" => {
+                format!("* 1 fetch (Uid 4 body[] {{5}}\r\nhello)\r\n{tag} OK\r\n")
+            }
+            _ => session(tag, command),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(port, dir.path());
+        let stop = Stop::new();
+        let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+        let mut session = mailbox.open().unwrap();
+        let listed = session.list().unwrap();
+        let delivery = MailDelivery {
+            validity: UidValidity::new(1).unwrap(),
+            uid: Uid::new(4).unwrap(),
+        };
+        assert_eq!(listed, [Listed { delivery, size: 5 }]);
+        assert_eq!(session.fetch(delivery, 1024).unwrap(), b"hello");
+        session.move_to(delivery, Placement::Accepted).unwrap();
+        assert!(
+            received
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.ends_with(" UID MOVE 4 \"hex/accepted\"")),
+        );
+        // Keywords keep their boundaries.
+        assert_eq!(keyword(b"SEARCH", b"SEARCH"), Some(&b""[..]));
+        assert_eq!(keyword(b"search 1 2", b"SEARCH"), Some(&b"1 2"[..]));
+        assert_eq!(keyword(b"SEARCHES 1", b"SEARCH"), None);
+        assert!(fetch_items(b"* 1 FETCHX (UID 1)").is_none());
+        assert!(fetch_items(b"* 1 fetch (UID 1)").is_some());
+    }
+
+    #[test]
+    fn once_stopped_no_connection_is_attempted() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(listener.local_addr().unwrap().port(), dir.path());
+        let stop = Stop::new();
+        let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+        stop.trigger();
+        assert!(matches!(mailbox.open(), Err(MailError::Stopped)));
+        let accepted = listener.accept().unwrap_err();
+        assert_eq!(accepted.kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn an_ended_session_closes_its_connection_without_stop_or_reconnect() {
+        // Failed during setup, here for lack of MOVE, and dropped after use.
+        let without_move = |tag: &str, command: &str| match command {
+            "CAPABILITY" => format!("* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK\r\n"),
+            _ => session(tag, command),
+        };
+        let (port, received) = peer(without_move);
+        let dir = tempfile::tempdir().unwrap();
+        let stop = Stop::new();
+        let first = settings(port, dir.path());
+        let mailbox = ImapMailbox::new(&first, &stop).unwrap();
+        assert!(matches!(
+            mailbox.open(),
+            Err(MailError::Unsupported("MOVE"))
+        ));
+        assert!(closed(&received), "{:?}", received.lock().unwrap());
+
+        let (port, received) = peer(session);
+        let second = settings(port, dir.path());
+        let mailbox = ImapMailbox::new(&second, &stop).unwrap();
+        let mut used = mailbox.open().unwrap();
+        used.list().unwrap();
+        assert!(!received.lock().unwrap().iter().any(|l| l == CLOSED));
+        drop(used);
+        assert!(closed(&received), "{:?}", received.lock().unwrap());
+        assert!(!stop.is_stopped());
     }
 
     #[test]
