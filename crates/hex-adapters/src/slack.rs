@@ -831,6 +831,41 @@ mod tests {
     }
 
     #[test]
+    fn an_opened_connection_reads_past_its_opening_deadline() {
+        let shutdown = ShutdownSignal::install().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        thread::spawn(move || {
+            let mut socket = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+            // Sends only once the test has passed the opening deadline, then holds on.
+            if wait.recv().is_ok() {
+                socket.send(Message::text("after the deadline")).unwrap();
+                let _ = socket.read();
+            }
+        });
+        let within = Duration::from_millis(200);
+        let mut socket = open("ws", port, within, &shutdown).0.unwrap();
+        // The opening deadline was set within `open`, so it has passed after this.
+        thread::sleep(within + Duration::from_millis(100));
+        go.send(()).unwrap();
+        // Each read waits at most `TICK`, so retry quiet ticks, bounded.
+        let reading = Instant::now();
+        let read = loop {
+            match socket.read() {
+                Err(tungstenite::Error::Io(e))
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        && reading.elapsed() < Duration::from_secs(5) => {}
+                other => break other,
+            }
+        };
+        assert_eq!(
+            read.map_err(|e| ws_error(&e)),
+            Ok(Message::text("after the deadline"))
+        );
+    }
+
+    #[test]
     fn web_api_calls_end_at_their_deadline() {
         let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
         let api = Url::http(&format!(
