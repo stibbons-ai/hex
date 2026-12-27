@@ -1221,6 +1221,10 @@ mod tests {
     #[test]
     fn a_due_idle_renewal_ends_the_idle_and_rescans_in_the_same_session() {
         let (port, received) = peer(|tag, command| match command {
+            // A complete literal read before the IDLE must not count as one cut short.
+            "UID SEARCH ALL" => {
+                format!("* 1 FETCH (UID 1 X {{1}}\r\na)\r\n* SEARCH\r\n{tag} OK\r\n")
+            }
             "IDLE" => "+ idling\r\n".to_owned(),
             "DONE" => format!("{tag} OK idle done\r\n"),
             _ => session(tag, command),
