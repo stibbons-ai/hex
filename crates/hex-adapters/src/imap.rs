@@ -145,10 +145,11 @@ fn read_limited(path: &Path, setting: &'static str) -> Result<Vec<u8>, SetupErro
     Ok(bytes)
 }
 
-fn read_password(path: &Path) -> Result<Secret, SetupError> {
+/// The password in `path`, a private file of the account `owner`.
+fn read_password(path: &Path, owner: u32) -> Result<Secret, SetupError> {
     let meta =
         fs::symlink_metadata(path).map_err(|e| SetupError::Read("password_file", e.kind()))?;
-    if !meta.is_file() || meta.uid() != euid() || meta.mode() & 0o077 != 0 {
+    if !meta.is_file() || meta.uid() != owner || meta.mode() & 0o077 != 0 {
         return Err(SetupError::PasswordFileNotPrivate);
     }
     let bytes = read_limited(path, "password_file")?;
@@ -173,7 +174,7 @@ pub struct ImapMailbox<'a> {
 impl<'a> ImapMailbox<'a> {
     /// Reads the password and trusted certificates; connects nothing yet.
     pub fn new(settings: &'a MailboxSettings, stop: &'a Stop) -> Result<Self, SetupError> {
-        let password = read_password(&settings.password_file)?;
+        let password = read_password(&settings.password_file, euid())?;
         let mut roots = RootCertStore::empty();
         match &settings.ca_file {
             Some(path) => {
@@ -1186,6 +1187,30 @@ mod tests {
             timeout: Duration::from_secs(5),
             poll: Duration::from_secs(3600),
         }
+    }
+
+    #[test]
+    fn only_a_private_regular_file_of_this_account_holds_the_password() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("password");
+        fs::write(&file, "secret\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let refused = |path: &Path, owner| {
+            matches!(
+                read_password(path, owner),
+                Err(SetupError::PasswordFileNotPrivate)
+            )
+        };
+        assert_eq!(read_password(&file, euid()).unwrap().0, "secret");
+        assert!(refused(&file, euid().wrapping_add(1)));
+        let private_dir = dir.path().join("dir");
+        fs::create_dir(&private_dir).unwrap();
+        fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(refused(&private_dir, euid()));
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(refused(&link, euid()));
     }
 
     #[test]

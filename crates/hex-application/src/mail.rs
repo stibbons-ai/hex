@@ -587,6 +587,41 @@ mod tests {
     }
 
     #[test]
+    fn an_email_of_exactly_the_limit_is_accepted_and_one_byte_more_refused() {
+        let store = FakeStore::default();
+        let mut inbox = FakeInbox::default();
+        let exact = u32::try_from(LIMIT).unwrap();
+        let recorded = accept(&store, &mut inbox, exact, LIMIT).unwrap();
+        assert!(
+            matches!(recorded, Recorded::Accepted { .. }),
+            "{recorded:?}"
+        );
+        assert_eq!(store.outcomes.borrow()[0].2.len() as u64, LIMIT);
+        let over = accept(&store, &mut inbox, exact + 1, LIMIT + 1).unwrap();
+        assert!(
+            matches!(
+                over,
+                Recorded::Failed {
+                    refusal: Refusal::TooLarge {
+                        size: 101,
+                        limit: LIMIT
+                    },
+                    ..
+                }
+            ),
+            "{over:?}"
+        );
+        assert_eq!(
+            inbox.calls,
+            [
+                Call::Fetch(delivery(exact)),
+                Call::Move(delivery(exact), Placement::Accepted),
+                Call::Move(delivery(exact + 1), Placement::Failed),
+            ]
+        );
+    }
+
+    #[test]
     fn a_recorded_delivery_is_only_moved_again_never_accepted_twice() {
         let store = FakeStore::default();
         let mut refused = FakeInbox {

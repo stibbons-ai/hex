@@ -96,12 +96,17 @@ impl SqliteIntakeStore {
     /// Opens or creates the store in `dir`, which must be a real directory owned by this
     /// account with no group or other access, and takes its exclusive lock.
     pub fn open(dir: &Path) -> Result<Self, LedgerError> {
+        Self::open_as(dir, euid())
+    }
+
+    /// [`Self::open`] for the account `owner`; only tests name another.
+    fn open_as(dir: &Path, owner: u32) -> Result<Self, LedgerError> {
         let private = |cause| LedgerError::Storage {
             during: "use the state directory (it must be yours, mode 700)",
             cause,
         };
         let meta = fs::symlink_metadata(dir).map_err(|_| private(StorageCause::CannotOpen))?;
-        if !meta.is_dir() || meta.uid() != euid() || meta.mode() & 0o077 != 0 {
+        if !meta.is_dir() || meta.uid() != owner || meta.mode() & 0o077 != 0 {
             return Err(private(StorageCause::PermissionDenied));
         }
         let path = dir.join(FILE);
@@ -401,5 +406,27 @@ impl IntakeStore for SqliteIntakeStore {
             append_event(tx, during, "refused", None, (id, run, at))?;
             Ok(Recorded::Failed { run, refusal })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn a_private_directory_of_another_account_holds_no_store() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let err = SqliteIntakeStore::open_as(dir.path(), euid().wrapping_add(1))
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.to_string(),
+            "cannot use the state directory (it must be yours, mode 700): permission denied"
+        );
+        assert!(!dir.path().join(FILE).exists());
+        assert!(SqliteIntakeStore::open_as(dir.path(), euid()).is_ok());
     }
 }

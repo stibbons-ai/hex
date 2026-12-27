@@ -81,6 +81,8 @@ struct State {
     refuse_idle: bool,
     /// The body fetch of this UID is never answered.
     stall_fetch: Option<u32>,
+    /// This UID leaves INBOX as its body fetch arrives, as if the user deleted it meanwhile.
+    vanish_on_fetch: Option<u32>,
     /// MOVEs are received but neither answered nor applied.
     hold_moves: bool,
     held_moves: Vec<u32>,
@@ -398,7 +400,14 @@ impl Session {
                         return Err(self.hold());
                     }
                     let found = {
-                        let state = self.lock();
+                        let mut state = self.lock();
+                        if state.vanish_on_fetch == Some(uid) {
+                            state
+                                .folders
+                                .get_mut("INBOX")
+                                .unwrap()
+                                .retain(|m| m.uid != uid);
+                        }
                         state
                             .inbox()
                             .iter()
@@ -1028,6 +1037,88 @@ fn an_email_larger_than_listed_is_refused_then_moved_to_failed_on_reconnecting()
 }
 
 #[test]
+fn an_email_of_exactly_the_limit_is_accepted_and_one_byte_more_refused() {
+    let exact = email("exact", 100);
+    let over = email("above", 101);
+    let limit = exact.len();
+    assert_eq!(over.len(), limit + 1);
+    // Listed by its true size, and listed as 1 byte so only the fetched body tells.
+    for underreport in [false, true] {
+        let peer = Peer::start(
+            "IMAP4rev1 MOVE IDLE",
+            vec![
+                message(1, vec![], exact.clone()),
+                message(2, vec![], over.clone()),
+            ],
+        );
+        peer.state().underreport_sizes = underreport;
+        let home = Home::new(&peer, &format!("max_message_bytes = {limit}\n"));
+        let server = home.spawn();
+        peer.wait_for("both placements", |s| {
+            s.folder(ACCEPTED).len() == 1 && s.folder(FAILED).len() == 1 && s.idling == 1
+        });
+        server.stop();
+        {
+            let state = peer.state();
+            assert_eq!(state.folder(ACCEPTED)[0].raw, exact, "{underreport}");
+            assert_eq!(state.folder(FAILED)[0].raw, over, "{underreport}");
+            let fetched = state
+                .commands
+                .iter()
+                .any(|c| c == "UID FETCH 2 (UID BODY.PEEK[])");
+            assert_eq!(fetched, underreport, "{:?}", state.commands);
+        }
+        let (store, source) = home.store(&peer);
+        let intakes = store.intakes(&source).unwrap();
+        assert_eq!(intakes.len(), 1);
+        assert_eq!(intakes[0].raw, exact);
+        let failures = store.failures(&source).unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(
+            failures[0].refusal,
+            Refusal::TooLarge {
+                size: over.len() as u64,
+                limit: limit as u64
+            }
+        );
+    }
+}
+
+#[test]
+fn an_email_gone_before_its_fetch_is_skipped_while_the_next_is_accepted() {
+    let gone = email("gone", 10);
+    let next = email("next", 10);
+    let peer = Peer::start(
+        "IMAP4rev1 MOVE IDLE",
+        vec![message(1, vec![], gone), message(2, vec![], next.clone())],
+    );
+    peer.state().vanish_on_fetch = Some(1);
+    let home = Home::new(&peer, "");
+    let server = home.spawn();
+    peer.wait_for("the next email accepted", |s| {
+        s.folder(ACCEPTED).len() == 1 && s.idling == 1
+    });
+    let log = server.stop();
+    assert!(log.contains("refused to fetch the email"), "{log}");
+    {
+        let state = peer.state();
+        assert_eq!(state.logins, 1);
+        assert_eq!(state.folder(ACCEPTED)[0].raw, next);
+        assert!(state.folder(FAILED).is_empty());
+        assert!(
+            !state.commands.iter().any(|c| c.starts_with("UID MOVE 1 ")),
+            "{:?}",
+            state.commands
+        );
+    }
+    let (store, source) = home.store(&peer);
+    let intakes = store.intakes(&source).unwrap();
+    assert_eq!(intakes.len(), 1);
+    assert_eq!(intakes[0].delivery.uid.get(), 2);
+    assert!(store.failures(&source).unwrap().is_empty());
+}
+
+#[test]
 fn an_oversized_literal_of_another_email_refuses_nothing() {
     // A huge BODY[] of another UID.
     refuses_nothing(b"* 99 FETCH (UID 999 BODY[] {100000000}\r\n".to_vec());
@@ -1649,5 +1740,40 @@ fn startup_refuses_a_shared_password_file_or_state_directory() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let log = String::from_utf8(out.stderr).unwrap();
     assert!(log.contains("it must be yours, mode 700"), "{log}");
+    assert_eq!(peer.state().logins, 0);
+    fs::set_permissions(home.path("state"), fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Symlinks to private targets are refused as given, and nothing is created behind them.
+    let refused = |swap: &str, target: &str, expected: &str| {
+        fs::rename(home.path(swap), home.path(target)).unwrap();
+        std::os::unix::fs::symlink(home.path(target), home.path(swap)).unwrap();
+        let out = wait(home.spawn().0.take().unwrap());
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let log = String::from_utf8(out.stderr).unwrap();
+        assert!(log.contains(expected), "{log}");
+        assert!(!log.contains(PASSWORD));
+        fs::remove_file(home.path(swap)).unwrap();
+        fs::rename(home.path(target), home.path(swap)).unwrap();
+    };
+    refused(
+        "password",
+        "real-password",
+        "`password_file` must be a regular file owned by the service's user",
+    );
+    let entries = || {
+        let mut names: Vec<_> = fs::read_dir(home.path("state"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = entries();
+    refused(
+        "state",
+        "real-state",
+        "it must be yours, mode 700): permission denied",
+    );
+    assert_eq!(entries(), before);
     assert_eq!(peer.state().logins, 0);
 }

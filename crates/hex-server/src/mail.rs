@@ -39,8 +39,18 @@ pub(crate) fn watch(mailbox: &ImapMailbox<'_>, accept: &AcceptMail<'_>, stop: &S
         if !stop.sleep(reconnect) {
             return;
         }
-        reconnect = (reconnect * 2).min(RECONNECT_MAX);
+        reconnect = next_reconnect(reconnect);
     }
+}
+
+/// The wait before the reconnect after one that waited `delay`.
+fn next_reconnect(delay: Duration) -> Duration {
+    (delay * 2).min(RECONNECT_MAX)
+}
+
+/// The deferral of a delivery that failed again after `previous`, or for the first time.
+fn next_deferral(previous: Option<Duration>) -> Duration {
+    previous.map_or(DEFER_FIRST, |delay| (delay * 2).min(DEFER_MAX))
 }
 
 /// Accepts mail until the session ends, returning why unless that is already logged.
@@ -80,9 +90,7 @@ fn serve(
                     return None;
                 }
                 Err(failed) => {
-                    let delay = deferred
-                        .get(&delivery)
-                        .map_or(DEFER_FIRST, |d| (d.delay * 2).min(DEFER_MAX));
+                    let delay = next_deferral(deferred.get(&delivery).map(|d| d.delay));
                     deferred.insert(
                         delivery,
                         Deferral {
@@ -130,5 +138,33 @@ fn report(delivery: MailDelivery, recorded: Recorded) {
         Recorded::Failed { run, refusal } => {
             diagnose!("hex-server: {delivery} refused, failed run {run}: {refusal}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secs(delays: impl Iterator<Item = Duration>) -> Vec<u64> {
+        delays.map(|d| d.as_secs()).collect()
+    }
+
+    #[test]
+    fn reconnects_wait_1_second_doubling_up_to_5_minutes() {
+        let delays = std::iter::successors(Some(RECONNECT_FIRST), |d| Some(next_reconnect(*d)));
+        assert_eq!(
+            secs(delays.take(12)),
+            [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300, 300]
+        );
+    }
+
+    #[test]
+    fn deferrals_wait_1_minute_doubling_up_to_an_hour() {
+        let delays =
+            std::iter::successors(Some(next_deferral(None)), |d| Some(next_deferral(Some(*d))));
+        assert_eq!(
+            secs(delays.take(9)),
+            [60, 120, 240, 480, 960, 1920, 3600, 3600, 3600]
+        );
     }
 }

@@ -157,6 +157,45 @@ fn only_a_private_directory_holds_the_store() {
 }
 
 #[test]
+fn the_store_needs_a_real_directory_and_follows_no_symlink() {
+    let dir = private_dir();
+    let open = |path: &std::path::Path| SqliteIntakeStore::open(path).err().unwrap().to_string();
+    let denied = "cannot use the state directory (it must be yours, mode 700): permission denied";
+
+    // A private regular file is no directory.
+    let file = dir.path().join("file");
+    fs::write(&file, b"kept").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(open(&file), denied);
+    assert_eq!(fs::read(&file).unwrap(), b"kept");
+
+    // A symlink to a private directory is refused as given.
+    let real = dir.path().join("real");
+    fs::create_dir(&real).unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert_eq!(open(&link), denied);
+    assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+
+    // The store file a symlink to a private file elsewhere: the target stays untouched.
+    let target = real.join("elsewhere");
+    fs::write(&target, b"").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    let state = dir.path().join("state");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink(&target, state.join(FILE)).unwrap();
+    assert_eq!(
+        open(&state),
+        "cannot use the state directory (it must be yours, mode 700): cannot open"
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"");
+    assert_eq!(fs::read_dir(&state).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&real).unwrap().count(), 1);
+}
+
+#[test]
 fn another_schema_version_is_refused_unchanged() {
     let dir = private_dir();
     let path = dir.path().join(FILE);
