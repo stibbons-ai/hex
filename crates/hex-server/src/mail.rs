@@ -90,14 +90,7 @@ fn serve(
                     return None;
                 }
                 Err(failed) => {
-                    let delay = next_deferral(deferred.get(&delivery).map(|d| d.delay));
-                    deferred.insert(
-                        delivery,
-                        Deferral {
-                            until: Instant::now() + delay,
-                            delay,
-                        },
-                    );
+                    let delay = defer(deferred, delivery, Instant::now());
                     match failed {
                         AcceptFailed::Mail(MailError::Stopped)
                         | AcceptFailed::Unmoved {
@@ -121,6 +114,23 @@ fn serve(
             return Some(e);
         }
     }
+}
+
+/// Defers `delivery`, failed at `now`, and returns for how long.
+fn defer(
+    deferred: &mut HashMap<MailDelivery, Deferral>,
+    delivery: MailDelivery,
+    now: Instant,
+) -> Duration {
+    let delay = next_deferral(deferred.get(&delivery).map(|d| d.delay));
+    deferred.insert(
+        delivery,
+        Deferral {
+            until: now + delay,
+            delay,
+        },
+    );
+    delay
 }
 
 fn report(delivery: MailDelivery, recorded: Recorded) {
@@ -166,5 +176,21 @@ mod tests {
             secs(delays.take(9)),
             [60, 120, 240, 480, 960, 1920, 3600, 3600, 3600]
         );
+    }
+
+    #[test]
+    fn a_delivery_failing_again_is_deferred_twice_as_long() {
+        use hex_domain::{Uid, UidValidity};
+        let delivery = MailDelivery {
+            validity: UidValidity::new(7).unwrap(),
+            uid: Uid::new(1).unwrap(),
+        };
+        let mut deferred = HashMap::new();
+        let first = Instant::now();
+        assert_eq!(defer(&mut deferred, delivery, first), DEFER_FIRST);
+        assert_eq!(deferred[&delivery].until, first + DEFER_FIRST);
+        let second = first + Duration::from_secs(90);
+        assert_eq!(defer(&mut deferred, delivery, second), DEFER_FIRST * 2);
+        assert_eq!(deferred[&delivery].until, second + DEFER_FIRST * 2);
     }
 }

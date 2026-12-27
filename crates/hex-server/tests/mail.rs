@@ -1282,18 +1282,23 @@ fn refused_credentials_are_logged_redacted_and_retried_ever_later() {
     let home = Home::new(&peer, "");
     fs::write(home.path("password"), format!("{WRONG}\n")).unwrap();
     let server = home.spawn();
-    peer.wait_for("three logins", |s| s.login_times.len() >= 3);
+    peer.wait_for("four logins", |s| s.login_times.len() >= 4);
     let log = server.stop();
     let times = peer.state().login_times.clone();
-    // The delays are at least 1 s, then 2 s.
+    // The delays are at least 1 s, then 2 s, then 4 s.
     assert!(times[1] - times[0] >= Duration::from_secs(1), "{times:?}");
     assert!(times[2] - times[1] >= Duration::from_secs(2), "{times:?}");
+    assert!(times[3] - times[2] >= Duration::from_secs(4), "{times:?}");
     assert!(
         log.contains("mailbox: the server refused the credentials; reconnecting in 1s"),
         "{log}"
     );
     assert!(
         log.contains("mailbox: the server refused the credentials; reconnecting in 2s"),
+        "{log}"
+    );
+    assert!(
+        log.contains("mailbox: the server refused the credentials; reconnecting in 4s"),
         "{log}"
     );
     assert!(!log.contains(WRONG), "{log}");
