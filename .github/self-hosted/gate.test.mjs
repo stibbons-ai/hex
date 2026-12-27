@@ -177,6 +177,10 @@ test("CLI publishes only approvals, fails refusals that replace hosted checks, s
   cli(prEvent({ pull: readerPr }), 1, /::error::self-hosted CI skipped/);
   cli(prEvent({ pull: readerPr, env: macOnly }), 1, /::error::self-hosted CI skipped/);
   cli(prEvent({ pull: readerPr, env: { SELF_HOSTED_LINUX_ENABLED: "false" } }), 0, /::notice::/);
+  const renovate = { login: "renovate[bot]", type: "Bot", id: 29139614 };
+  for (const sender of [renovate, daniel]) {
+    cli(prEvent({ pull: pr({ user: renovate }), sender }), 0, /::notice::.*Renovate runs hosted/);
+  }
   // Forks keep every hosted check: refusal is only a notice.
   cli(prEvent({ pull: pr({ head: { sha: HEAD, repo: fork } }) }), 0, /::notice::/);
   cli(prEvent({ pull: pr({ user: reader, head: { sha: HEAD, repo: fork } }) }), 0, /::notice::/);
@@ -319,7 +323,8 @@ test("workflows agree on the switches, the replaced events and the build and sta
   const hosted = (v) =>
     "    if: >-\n" +
     `      vars.${v} != 'true' || github.event_name == 'pull_request' &&\n` +
-    "      (github.event.pull_request.head.repo.full_name != github.repository || github.base_ref != 'main')\n";
+    "      (github.event.pull_request.head.repo.full_name != github.repository || github.base_ref != 'main' ||\n" +
+    "       github.event.pull_request.user.login == 'renovate[bot]')\n";
   for (const [id, v, check] of [
     ["check-linux", SWITCHES[0], "check (ubuntu-latest)"],
     ["check-macos", SWITCHES[1], "check (macos-latest)"],
@@ -327,10 +332,11 @@ test("workflows agree on the switches, the replaced events and the build and sta
   ]) {
     const body = job("hex-sync.yml", id);
     assert.ok(body?.includes(hosted(v)), `${id} if: guard changed`);
+    assert.match(body, /^    needs: licences$/m);
     // Required check names (repository ruleset).
     if (check) assert.ok(body.startsWith(`    name: ${check}\n`), `${id} name changed`);
   }
-  // accounts and licences run hosted unconditionally and are required checks under stable names:
+  // accounts depends only on the unconditional, required licences gate:
   // a skipped job (if:, or needs: on a job the switch skips) reports success, continue-on-error
   // hides failures, and a rename leaves the ruleset waiting.
   const accounts = job("hex-sync.yml", "accounts");
@@ -340,6 +346,16 @@ test("workflows agree on the switches, the replaced events and the build and sta
   const licences = job("hex-sync.yml", "licences");
   assert.ok(licences, "licences missing");
   assert.doesNotMatch(licences, /^    name:/m, "licences renamed");
+  const policy = "bash .github/dependencies/check.sh";
+  const base = "          BASE: ${{ github.event.pull_request.base.sha }}\n";
+  assert.ok(licences.includes(`      - run: ${policy}\n        env:\n${base}          HEAD_SHA: \${{ github.sha }}\n`));
+  const gate = job("self-hosted.yml", "gate");
+  assert.ok(gate.includes("        if: steps.decide.outputs.run == 'true'\n        env:\n" + base +
+    "          HEAD_SHA: ${{ steps.decide.outputs.sha }}\n        run: |\n"));
+  assert.ok(gate.includes('          if [[ -n "$BASE" ]]; then\n' +
+    '            GIT_TERMINAL_PROMPT=0 git fetch --no-tags --unshallow https://github.com/stibbons-ai/hex.git "$BASE" "$HEAD_SHA"\n' +
+    '            BASE=$(git merge-base "$BASE" "$HEAD_SHA")\n          fi\n' +
+    `          ${policy}\n`));
   for (const [id, body, runs] of [
     ["accounts", accounts, [
       "cargo build --locked -p hex-cli",
@@ -347,7 +363,8 @@ test("workflows agree on the switches, the replaced events and the build and sta
     ]],
     ["licences", licences, ["node --test tools/licences/gate.test.mjs", "node tools/licences/gate.mjs"]],
   ]) {
-    assert.doesNotMatch(body, /^    needs:/m, `${id} gained needs:`);
+    if (id === "accounts") assert.match(body, /^    needs: licences$/m);
+    else assert.doesNotMatch(body, /^    needs:/m, `${id} gained needs:`);
     // Job- and step-level conditions and softened failures.
     assert.doesNotMatch(body, /^ +(?:- )?(?:if|continue-on-error):/m, `${id} gained if: or continue-on-error:`);
     // Exact step lines, so a comment, an extra argument or a dropped flag fails.
