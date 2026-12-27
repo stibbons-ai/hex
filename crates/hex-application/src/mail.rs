@@ -95,6 +95,12 @@ impl fmt::Display for MailError {
                 )
             }
             Self::TooLarge { size } => write!(f, "the email has {size} bytes"),
+            Self::InvalidSize { during } => {
+                write!(
+                    f,
+                    "cannot {during}: the server reported an invalid email size"
+                )
+            }
             Self::Stopped => f.write_str("stopped"),
         }
     }
@@ -653,6 +659,39 @@ mod tests {
         let mut inbox = FakeInbox::default();
         assert_eq!(accept(&store, &mut inbox, 5, 5).unwrap(), recorded);
         assert_eq!(inbox.calls, [Call::Move(delivery(5), Placement::Accepted)]);
+        assert_eq!(store.outcomes.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_body_of_another_size_than_listed_or_an_invalid_size_records_and_moves_nothing() {
+        let store = FakeStore::default();
+        let mut inbox = FakeInbox::default();
+        // The body of UID 5 has 5 bytes: listed as empty, shorter or longer, it is not taken.
+        for listed in [0, 4, 6] {
+            let failed = accept(&store, &mut inbox, 5, listed).unwrap_err();
+            assert!(
+                matches!(
+                    failed,
+                    AcceptFailed::Mail(MailError::InvalidSize {
+                        during: "fetch the email"
+                    })
+                ) && !failed.ends_session(),
+                "{failed:?}"
+            );
+        }
+        // Beyond any size a mailbox reports: never fetched, never refused as too large.
+        let invalid = accept(&store, &mut inbox, 6, 9_223_372_036_854_775_808).unwrap_err();
+        assert_eq!(
+            invalid.to_string(),
+            "cannot list INBOX: the server reported an invalid email size"
+        );
+        assert!(store.outcomes.borrow().is_empty());
+        assert_eq!(
+            inbox.calls,
+            (0..3).map(|_| Call::Fetch(delivery(5))).collect::<Vec<_>>()
+        );
+        // The same session then accepts mail listed by its true size.
+        assert!(accept(&store, &mut inbox, 5, 5).is_ok());
         assert_eq!(store.outcomes.borrow().len(), 1);
     }
 }

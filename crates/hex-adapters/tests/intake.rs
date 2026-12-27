@@ -196,6 +196,51 @@ fn the_store_needs_a_real_directory_and_follows_no_symlink() {
 }
 
 #[test]
+fn a_directory_above_the_state_that_others_may_change_holds_no_store() {
+    let dir = private_dir();
+    let shared = dir.path().join("shared");
+    let state = shared.join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    // Writable by others, who could rename `state` and put their own in its place.
+    for mode in [0o777, 0o775] {
+        fs::set_permissions(&shared, fs::Permissions::from_mode(mode)).unwrap();
+        let err = SqliteIntakeStore::open(&state).err().unwrap();
+        assert!(
+            err.to_string()
+                .starts_with("cannot use the state directory (every directory above it"),
+            "{mode:o}: {err}"
+        );
+        assert!(!state.join(FILE).exists());
+    }
+    // Sticky, as /tmp is: others may add entries but not rename or remove this one.
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+    drop(SqliteIntakeStore::open(&state).unwrap());
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+    drop(SqliteIntakeStore::open(&state).unwrap());
+}
+
+#[test]
+fn private_state_reopens_through_a_system_alias_or_a_relative_path() {
+    // On macOS /tmp is a symlink to /private/tmp; the store's own directory is still real.
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let source = MailSource::new("hex", "imap.example.com", 993);
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    store
+        .accept(&source, &accepted(delivery(1, 1)), b"raw")
+        .unwrap();
+    drop(store);
+    let cwd = std::env::current_dir().unwrap();
+    let up = "../".repeat(cwd.components().count() - 1);
+    let real = fs::canonicalize(dir.path()).unwrap();
+    let relative = std::path::Path::new(&up).join(real.strip_prefix("/").unwrap());
+    assert!(relative.is_relative());
+    let store = SqliteIntakeStore::open(&relative).unwrap();
+    assert_eq!(store.intakes(&source).unwrap()[0].raw, b"raw");
+}
+
+#[test]
 fn another_schema_version_is_refused_unchanged() {
     let dir = private_dir();
     let path = dir.path().join(FILE);
