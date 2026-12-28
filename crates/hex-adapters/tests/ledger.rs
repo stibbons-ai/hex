@@ -529,28 +529,27 @@ fn one_process_at_a_time_and_unknown_schemas_are_refused() {
     drop(held);
     start(&SqliteLedger::open(&state.path).unwrap(), "alpha");
 
-    // A newer build's file is refused as unsupported, not as damaged, and left as it was.
-    state
-        .raw()
-        .execute_batch("PRAGMA user_version = 3")
-        .unwrap();
-    let before = fs::read(&state.path).unwrap();
-    let e = SqliteLedger::open(&state.path).err().unwrap();
-    assert!(
-        matches!(
-            e,
-            LedgerError::UnsupportedSchema {
-                found: 3,
-                expected: 2
-            }
-        ),
-        "{e:?}"
-    );
-    assert_eq!(
-        e.to_string(),
-        "stored schema version 3 is not supported (this build reads 2)"
-    );
-    assert_eq!(fs::read(&state.path).unwrap(), before);
+    // Old and future schema versions are both refused unchanged.
+    for version in [1, 3] {
+        state
+            .raw()
+            .pragma_update(None, "user_version", version)
+            .unwrap();
+        let before = fs::read(&state.path).unwrap();
+        let e = SqliteLedger::open(&state.path).err().unwrap();
+        assert!(
+            matches!(
+                e,
+                LedgerError::UnsupportedSchema { found, expected: 2 } if found == version
+            ),
+            "{e:?}"
+        );
+        assert_eq!(
+            e.to_string(),
+            format!("stored schema version {version} is not supported (this build reads 2)")
+        );
+        assert_eq!(fs::read(&state.path).unwrap(), before);
+    }
     let raw = state.raw();
     let operations: i64 = raw
         .query_row("SELECT count(*) FROM operations", [], |row| row.get(0))

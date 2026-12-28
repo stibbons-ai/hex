@@ -231,10 +231,15 @@ which IMAP folder names use to encode other characters). The server must offer I
 implicit TLS with a certificate the system trusts (or one from `ca_file`), and the `MOVE`
 extension; without `MOVE` nothing is moved and the service keeps reporting why.
 
-- **Accepted**: each email's exact bytes and its pending Intake are committed together to
+- **Accepted**: an email's exact bytes and its pending Intake are committed together to
   `<state>/intake.sqlite` before the email is moved to `hex/accepted`, logged as `accepted:
   Intake intake_… pending (run run_…)`: the Intake ID names the work, the Run ID its first
-  attempt. An email is never marked read and its flags are kept: it is fetched with
+  attempt. The Intake ID comes from the normalized, case-sensitive Message-ID or, if that
+  header is missing or unusable, from Date, From, Subject and the exact message body.
+  A repeat keeps the first Intake, Run ID and bytes. Its delivery is recorded and moved to
+  `hex/accepted`, logged as `repeat delivery for Intake intake_…`. Reusing a usable Message-ID
+  counts as a repeat even when the content differs. An email is never marked read and its flags
+  are kept: it is fetched with
   `BODY.PEEK[]` and moved with IMAP `MOVE`, never copied and deleted. A complete, nonempty
   fetched body within the limit is kept byte for byte even if it is shorter or longer than
   listed ([#87](https://github.com/stibbons-ai/hex/issues/87#issuecomment-8144158668)).
@@ -243,10 +248,10 @@ extension; without `MOVE` nothing is moved and the service keeps reporting why.
   If a fetch announces that the requested body exceeds the limit, hex records the refusal
   without downloading the body and moves the email after reconnecting. In both cases the
   failure is recorded before the move to `hex/failed` and logged as `INBOX <uidvalidity>/<uid>
-  refused, failed run run_…`. An oversized reply that is not certainly that email's body
-  only ends the connection.
-- **Left in INBOX**: a failed delivery attempt (for example a timeout, a full disk, a refused
-  move, or an empty body listed as nonempty) is logged as `stays in INBOX, eligible again
+  refused, failed run run_…`. Oversized mail has no Intake identity. An oversized reply that
+  is not certainly that email's body only ends the connection.
+- **Left in INBOX**: a failed delivery attempt (for example a fetch timeout, a full disk, a
+  refused move, or an empty body listed as nonempty) is logged as `stays in INBOX, eligible again
   after …`. For a delivery without a recorded outcome, a listed size from 2^63 to 2^64 - 1
   bytes is logged as an invalid size and no fetch is attempted. A fetch announcing a body
   above IMAP's largest size, 2^63 - 1 bytes, ends the session as a protocol error, not a
@@ -267,12 +272,15 @@ extension; without `MOVE` nothing is moved and the service keeps reporting why.
   must average 16 KiB/s: each 16 KiB received extends its deadline by a
   second, up to `timeout_secs` plus `max_message_bytes` at 16 KiB/s (about
   27 minutes for 25 MiB with the defaults). A slower link cannot accept the largest emails.
-- After a service crash, an email whose bytes were committed but which was not yet moved
-  is moved on the next start without a second Intake. That holds while the email keeps
-  its UIDVALIDITY and UID on the server and the `[mailbox]` `user`, `host` and `port` stay
-  exactly as written: a delivery is recorded under them literally, so changing any of them,
-  even the letter case of `host`, makes the email a new delivery with a second Intake. The
-  same email delivered twice is two deliveries; recognizing repeats is not done yet.
+- **Uncertain MOVE**: a lost connection while moving a recorded delivery is logged as
+  `MOVE outcome is uncertain`. The next session scans INBOX; only a delivery still listed
+  there is eligible for retry, after the same delay or a restart. An already recorded delivery
+  is only moved, not fetched or accepted again. Accepted mail put back in INBOX under new
+  delivery coordinates is fetched to identify it, then moved without another Intake.
+- This build reads only its own Intake store version. An `intake.sqlite` of version 1 or 2
+  is refused unchanged. Stop hex and remove `intake.sqlite` and `documents.sqlite` together.
+  This discards the stored mail and Documents. The emails themselves are still in
+  `hex/accepted`; move them back to INBOX to accept them again.
 - INBOX size: each scan lists all of INBOX in one search and one size listing, each bounded
   (1 MiB per line, 16 MiB per reply). An INBOX of very many emails, roughly a hundred thousand,
   exceeds them: every scan then fails with `cannot list INBOX: unexpected server response` and
@@ -292,7 +300,7 @@ extension; without `MOVE` nothing is moved and the service keeps reporting why.
 After acceptance, a separate worker reads each pending Intake, including those left pending at
 restart. It stores eligible PDFs and raster images in `<state>/documents.sqlite` under stable
 Document IDs. A replay keeps the same IDs and original storage time, and never restores
-expired bytes. Existing accepted mail is left pending when the Intake store is upgraded.
+expired bytes.
 
 - Eligibility uses the declared media type, not the contents. A generic binary part named
   `*.pdf` counts as a PDF. PDFs are never decoration. Images below 10 KiB decoded or referenced
@@ -318,8 +326,9 @@ expired bytes. Existing accepted mail is left pending when the Intake store is u
   removes older bytes irreversibly at the next cleanup; metadata and deduplication history stay.
   Corrupt records with invalid SQLite storage types or negative storage times can keep their bytes
   past the retention period.
-  Expired input must be supplied again; hex does not refetch it. Raw accepted mail in
-  `intake.sqlite` (including attachments), the Outbox and the Archive are not covered.
+  Expired input must arrive as a new email with its own Message-ID. Hex does not refetch it.
+  Raw accepted mail in `intake.sqlite` (including attachments), the Outbox and the Archive
+  are not covered.
 - A v1 Document store is upgraded in place. It reuses cleared space rather than shrinking;
   an older build refuses the upgraded store. Allow about twice the current size of
   `documents.sqlite` in free disk space for the first start after the upgrade, plus some headroom.
@@ -402,6 +411,10 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
   files at startup, a missing or changed UIDVALIDITY, and a
   kill while the peer holds the `MOVE`: the email's bytes and Intake are read back through the
   intake store, and the restart moves it without fetching it again or adding a second Intake.
+  It also drops the connection before and after the MOVE takes effect, observes rescanning
+  without restarting, then restarts to verify that only the outstanding MOVE is retried.
+  Repeat deliveries with and without a Message-ID keep the first Intake, including accepted
+  mail returned to a recreated INBOX with a new UIDVALIDITY.
   A file size limit on the service makes the store fail to write one large email: it stays in
   INBOX with the store's diagnostic while other mail is accepted and status answers, and a
   restart without the limit accepts it.

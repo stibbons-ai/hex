@@ -82,7 +82,7 @@ fn serve(
                     report(delivery, recorded);
                 }
                 // Refused while fetching, which spent the session: move it on the next one.
-                Err(AcceptFailed::Unmoved {
+                Err(AcceptFailed::MoveUnconfirmed {
                     recorded,
                     cause: cause @ MailError::TooLarge { .. },
                 }) => {
@@ -94,15 +94,22 @@ fn serve(
                     let delay = defer(deferred, delivery, Instant::now());
                     match failed {
                         AcceptFailed::Mail(MailError::Stopped)
-                        | AcceptFailed::Unmoved {
+                        | AcceptFailed::MoveUnconfirmed {
                             cause: MailError::Stopped,
                             ..
                         } => return Some(MailError::Stopped),
                         failed => {
-                            diagnose!(
-                                "hex-server: {delivery} stays in INBOX, eligible again after \
-                                 {delay:?} or a restart: {failed}"
-                            );
+                            if failed.move_uncertain() {
+                                diagnose!(
+                                    "hex-server: {delivery}: {failed}; if still in INBOX, \
+                                     eligible again after {delay:?} or a restart"
+                                );
+                            } else {
+                                diagnose!(
+                                    "hex-server: {delivery} stays in INBOX, eligible again after \
+                                     {delay:?} or a restart: {failed}"
+                                );
+                            }
                             if failed.ends_session() {
                                 return None;
                             }
@@ -138,8 +145,16 @@ fn report(delivery: MailDelivery, recorded: Recorded) {
     match recorded {
         Recorded::Accepted {
             intake,
+            repeat: true,
+            ..
+        } => {
+            diagnose!("hex-server: {delivery} repeat delivery for Intake {intake}");
+        }
+        Recorded::Accepted {
+            intake,
             run,
             category,
+            repeat: false,
         } => {
             diagnose!(
                 "hex-server: {delivery} accepted: Intake {intake} pending (run {run}), \

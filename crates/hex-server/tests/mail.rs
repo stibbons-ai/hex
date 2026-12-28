@@ -98,6 +98,8 @@ struct State {
     held_moves: Vec<u32>,
     /// This many MOVEs are refused with `NO`.
     refuse_moves: usize,
+    /// Disconnect once during a MOVE, before or after it takes effect.
+    drop_move: Option<DropMove>,
     /// The UIDVALIDITY `SELECT` reports.
     validity: u32,
     /// `SELECT` reports no UIDVALIDITY.
@@ -106,7 +108,7 @@ struct State {
     revalidate_on_fetch: Option<u32>,
     /// `RFC822.SIZE` reports 1 byte for the email of this UID.
     underreport: Option<u32>,
-    /// Replies name `SEARCH`, `FETCH` and their items in lower case.
+    /// Replies name `SEARCH`, `FETCH` and their items and UIDVALIDITY in lower case.
     lowercase: bool,
     /// The body fetch of each UID here sends these bytes instead of the email's.
     bodies: HashMap<u32, Vec<u8>>,
@@ -128,6 +130,12 @@ struct State {
     trickled: bool,
     /// The body fetch of this UID announces the whole email, then closes after half of it.
     cut_fetch: Option<u32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DropMove {
+    Before,
+    After,
 }
 
 impl State {
@@ -365,7 +373,12 @@ impl Session {
                     let validity = if state.omit_validity {
                         String::new()
                     } else {
-                        format!("* OK [UIDVALIDITY {}] UIDs valid\r\n", state.validity)
+                        let code = if state.lowercase {
+                            "uidvalidity"
+                        } else {
+                            "UIDVALIDITY"
+                        };
+                        format!("* OK [{code} {}] UIDs valid\r\n", state.validity)
                     };
                     format!(
                         "* {exists} EXISTS\r\n* FLAGS (\\Seen \\Flagged)\r\n\
@@ -484,7 +497,7 @@ impl Session {
                         Some(validity) => {
                             self.changed(|state| state.validity = validity);
                             format!(
-                                ")\r\n* OK [UIDVALIDITY {validity}] INBOX recreated\r\n\
+                                ")\r\n* OK [UidValidity {validity}] INBOX recreated\r\n\
                                  {tag} OK done\r\n"
                             )
                         }
@@ -499,6 +512,10 @@ impl Session {
                         return Err(self.hold());
                     }
                     let mut state = self.lock();
+                    let disconnect = state.drop_move.take();
+                    if disconnect == Some(DropMove::Before) {
+                        return Err(End::Closed);
+                    }
                     if state.refuse_moves > 0 {
                         state.refuse_moves -= 1;
                         drop(state);
@@ -519,6 +536,9 @@ impl Session {
                         });
                         drop(state);
                         self.shared.1.notify_all();
+                        if disconnect == Some(DropMove::After) {
+                            return Err(End::Closed);
+                        }
                         format!(
                             "* {} EXPUNGE\r\n{}{tag} OK moved\r\n",
                             i + 1,
@@ -763,7 +783,7 @@ fn seed_intake(
     at: OccurredAt,
     raw: &[u8],
 ) -> (IntakeId, RunId) {
-    let intake = IntakeId::generate();
+    let intake = IntakeId::derive(raw);
     let run = RunId::generate();
     let accepted = IntakeAccepted {
         id: EventId::generate(),
@@ -1097,13 +1117,14 @@ fn extraction_survives_restart_without_blocking_mail_and_wakes_on_new_acceptance
     wait_for_log(&log_path, |log| log.contains(&recovered));
     peer.wait_for("IDLE after restart", |s| s.idling == 1);
     peer.state().hold_moves = true;
-    let fresh = peer.deliver(good.clone(), vec![]);
+    let fresh_raw = [&b"Message-ID: <fresh@example.test>\r\n"[..], &good].concat();
+    let fresh = peer.deliver(fresh_raw.clone(), vec![]);
     peer.wait_for("the new delivery's held MOVE", |s| s.held_moves == [fresh]);
     // The acceptance wake must reach extraction without waiting for MOVE.
     wait_for_log(&log_path, |log| {
         log.matches("extracted 1 Document(s):").count() == 2
     });
-    assert_eq!(peer.state().inbox(), [message(fresh, vec![], good.clone())]);
+    assert_eq!(peer.state().inbox(), [message(fresh, vec![], fresh_raw.clone())]);
     restarted.stop();
 
     let first_log = fs::read_to_string(&first_log_path).unwrap();
@@ -1129,9 +1150,9 @@ fn extraction_survives_restart_without_blocking_mail_and_wakes_on_new_acceptance
         assert_eq!(log.matches(&failure).count(), 1, "{log}");
     }
     let store = SqliteDocumentStore::open(&state_dir).unwrap();
-    for mail in &after[2..] {
+    for (mail, raw) in after[2..].iter().zip([good, fresh_raw]) {
         assert_eq!(mail.state, IntakeState::Extracted);
-        assert_eq!(mail.raw, good);
+        assert_eq!(mail.raw, raw);
         let document_id = DocumentId::derive(mail.id, PartPosition::new(3));
         let stored = store.get(document_id).unwrap().unwrap();
         assert_eq!(stored.document.kind, DocumentType::Pdf);
@@ -1158,13 +1179,15 @@ fn extraction_survives_restart_without_blocking_mail_and_wakes_on_new_acceptance
 fn startup_expires_queued_and_failed_documents_without_refetching_mail() {
     const NAME: &str = "private-retention-name.pdf";
     const PDF: &[u8] = b"%PDF-1.7 private-retention-content";
-    let raw = [
-        b"Content-Type: application/pdf\r\nContent-Disposition: attachment; filename=".as_slice(),
-        NAME.as_bytes(),
-        b"\r\n\r\n",
-        PDF,
-    ]
-    .concat();
+    let mail = |state| {
+        format!(
+            "Message-ID: <{state}@example.test>\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename={NAME}\r\n\r\n"
+        )
+        .bytes()
+        .chain(PDF.iter().copied())
+        .collect::<Vec<_>>()
+    };
+    let raw = mail("queued");
     let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(1, vec![], raw.clone())]);
     let home = Home::new(&peer, "");
     let config = home.path("hex.toml");
@@ -1182,8 +1205,9 @@ fn startup_expires_queued_and_failed_documents_without_refetching_mail() {
         bytes: PDF.into(),
     };
     let [(queued, queued_doc), (failed, failed_doc), (_, young_doc)] =
-        [(1, old), (2, old), (3, young)].map(|(uid, at)| {
-            let (intake, run) = seed_intake(&intakes, &source, uid, at, &raw);
+        [(1, old, raw.as_slice()), (2, old, &mail("failed")), (3, young, &mail("young"))]
+            .map(|(uid, at, raw)| {
+            let (intake, run) = seed_intake(&intakes, &source, uid, at, raw);
             match uid {
                 2 => intakes
                     .record_failed(intake, run, IntakeFailure::UnreadableEmail)
@@ -1252,7 +1276,7 @@ fn a_failed_cleanup_is_logged_safely_and_does_not_stop_extraction() {
     let (intakes, source) = home.store(&peer);
     let (queued, _) = seed_intake(&intakes, &source, 1, SystemClock.now(), &raw);
     drop(intakes);
-    let due = DocumentId::derive(IntakeId::generate(), PartPosition::new(0));
+    let due = DocumentId::derive(IntakeId::derive(b"due document"), PartPosition::new(0));
     let document = Document {
         kind: DocumentType::Pdf,
         name: Some(NAME.into()),
@@ -2168,6 +2192,225 @@ fn killed_at_the_move_the_email_is_already_durable_and_a_restart_only_moves_it()
     let intakes = store.intakes(&source).unwrap();
     assert_eq!(intakes.len(), 1, "a second Intake for the same delivery");
     assert_eq!((intakes[0].id, intakes[0].run), (intake, run));
+}
+
+#[test]
+fn disconnect_before_move_reconciles_then_only_moves_the_outstanding_delivery() {
+    reconcile_move(DropMove::Before);
+}
+
+#[test]
+fn disconnect_after_move_reconciles_without_a_second_move() {
+    reconcile_move(DropMove::After);
+}
+
+fn reconcile_move(disconnect: DropMove) {
+    let raw = email("uncertain", 5);
+    let other = email("unrelated", 5);
+    let peer = Peer::start(
+        "IMAP4rev1 MOVE IDLE",
+        vec![
+            message(1, vec!["\\Seen", "\\Flagged"], raw.clone()),
+            message(2, vec![], other),
+        ],
+    );
+    peer.state().drop_move = Some(disconnect);
+    let home = Home::new(&peer, "");
+    let server = home.spawn();
+    // Other mail advances on the live service's next session; only UID 1's MOVE is uncertain.
+    peer.wait_for("a live rescan after the lost reply", |s| {
+        s.logins >= 2 && s.idling == 1 && s.folder(ACCEPTED).iter().any(|m| m.flags.is_empty())
+    });
+    let log = server.stop();
+    let moves = |s: &State| {
+        s.commands
+            .iter()
+            .filter(|c| c.starts_with("UID MOVE 1 "))
+            .count()
+    };
+    let fetches = |s: &State| {
+        s.commands
+            .iter()
+            .filter(|c| *c == "UID FETCH 1 (UID BODY.PEEK[])")
+            .count()
+    };
+    {
+        let state = peer.state();
+        assert_eq!(moves(&state), 1);
+        assert_eq!(fetches(&state), 1);
+        if disconnect == DropMove::Before {
+            assert_eq!(
+                state.inbox(),
+                [message(1, vec!["\\Seen", "\\Flagged"], raw.clone())]
+            );
+        } else {
+            assert!(state.inbox().is_empty());
+        }
+    }
+    let initial = {
+        let (store, source) = home.store(&peer);
+        store.intakes(&source).unwrap()
+    };
+    assert_eq!(initial.len(), 2);
+    assert_eq!(initial[0].raw, raw);
+    let uncertain = format!(
+        "INBOX {VALIDITY}/1: Intake {} is recorded, but MOVE outcome is uncertain: \
+                             cannot move the email: closed by the server; if still in INBOX, \
+                             eligible again after 60s or a restart",
+        initial[0].id
+    );
+    assert!(log.contains(&uncertain), "{log}");
+    assert!(
+        !log.contains(&format!("INBOX {VALIDITY}/1 stays in INBOX")),
+        "{log}"
+    );
+    println!(
+        "{}",
+        log.lines().find(|line| line.contains(&uncertain)).unwrap()
+    );
+
+    // Restart skips the deferral. It must not issue even a no-op MOVE for an absent delivery.
+    let server = home.spawn();
+    peer.wait_for("a rescan after restart", |s| {
+        s.logins >= 3 && s.inbox().is_empty() && s.idling == 1
+    });
+    server.stop();
+    {
+        let state = peer.state();
+        assert_eq!(fetches(&state), 1);
+        assert_eq!(
+            moves(&state),
+            if disconnect == DropMove::Before { 2 } else { 1 }
+        );
+        assert_eq!(state.folder(ACCEPTED).len(), 2);
+        let moved = state
+            .folder(ACCEPTED)
+            .iter()
+            .find(|m| m.raw == raw)
+            .unwrap();
+        assert_eq!(moved.flags, ["\\Seen", "\\Flagged"]);
+        assert!(state.folder(FAILED).is_empty());
+        assert!(state.violations.is_empty(), "{:?}", state.violations);
+    }
+    let (store, source) = home.store(&peer);
+    assert_eq!(store.intakes(&source).unwrap(), initial);
+}
+
+#[test]
+fn repeat_deliveries_with_and_without_message_id_only_move_to_accepted() {
+    let by_id = b"Message-ID: <same-id@example.test>\r\nContent-Type: application/pdf\r\n\r\n%PDF-original".to_vec();
+    let fallback =
+        format!("From: supplier@example.test\r\nSubject: no ID\r\n\r\n{SECRET}").into_bytes();
+    let with_trace = |raw: &[u8]| [&b"Received: elsewhere\r\n"[..], raw].concat();
+    let repeats = [with_trace(&email("same-id", 1)), with_trace(&fallback)];
+    let peer = Peer::start(
+        "IMAP4rev1 MOVE IDLE",
+        vec![
+            message(1, vec![], by_id.clone()),
+            message(2, vec!["\\Seen"], fallback.clone()),
+            message(3, vec!["\\Flagged"], repeats[0].clone()),
+            message(4, vec!["\\Seen"], repeats[1].clone()),
+            message(5, vec![], fallback.clone()),
+        ],
+    );
+    let home = Home::new(&peer, "");
+    let log_path = home.path("repeat-first.log");
+    let server = Running(Some(home.command().stderr(fs::File::create(&log_path).unwrap()).spawn().unwrap()));
+    peer.wait_for("all five deliveries in accepted", |s| {
+        s.inbox().is_empty() && s.folder(ACCEPTED).len() == 5 && s.idling == 1
+    });
+    wait_for_log(&log_path, |log| {
+        log.contains("extracted 1 Document(s):") && log.contains(" failed (run ")
+    });
+    server.stop();
+    let log = fs::read_to_string(&log_path).unwrap();
+    assert_eq!(log.matches("extracted 1 Document(s):").count(), 1, "{log}");
+    let initial = {
+        let (store, source) = home.store(&peer);
+        store.intakes(&source).unwrap()
+    };
+    assert_eq!(initial.len(), 2);
+    assert_eq!(initial[0].raw, by_id);
+    assert_eq!(initial[0].state, IntakeState::Extracted);
+    let id = DocumentId::derive(initial[0].id, PartPosition::new(1));
+    let documents = SqliteDocumentStore::open(&home.path("state")).unwrap();
+    let original = documents.get(id).unwrap().unwrap();
+    assert_eq!(original.document.bytes.as_ref(), b"%PDF-original");
+    drop(documents);
+    assert_eq!(initial[1].raw, fallback);
+    for (uid, intake) in [(3, initial[0].id), (4, initial[1].id), (5, initial[1].id)] {
+        let line = format!("INBOX {VALIDITY}/{uid} repeat delivery for Intake {intake}");
+        println!(
+            "{}",
+            log.lines()
+                .find(|entry| entry.contains(&line))
+                .unwrap_or_else(|| panic!("{log}"))
+        );
+    }
+    assert_eq!(log.matches("pending (run").count(), 2, "{log}");
+
+    const NEW: u32 = 4_000_000_001;
+    {
+        let mut state = peer.state();
+        assert_eq!(state.folder(ACCEPTED)[2].raw, repeats[0]);
+        assert_eq!(state.folder(ACCEPTED)[2].flags, ["\\Flagged"]);
+        assert_eq!(state.folder(ACCEPTED)[3].raw, repeats[1]);
+        assert_eq!(state.folder(ACCEPTED)[3].flags, ["\\Seen"]);
+        // Move two accepted messages back to a recreated INBOX, reusing their original UIDs.
+        let mut returned = state
+            .folders
+            .get_mut(ACCEPTED)
+            .unwrap()
+            .drain(..2)
+            .collect::<Vec<_>>();
+        for (uid, email) in (1..).zip(&mut returned) {
+            email.uid = uid;
+        }
+        state.validity = NEW;
+        state.folders.insert("INBOX".to_owned(), returned);
+    }
+    let server = home.spawn();
+    peer.wait_for("both returned emails moved again", |s| {
+        s.inbox().is_empty() && s.folder(ACCEPTED).len() == 5 && s.idling == 1
+    });
+    let log = server.stop();
+    assert!(!log.contains("extracted "), "{log}");
+    let documents = SqliteDocumentStore::open(&home.path("state")).unwrap();
+    let stored = documents.get(id).unwrap().unwrap();
+    assert_eq!(stored.stored_at, original.stored_at);
+    assert_eq!(stored.document.bytes, original.document.bytes);
+    for (uid, intake) in [(1, initial[0].id), (2, initial[1].id)] {
+        assert!(
+            log.contains(&format!(
+                "INBOX {NEW}/{uid} repeat delivery for Intake {intake}"
+            )),
+            "{log}"
+        );
+    }
+    assert!(!log.contains("pending (run"), "{log}");
+    {
+        let state = peer.state();
+        for uid in [1, 2] {
+            for command in [
+                format!("UID FETCH {uid} (UID BODY.PEEK[])"),
+                format!("UID MOVE {uid} \"{ACCEPTED}\""),
+            ] {
+                assert_eq!(
+                    state.commands.iter().filter(|c| **c == command).count(),
+                    2,
+                    "{:?}",
+                    state.commands
+                );
+            }
+        }
+        assert_eq!(state.folder(ACCEPTED)[3].raw, by_id);
+        assert_eq!(state.folder(ACCEPTED)[4].raw, fallback);
+        assert_eq!(state.folder(ACCEPTED)[4].flags, ["\\Seen"]);
+        assert!(state.folder(FAILED).is_empty());
+        assert!(state.violations.is_empty(), "{:?}", state.violations);
+    }
+    let (store, source) = home.store(&peer);
+    assert_eq!(store.intakes(&source).unwrap(), initial);
 }
 
 #[test]

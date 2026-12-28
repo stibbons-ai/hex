@@ -89,7 +89,7 @@ fn all_synthetic_intakes_store_the_expected_documents_in_order() {
         let raw = fixture(file);
         let mail = IntakeAccepted {
             id: EventId::generate(),
-            intake: IntakeId::generate(),
+            intake: IntakeId::derive(b"\r\nmime fixture"),
             run: RunId::generate(),
             category: Category::Er,
             at: OccurredAt::from_unix_millis(1),
@@ -680,7 +680,7 @@ fn assert_stored(raw: &[u8], expected: &[(u32, &[u8])]) {
     let source = MailSource::new("hex", "example.test", 993);
     let mail = IntakeAccepted {
         id: EventId::generate(),
-        intake: IntakeId::generate(),
+        intake: IntakeId::derive(b"\r\nmime fixture"),
         run: RunId::generate(),
         category: Category::Er,
         at: OccurredAt::from_unix_millis(1),
@@ -772,7 +772,7 @@ fn assert_unreadable_without_storing(raw: &[u8]) {
     let reader = MimeEmail::default();
     let mail = IntakeAccepted {
         id: EventId::generate(),
-        intake: IntakeId::generate(),
+        intake: IntakeId::derive(b"\r\nmime fixture"),
         run: RunId::generate(),
         category: Category::Er,
         at: OccurredAt::from_unix_millis(1),

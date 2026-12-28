@@ -1,11 +1,11 @@
 //! Accepting mail durably before moving it out of INBOX.
 //!
-//! A delivery leaves INBOX only after its outcome is committed: its exact raw bytes and pending
-//! Intake work ([`Placement::Accepted`]), or a definitive refusal with its Run ID
-//! ([`Placement::Failed`]). A crash, or a failed move, after that commit leaves the delivery in
-//! INBOX with its outcome recorded; the next attempt finds the record and only moves it, so
-//! the same delivery never gets a second Intake. Every other failure, including a failed
-//! commit, leaves the delivery in INBOX untouched for a later attempt.
+//! A delivery leaves INBOX only after its outcome is committed: exact raw bytes and pending
+//! Intake work for a new Intake, a link to the existing Intake for a repeat
+//! ([`Placement::Accepted`]), or a definitive refusal with its Run ID
+//! ([`Placement::Failed`]). A crash or lost response after that commit can leave a MOVE
+//! unconfirmed. If the delivery is still listed in INBOX, the next attempt finds the record
+//! and only moves it. A failure before commit leaves the delivery untouched.
 
 use std::error::Error;
 use std::fmt;
@@ -133,11 +133,12 @@ pub trait InboxSession {
 /// A delivery's recorded outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Recorded {
-    /// Acceptance stored the raw email and created `intake` with its first `run`.
+    /// The delivery belongs to the stored Intake `intake`, whose current attempt is `run`.
     Accepted {
         intake: IntakeId,
         run: RunId,
         category: Category,
+        repeat: bool,
     },
     /// Refused for good; `run` names the failure.
     Failed { run: RunId, refusal: Refusal },
@@ -161,8 +162,8 @@ pub trait IntakeStore {
         delivery: MailDelivery,
     ) -> Result<Option<Recorded>, LedgerError>;
 
-    /// Atomically: unless the delivery already has an outcome, stores `raw` and the pending
-    /// Intake and appends `accepted`. Returns the delivery's outcome, new or earlier.
+    /// Atomically returns the delivery's recorded outcome, records a repeat against its
+    /// existing Intake, or stores `raw` with a new pending Intake and appends `accepted`.
     fn accept(
         &self,
         source: &MailSource,
@@ -179,7 +180,7 @@ pub trait IntakeStore {
     ) -> Result<Recorded, LedgerError>;
 }
 
-/// Why a delivery stayed in INBOX.
+/// Why accepting and moving a delivery did not complete.
 #[derive(Debug)]
 pub enum AcceptFailed {
     /// Nothing was recorded: the mailbox failed first.
@@ -192,10 +193,9 @@ pub enum AcceptFailed {
         store: LedgerError,
         cause: MailError,
     },
-    /// The outcome is recorded, but not moved: the move failed, or, with
-    /// [`MailError::TooLarge`], the session could not be used for it. The next attempt only
-    /// moves it.
-    Unmoved {
+    /// The outcome is recorded, but movement was refused, unconfirmed, or not attempted
+    /// because [`MailError::TooLarge`] spent the session.
+    MoveUnconfirmed {
         recorded: Recorded,
         cause: MailError,
     },
@@ -208,10 +208,21 @@ impl From<LedgerError> for AcceptFailed {
 }
 
 impl AcceptFailed {
+    /// Whether a lost connection means the MOVE may already have taken effect.
+    pub fn move_uncertain(&self) -> bool {
+        matches!(
+            self,
+            Self::MoveUnconfirmed {
+                cause: MailError::Connection { .. },
+                ..
+            }
+        )
+    }
+
     /// Whether the session can no longer be used.
     pub fn ends_session(&self) -> bool {
         match self {
-            Self::Mail(e) | Self::Unmoved { cause: e, .. } => e.ends_session(),
+            Self::Mail(e) | Self::MoveUnconfirmed { cause: e, .. } => e.ends_session(),
             Self::Store(_) => false,
             Self::Spent { .. } => true,
         }
@@ -224,14 +235,18 @@ impl fmt::Display for AcceptFailed {
             Self::Mail(e) => e.fmt(f),
             Self::Store(e) => e.fmt(f),
             Self::Spent { store, cause } => write!(f, "{store} (session spent: {cause})"),
-            Self::Unmoved {
-                recorded: Recorded::Accepted { intake, .. },
-                cause,
-            } => write!(f, "Intake {intake} is recorded, but not moved: {cause}"),
-            Self::Unmoved {
-                recorded: Recorded::Failed { run, .. },
-                cause,
-            } => write!(f, "failed run {run} is recorded, but not moved: {cause}"),
+            Self::MoveUnconfirmed { recorded, cause } => {
+                match recorded {
+                    Recorded::Accepted { intake, .. } => write!(f, "Intake {intake}")?,
+                    Recorded::Failed { run, .. } => write!(f, "failed run {run}")?,
+                }
+                let movement = if self.move_uncertain() {
+                    "MOVE outcome is uncertain"
+                } else {
+                    "not moved"
+                };
+                write!(f, " is recorded, but {movement}: {cause}")
+            }
         }
     }
 }
@@ -290,7 +305,7 @@ impl<'a> AcceptMail<'a> {
                 Ok(raw) => {
                     let accepted = IntakeAccepted {
                         id: EventId::generate(),
-                        intake: IntakeId::generate(),
+                        intake: IntakeId::derive(&raw),
                         run: RunId::generate(),
                         delivery,
                         category: self.category,
@@ -301,7 +316,7 @@ impl<'a> AcceptMail<'a> {
                 Err(MailError::TooLarge { size }) => {
                     let cause = MailError::TooLarge { size };
                     return Err(match self.refuse(delivery, size) {
-                        Ok(recorded) => AcceptFailed::Unmoved { recorded, cause },
+                        Ok(recorded) => AcceptFailed::MoveUnconfirmed { recorded, cause },
                         Err(store) => AcceptFailed::Spent { store, cause },
                     });
                 }
@@ -310,7 +325,7 @@ impl<'a> AcceptMail<'a> {
         };
         inbox
             .move_to(delivery, recorded.placement())
-            .map_err(|cause| AcceptFailed::Unmoved { recorded, cause })?;
+            .map_err(|cause| AcceptFailed::MoveUnconfirmed { recorded, cause })?;
         Ok(recorded)
     }
 
@@ -458,6 +473,7 @@ mod tests {
                 intake: accepted.intake,
                 run: accepted.run,
                 category: accepted.category,
+                repeat: false,
             };
             self.write(accepted.delivery, new, raw)
         }
@@ -578,7 +594,7 @@ mod tests {
         // attempt, as the session is spent.
         let failed = accept(&store, &mut inbox, 150, 10).unwrap_err();
         assert!(failed.ends_session());
-        let AcceptFailed::Unmoved {
+        let AcceptFailed::MoveUnconfirmed {
             recorded: fetched,
             cause: MailError::TooLarge { size: 150 },
         } = failed
@@ -661,7 +677,7 @@ mod tests {
         };
         let failed = accept(&store, &mut refused, 5, 5).unwrap_err();
         assert!(!failed.ends_session());
-        let AcceptFailed::Unmoved { recorded, .. } = failed else {
+        let AcceptFailed::MoveUnconfirmed { recorded, .. } = failed else {
             panic!("{failed:?}");
         };
 

@@ -258,6 +258,97 @@ fn operation_identity_is_a_fixed_vector_of_its_canonical_name() {
     assert!(OperationName::parse(&"a".repeat(32)).is_ok());
 }
 
+// Independently computed with Bun node:crypto SHA-1 over namespace || name, then UUID bits.
+const MESSAGE_ID: &str = "intake_68d3a565-bc53-513a-9ad7-2be876b73168";
+const FALLBACK: &str = "intake_97d9b99b-ae03-5798-a38e-635b6568fa72";
+const RAW_FALLBACK: &[u8] = b"Date: D\nFrom: F\nSubject: One\nSubject: Two\n\nBody\r\n";
+
+#[test]
+fn intake_identity_normalizes_message_id_without_folding_case_or_using_other_content() {
+    for raw in [
+        &b"Message-ID: <AbC@example.test>\r\n\r\nbody"[..],
+        b"mESSAGE-id \t: \r\n\t<AbC@example.test>\t \n\nother body",
+        b"Message-ID: AbC@example.test",
+    ] {
+        let id = IntakeId::derive(raw);
+        assert_eq!(id.to_string(), MESSAGE_ID);
+        assert_eq!(IntakeId::from_bytes(id.to_bytes()), Ok(id));
+        assert_eq!(MESSAGE_ID.parse(), Ok(id));
+    }
+    assert_ne!(
+        IntakeId::derive(b"Message-ID: <abc@example.test>").to_string(),
+        MESSAGE_ID
+    );
+    assert_eq!(
+        IntakeId::from_bytes(RUN.parse::<RunId>().unwrap().to_bytes()),
+        Err(IdError::WrongVersion { expected: 5 })
+    );
+}
+
+#[test]
+fn absent_or_unusable_message_id_uses_the_stable_fallback() {
+    assert_eq!(IntakeId::derive(RAW_FALLBACK).to_string(), FALLBACK);
+    for header in [
+        &b"Message-ID: \t\n"[..],
+        b"Message-ID: <a@b>\nMessage-ID: <a@b>\n",
+        b"Message-ID: <a@b> (comment)\n",
+        b"Message-ID: <a@b(c)>\n",
+        b"Message-ID: <<a@b>>\n",
+        b"Message-ID: <a @b>\n",
+        b"Message-ID: <a@\xff>\n",
+        b"Message-ID: <a@\x7f>\n",
+        b"Message-ID: <ab>\n",
+        b"Message-ID: <@b>\n",
+        b"Message-ID: <a@b@>\n",
+        b"Message-ID <a@b>\n",
+    ] {
+        let raw = [header, RAW_FALLBACK].concat();
+        assert_eq!(IntakeId::derive(&raw).to_string(), FALLBACK, "{header:?}");
+    }
+    assert_eq!(
+        IntakeId::derive(b"Message-ID: a@b@c"),
+        IntakeId::derive(b"Message-ID: <a@b@c>")
+    );
+    assert_ne!(
+        IntakeId::derive(b"Message-ID: a@b@c"),
+        IntakeId::derive(b"")
+    );
+}
+
+#[test]
+fn fallback_ignores_trace_headers_and_line_endings_but_not_selected_fields_or_body() {
+    assert_eq!(
+        IntakeId::derive(
+            b"Received: trace\r\ndATE: \r\n D \r\nDelivered-To: x\r\nFrom:\tF\r\n\
+              Subject: One\r\nX-Filter: pass\r\nSubject:\r\n\tTwo\r\n\r\nBody\r\n"
+        )
+        .to_string(),
+        FALLBACK
+    );
+    for raw in [
+        &b"Date: E\nFrom: F\nSubject: One\nSubject: Two\n\nBody\r\n"[..],
+        b"Date: D\nFrom: G\nSubject: One\nSubject: Two\n\nBody\r\n",
+        b"Date: D\nFrom: F\nSubject: Two\nSubject: One\n\nBody\r\n",
+        b"Date: D\nFrom: F\nSubject: One\nSubject: Two\n\nBody\n",
+        b"Date: D\nFrom: F\nSubject: One\nSubject: Two\n\n",
+    ] {
+        assert_ne!(IntakeId::derive(raw).to_string(), FALLBACK);
+    }
+    assert_ne!(IntakeId::derive(b"Subject:\n"), IntakeId::derive(b""));
+    assert_eq!(
+        IntakeId::derive(b"Subject: one two"),
+        IntakeId::derive(b"Subject: one\r\n two\n\n")
+    );
+    assert_ne!(
+        IntakeId::derive(b"Subject: one\r"),
+        IntakeId::derive(b"Subject: one\r\n")
+    );
+    assert_ne!(
+        IntakeId::derive(b"\nMessage-ID: <AbC@example.test>").to_string(),
+        MESSAGE_ID
+    );
+}
+
 #[test]
 fn document_identity_uses_the_intake_bytes_and_big_endian_position() {
     let intake = "intake_01890a5d-ac96-774b-bcce-b302099a8057"

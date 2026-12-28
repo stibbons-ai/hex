@@ -303,7 +303,7 @@ impl<'a> ImapMailbox<'a> {
         session.validity = selected
             .untagged
             .iter()
-            .find_map(|line| response_code(line, b"* OK [UIDVALIDITY "))
+            .find_map(|line| uid_validity(line))
             .and_then(UidValidity::new);
         if session.validity.is_none() {
             return Err(connection("select INBOX", ConnectionCause::Protocol));
@@ -352,9 +352,13 @@ fn quoted(text: &str) -> String {
     out
 }
 
-/// The number in a response code such as `* OK [UIDVALIDITY 42] …`.
-fn response_code(line: &[u8], prefix: &[u8]) -> Option<u32> {
-    let rest = line.strip_prefix(prefix)?;
+/// The number in `* OK [UIDVALIDITY 42] …`.
+fn uid_validity(line: &[u8]) -> Option<u32> {
+    const PREFIX: &[u8] = b"* OK [UIDVALIDITY ";
+    let (prefix, rest) = line.split_at_checked(PREFIX.len())?;
+    if !prefix.eq_ignore_ascii_case(PREFIX) {
+        return None;
+    }
     let end = rest.iter().position(|&b| b == b']')?;
     std::str::from_utf8(&rest[..end]).ok()?.parse().ok()
 }
@@ -702,7 +706,7 @@ impl ImapSession<'_> {
     /// Notes an untagged line, whenever the server sends it: a growth of INBOX, or a new
     /// UIDVALIDITY, which voids the selected UIDs and so ends the session.
     fn notice(&mut self, line: &[u8], during: &'static str) -> Result<(), MailError> {
-        if let Some(validity) = response_code(line, b"* OK [UIDVALIDITY ")
+        if let Some(validity) = uid_validity(line)
             && self.validity.is_some_and(|v| v.get() != validity)
         {
             self.conn.broken = true;
@@ -1506,10 +1510,7 @@ mod tests {
     fn quoted_strings_escape_quotes_and_backslashes() {
         assert_eq!(quoted(r#"a"b\c"#), r#""a\"b\\c""#);
         assert_eq!(
-            response_code(
-                b"* OK [UIDVALIDITY 3857529045] UIDs valid",
-                b"* OK [UIDVALIDITY "
-            ),
+            uid_validity(b"* ok [UidValidity 3857529045] UIDs valid"),
             Some(3_857_529_045)
         );
     }

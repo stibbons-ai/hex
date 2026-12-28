@@ -85,12 +85,10 @@ pub(crate) fn storage(during: &'static str) -> impl FnOnce(rusqlite::Error) -> L
 type SchemaUpgrade = fn(&Connection) -> Result<(), LedgerError>;
 
 /// Opens or creates the SQLite file at `path` and holds its exclusive lock for the connection's
-/// lifetime. Creates `schema` in a version-zero file with no schema entries, then applies
-/// `upgrade_v1` if supplied. The upgrade also runs on version-one files. Both creation and
-/// upgrade run inside the exclusive transaction. Refuses version-zero files with schema
-/// entries and versions other than those handled above or the expected `version`. Refusal
-/// writes no database or WAL bytes, though SQLite can roll back an interrupted rollback
-/// journal transaction while opening the file.
+/// lifetime. Creates `schema` only in a zero-byte version-zero file and applies `upgrade_v1`,
+/// if supplied, after creation or on a version-one file. Both run in the exclusive transaction.
+/// Otherwise accepts only the expected `version`. Refusal writes no database or WAL bytes,
+/// though SQLite can roll back an interrupted rollback-journal transaction while opening.
 pub(crate) fn open_exclusive(
     path: &Path,
     schema: &str,
@@ -133,11 +131,14 @@ pub(crate) fn open_exclusive(
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(storage("read the schema version"))?;
     if found == 0 {
-        if tx
-            .query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema)", [], |row| {
-                row.get::<_, bool>(0)
-            })
-            .map_err(storage("check for an empty schema"))?
+        // An empty schema can still have a database header; check after journal recovery.
+        if std::fs::metadata(path)
+            .map_err(|_| LedgerError::Storage {
+                during: "inspect the state file",
+                cause: StorageCause::Io,
+            })?
+            .len()
+            != 0
         {
             return Err(LedgerError::UnsupportedSchema {
                 found,

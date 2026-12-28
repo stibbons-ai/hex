@@ -152,7 +152,7 @@ impl Clock for Time {
 #[test]
 fn document_read_errors_expose_expiry_guidance_and_typed_sources() {
     let expired = DocumentExpired {
-        document: DocumentId::derive(IntakeId::generate(), PartPosition::new(0)),
+        document: DocumentId::derive(IntakeId::derive(b"expired document"), PartPosition::new(0)),
         stored_at: OccurredAt::from_unix_millis(42),
     };
     let error = DocumentReadError::Expired(expired);
@@ -206,7 +206,7 @@ fn expiry_subtracts_retention_without_expiring_epoch_documents_early() {
 
 #[test]
 fn writing_only_some_documents_leaves_the_intake_pending_and_replay_finishes_it() {
-    let id = IntakeId::generate();
+    let id = IntakeId::derive(b"\r\nextraction fixture");
     let intake = Intake::new();
     let store = Store::default();
     let reader = Reader(Ok(&[(2, b"first"), (4, b"second")]));
@@ -246,7 +246,7 @@ fn intake_errors_leave_the_original_work_pending_for_replay() {
         IntakeFault::Extracted,
         IntakeFault::Failed,
     ] {
-        let id = IntakeId::generate();
+        let id = IntakeId::derive(b"\r\nextraction fixture");
         let intake = Intake::new();
         intake.fault.set(Some(fault));
         let store = Store::default();
@@ -314,7 +314,7 @@ fn unreadable_and_empty_intakes_record_distinct_failures_once_under_the_current_
         (Err(UnreadableEmail), IntakeFailure::UnreadableEmail),
         (Ok(&[][..]), IntakeFailure::NoDocuments),
     ] {
-        let id = IntakeId::generate();
+        let id = IntakeId::derive(b"\r\nextraction fixture");
         let intake = Intake::new();
         let store = Store::default();
         let reader = Reader(parts);

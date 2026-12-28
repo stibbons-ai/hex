@@ -244,7 +244,7 @@ mod tests {
         let source = MailSource::new("hex", "example.test", 993);
         let accepted = IntakeAccepted {
             id: EventId::generate(),
-            intake: IntakeId::generate(),
+            intake: IntakeId::derive(b"\r\nserver extraction fixture"),
             run: RunId::generate(),
             delivery: MailDelivery {
                 validity: UidValidity::new(1).unwrap(),
@@ -300,8 +300,8 @@ mod tests {
     #[test]
     fn timed_retry_survives_failed_scan_corrupt_row_and_repeated_intake_error() {
         let dir = state();
-        let bad = IntakeId::generate();
-        let healthy = IntakeId::generate();
+        let bad = IntakeId::derive(b"\r\nbad");
+        let healthy = IntakeId::derive(b"\r\nhealthy");
         let attempt = RunId::generate();
         let (wake, woken) = sync_channel(1);
         let (done, completed) = channel();
@@ -357,7 +357,7 @@ mod tests {
     fn new_arrivals_do_not_extend_the_pass_or_starve_retries() {
         let dir = state();
         let stop = Stop::new();
-        let ids = [(); 4].map(|()| IntakeId::generate());
+        let ids = [b"\r\n1", b"\r\n2", b"\r\n3", b"\r\n4"].map(|raw| IntakeId::derive(raw));
         let attempt = RunId::generate();
         let newest = Cell::new(2);
         let attempts = std::cell::RefCell::new(Vec::new());
@@ -406,7 +406,7 @@ mod tests {
     fn retry_timeout_counts_time_spent_in_the_pass() {
         let dir = state();
         let stop = Stop::new();
-        let id = IntakeId::generate();
+        let id = IntakeId::derive(b"\r\nserver extraction fixture");
         let retry = Duration::from_secs(1);
         let (_wake, woken) = sync_channel(1);
         let (_held, hold) = channel::<()>();
@@ -486,7 +486,7 @@ mod tests {
         let dir = state();
         let unavailable = dir.path().join(hex_adapters::documents::FILE);
         fs::create_dir(&unavailable).unwrap();
-        let intake = IntakeId::generate();
+        let intake = IntakeId::derive(b"\r\nserver extraction fixture");
         let stderr = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
         let mut child = Running(
             Command::new(std::env::current_exe().unwrap())
@@ -549,7 +549,7 @@ mod tests {
     }
 
     fn seed_pdf(state: &Path, at: OccurredAt) -> DocumentId {
-        let id = DocumentId::derive(IntakeId::generate(), PartPosition::new(0));
+        let id = DocumentId::derive(IntakeId::derive(b"seeded PDF"), PartPosition::new(0));
         let store = SqliteDocumentStore::open(state).unwrap();
         store
             .put(
@@ -686,7 +686,7 @@ mod tests {
         let dir = state();
         let stop = Stop::new();
         let clock = MovingClock(Cell::new(if rewind { 172_800_000 } else { 172_800_001 }));
-        let pending = IntakeId::generate();
+        let pending = IntakeId::derive(PDF);
         let attempt = RunId::generate();
         let fresh = DocumentId::derive(pending, PartPosition::new(0));
         let at = OccurredAt::from_unix_millis(86_400_001);
@@ -765,7 +765,7 @@ mod tests {
                 assert_eq!(after, 0);
                 assert!(!stepped.replace(true));
                 stop.trigger();
-                Ok(Some((1, Ok(IntakeId::generate()))))
+                Ok(Some((1, Ok(IntakeId::derive(b"\r\nserver extraction fixture")))))
             },
             load: |_| panic!("started an Intake after Stop"),
             finish: |_, _| unreachable!(),
@@ -786,7 +786,7 @@ mod tests {
     #[test]
     fn stop_during_one_intake_does_not_start_the_next() {
         let dir = state();
-        let first = IntakeId::generate();
+        let first = IntakeId::derive(b"\r\nserver extraction fixture");
         let attempt = RunId::generate();
         let (wake, woken) = sync_channel(1);
         let (done, completed) = channel();

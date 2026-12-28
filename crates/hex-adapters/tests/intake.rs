@@ -25,10 +25,10 @@ fn delivery(validity: u32, uid: u32) -> MailDelivery {
     }
 }
 
-fn accepted(delivery: MailDelivery) -> IntakeAccepted {
+fn accepted(delivery: MailDelivery, raw: &[u8]) -> IntakeAccepted {
     IntakeAccepted {
         id: EventId::generate(),
-        intake: IntakeId::generate(),
+        intake: IntakeId::derive(raw),
         run: RunId::generate(),
         delivery,
         category: Category::Er,
@@ -52,7 +52,7 @@ fn each_delivery_keeps_its_first_outcome_across_reopening() {
     let source = MailSource::new("hex", "imap.example.com", 993);
     let other = MailSource::new("hex", "imap.example.org", 993);
     let raw = b"From: a\r\n\r\nbody \x00\xff".to_vec();
-    let first = accepted(delivery(1, 1));
+    let first = accepted(delivery(1, 1), &raw);
     let failure = refused(delivery(1, 2));
     {
         let store = SqliteIntakeStore::open(dir.path()).unwrap();
@@ -60,12 +60,13 @@ fn each_delivery_keeps_its_first_outcome_across_reopening() {
             intake: first.intake,
             run: first.run,
             category: Category::Er,
+            repeat: false,
         };
         assert_eq!(store.accept(&source, &first, &raw).unwrap(), want);
         // Repeating the delivery, as after a crash before its move, keeps the first outcome.
         assert_eq!(
             store
-                .accept(&source, &accepted(delivery(1, 1)), b"other")
+                .accept(&source, &accepted(delivery(1, 1), b"other"), b"other")
                 .unwrap(),
             want
         );
@@ -81,24 +82,12 @@ fn each_delivery_keeps_its_first_outcome_across_reopening() {
         assert_eq!(store.refuse(&source, &failure).unwrap(), refusal);
         assert_eq!(
             store
-                .accept(&source, &accepted(delivery(1, 2)), &raw)
+                .accept(&source, &accepted(delivery(1, 2), &raw), &raw)
                 .unwrap(),
             refusal
         );
 
-        // Another UIDVALIDITY or another account is another delivery.
-        assert_ne!(
-            store
-                .accept(&source, &accepted(delivery(2, 1)), &raw)
-                .unwrap(),
-            want
-        );
         assert_eq!(store.recorded(&other, delivery(1, 1)).unwrap(), None);
-        assert!(
-            store
-                .accept(&other, &accepted(delivery(1, 1)), &raw)
-                .is_ok()
-        );
 
         // One process at a time.
         assert!(matches!(
@@ -113,11 +102,12 @@ fn each_delivery_keeps_its_first_outcome_across_reopening() {
         Some(Recorded::Accepted {
             intake: first.intake,
             run: first.run,
-            category: Category::Er
+            category: Category::Er,
+            repeat: false,
         })
     );
     let intakes = store.intakes(&source).unwrap();
-    assert_eq!(intakes.len(), 2);
+    assert_eq!(intakes.len(), 1);
     assert_eq!(
         intakes[0],
         StoredIntake {
@@ -142,6 +132,83 @@ fn each_delivery_keeps_its_first_outcome_across_reopening() {
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+}
+
+#[test]
+fn repeats_under_new_uid_validity_or_source_keep_the_original_intake_and_run() {
+    let dir = private_dir();
+    let source = MailSource::new("hex", "imap.example.com", 993);
+    let alternate = MailSource::new("hex", "IMAP.example.com", 993);
+    let raw = b"Message-ID: <repeat@example.test>\r\n\r\nfirst";
+    let repeat = b"Message-ID: repeat@example.test\r\n\r\ndifferent";
+    let first = accepted(delivery(1, 1), raw);
+    let deliveries = [
+        (&source, delivery(1, 2)),
+        (&source, delivery(2, 1)),
+        (&alternate, delivery(1, 1)),
+    ];
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    let original = store.accept(&source, &first, raw).unwrap();
+    for (account, key) in deliveries {
+        let outcome = store
+            .accept(account, &accepted(key, repeat), repeat)
+            .unwrap();
+        assert!(matches!(outcome, Recorded::Accepted { intake, run, .. }
+            if intake == first.intake && run == first.run));
+        assert_ne!(outcome, original, "a repeat is distinguishable");
+    }
+    drop(store);
+
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    for (account, key) in deliveries {
+        let outcome = store.recorded(account, key).unwrap().unwrap();
+        assert!(matches!(outcome, Recorded::Accepted { intake, run, .. }
+            if intake == first.intake && run == first.run));
+        assert_ne!(outcome, original);
+        assert_eq!(store.refuse(account, &refused(key)).unwrap(), outcome);
+    }
+    assert!(store.intakes(&alternate).unwrap().is_empty());
+    assert_eq!(
+        store.intakes(&source).unwrap(),
+        [StoredIntake {
+            id: first.intake,
+            run: first.run,
+            delivery: first.delivery,
+            category: first.category,
+            raw: raw.to_vec(),
+        }]
+    );
+}
+
+#[test]
+fn repeats_leave_terminal_extraction_outcomes_unchanged() {
+    let dir = private_dir();
+    let source = MailSource::new("hex", "imap.example.com", 993);
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    for (uid, raw, expected) in [
+        (1, b"\r\nextracted".as_slice(), IntakeState::Extracted),
+        (2, b"\r\nfailed".as_slice(), IntakeState::Failed(IntakeFailure::UnreadableEmail)),
+    ] {
+        let first = accepted(delivery(1, uid), raw);
+        store.accept(&source, &first, raw).unwrap();
+        match expected {
+            IntakeState::Extracted => store.record_extracted(first.intake, first.run).unwrap(),
+            IntakeState::Failed(cause) => store.record_failed(first.intake, first.run, cause).unwrap(),
+            IntakeState::Pending => unreachable!(),
+        }
+
+        let repeat = accepted(delivery(2, uid), raw);
+        let outcome = Recorded::Accepted {
+            intake: first.intake,
+            run: first.run,
+            category: first.category,
+            repeat: true,
+        };
+        assert_eq!(store.accept(&source, &repeat, raw).unwrap(), outcome);
+        assert_eq!(store.recorded(&source, repeat.delivery).unwrap(), Some(outcome));
+        assert_eq!(store.intakes(&source).unwrap()[(uid - 1) as usize].state, expected);
+    }
+    assert!(store.next_pending(0).unwrap().is_none());
 }
 
 #[test]
@@ -243,7 +310,7 @@ fn private_state_reopens_through_a_system_alias_or_a_relative_path() {
     let source = MailSource::new("hex", "imap.example.com", 993);
     let store = SqliteIntakeStore::open(dir.path()).unwrap();
     store
-        .accept(&source, &accepted(delivery(1, 1)), b"raw")
+        .accept(&source, &accepted(delivery(1, 1), b"raw"), b"raw")
         .unwrap();
     drop(store);
     let cwd = std::env::current_dir().unwrap();
@@ -256,49 +323,17 @@ fn private_state_reopens_through_a_system_alias_or_a_relative_path() {
 }
 
 #[test]
-fn v1_mail_and_history_survive_migration_and_only_the_current_pending_run_can_record() {
+fn only_the_current_pending_run_can_record() {
     let dir = private_dir();
     let path = dir.path().join(FILE);
     let source = MailSource::new("hex", "imap.example.com", 993);
-    let mail = accepted(delivery(1, 1));
-    let failure = refused(delivery(1, 2));
     let raw = b"From: a\r\n\r\nbody \x00\xff";
-    {
-        let v1 = rusqlite::Connection::open(&path).unwrap();
-        v1.execute_batch(include_str!("fixtures/intake-v1.sql"))
-            .unwrap();
-        v1.execute(
-            "INSERT INTO intakes VALUES (?1, ?2, 'pending', ?3, 1, 1, 'ER', ?4, 1)",
-            (
-                mail.intake.to_bytes(),
-                mail.run.to_bytes(),
-                source.as_str(),
-                raw.as_slice(),
-            ),
-        )
-        .unwrap();
-        v1.execute(
-            "INSERT INTO acceptance_failures VALUES (?1, ?2, 1, 2, 'too-large', 9, 8, 1)",
-            (failure.run.to_bytes(), source.as_str()),
-        )
-        .unwrap();
-        v1.execute(
-            "INSERT INTO intake_events VALUES (?1, 'accepted', ?2, ?3, 1)",
-            (
-                mail.id.to_bytes(),
-                mail.intake.to_bytes(),
-                mail.run.to_bytes(),
-            ),
-        )
-        .unwrap();
-        v1.execute(
-            "INSERT INTO intake_events VALUES (?1, 'refused', NULL, ?2, 1)",
-            (failure.id.to_bytes(), failure.run.to_bytes()),
-        )
-        .unwrap();
-    }
+    let mail = accepted(delivery(1, 1), raw);
+    let failure = refused(delivery(1, 2));
     {
         let store = SqliteIntakeStore::open(dir.path()).unwrap();
+        store.accept(&source, &mail, raw).unwrap();
+        store.refuse(&source, &failure).unwrap();
         let (position, row) = store.next_pending(0).unwrap().unwrap();
         assert_eq!(row.unwrap(), mail.intake);
         assert!(store.next_pending(position).unwrap().is_none());
@@ -345,7 +380,7 @@ fn v1_mail_and_history_survive_migration_and_only_the_current_pending_run_can_re
         IntakeState::Failed(IntakeFailure::UnreadableEmail)
     );
     drop(store);
-    // Events have no public read port yet; compare their exact old payloads in the v1 fixture.
+    // Extraction must not change the acceptance and refusal history.
     let db = rusqlite::Connection::open(&path).unwrap();
     let mut statement = db
         .prepare("SELECT id, kind, intake, run, occurred_at FROM intake_events ORDER BY rowid")
@@ -389,16 +424,16 @@ fn scanning_pending_intakes_advances_past_corruption_in_acceptance_order() {
     let dir = private_dir();
     let path = dir.path().join(FILE);
     let source = MailSource::new("hex", "imap.example.com", 993);
-    let healthy = accepted(delivery(1, 3));
-    let later = accepted(delivery(1, 2));
+    let healthy = accepted(delivery(1, 3), b"\r\nhealthy");
+    let later = accepted(delivery(1, 2), b"\r\nlater");
     let store = SqliteIntakeStore::open(dir.path()).unwrap();
     assert_eq!(store.last_pending().unwrap(), 0);
     drop(store);
     rusqlite::Connection::open(&path)
         .unwrap()
         .execute(
-            "INSERT INTO intakes (id, run, source, uid_validity, uid, category, raw, accepted_at)
-             VALUES (zeroblob(16), ?1, ?2, 1, 1, 'ER', X'00', 1)",
+            "INSERT INTO intakes (id, run, state, source, uid_validity, uid, category, raw, accepted_at)
+             VALUES (zeroblob(16), ?1, 'pending', ?2, 1, 1, 'ER', X'00', 1)",
             (RunId::generate().to_bytes(), source.as_str()),
         )
         .unwrap();
@@ -409,12 +444,12 @@ fn scanning_pending_intakes_advances_past_corruption_in_acceptance_order() {
     assert_eq!(error.to_string(), "stored intake id is invalid");
     assert_eq!(store.last_pending().unwrap(), position);
 
-    store.accept(&source, &healthy, b"raw").unwrap();
+    store.accept(&source, &healthy, b"\r\nhealthy").unwrap();
     let (first, row) = store.next_pending(position).unwrap().unwrap();
     assert_eq!(row.unwrap(), healthy.intake);
     assert_eq!(store.last_pending().unwrap(), first);
 
-    store.accept(&source, &later, b"raw").unwrap();
+    store.accept(&source, &later, b"\r\nlater").unwrap();
     let (last, row) = store.next_pending(first).unwrap().unwrap();
     assert_eq!(row.unwrap(), later.intake);
     assert_eq!(store.last_pending().unwrap(), last);
@@ -422,48 +457,6 @@ fn scanning_pending_intakes_advances_past_corruption_in_acceptance_order() {
 
     store.record_extracted(later.intake, later.run).unwrap();
     assert_eq!(store.last_pending().unwrap(), first);
-}
-
-#[test]
-fn a_late_migration_failure_leaves_the_populated_v1_file_unchanged() {
-    let dir = private_dir();
-    let path = dir.path().join(FILE);
-    let source = MailSource::new("hex", "imap.example.com", 993);
-    let mail = accepted(delivery(1, 1));
-    let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch(include_str!("fixtures/intake-v1.sql"))
-        .unwrap();
-    db.execute(
-        "INSERT INTO intakes VALUES (?1, ?2, 'pending', ?3, 1, 1, 'ER', X'00FF', 1)",
-        (mail.intake.to_bytes(), mail.run.to_bytes(), source.as_str()),
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO intake_events VALUES (?1, 'accepted', ?2, ?3, 1)",
-        (
-            mail.id.to_bytes(),
-            mail.intake.to_bytes(),
-            mail.run.to_bytes(),
-        ),
-    )
-    .unwrap();
-    db.execute_batch("CREATE INDEX pending_intakes ON intakes(uid)")
-        .unwrap();
-    drop(db);
-
-    let before = fs::read(&path).unwrap();
-    assert!(matches!(
-        SqliteIntakeStore::open(dir.path()),
-        Err(LedgerError::Storage {
-            during: "upgrade the schema",
-            ..
-        })
-    ));
-    // Includes the original version, table constraints, index, mail and history.
-    assert!(
-        fs::read(&path).unwrap() == before,
-        "the failed upgrade changed the v1 file"
-    );
 }
 
 #[test]
@@ -480,7 +473,7 @@ fn corrupt_run_and_state_are_reported_without_row_values() {
         ("cause = 'no-documents'", "Intake state", false),
     ] {
         let dir = private_dir();
-        let mail = accepted(delivery(1, 1));
+        let mail = accepted(delivery(1, 1), b"private mail");
         let store = SqliteIntakeStore::open(dir.path()).unwrap();
         store.accept(&source, &mail, b"private mail").unwrap();
         drop(store);
@@ -504,46 +497,29 @@ fn corrupt_run_and_state_are_reported_without_row_values() {
 }
 
 #[test]
-fn a_nonempty_version_zero_file_is_refused_unchanged_even_with_an_upgrade() {
-    let dir = private_dir();
-    let path = dir.path().join(FILE);
-    rusqlite::Connection::open(&path)
-        .unwrap()
-        .execute_batch("CREATE TABLE preserved (value TEXT)")
-        .unwrap();
-    let before = fs::read(&path).unwrap();
+fn other_intake_schema_versions_are_refused_unchanged() {
+    for version in [1, 2, 4] {
+        let dir = private_dir();
+        let path = dir.path().join(FILE);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE preserved (value TEXT); INSERT INTO preserved VALUES ('kept')")
+            .unwrap();
+        db.pragma_update(None, "user_version", version).unwrap();
+        drop(db);
 
-    assert!(matches!(
-        SqliteIntakeStore::open(dir.path()),
-        Err(LedgerError::UnsupportedSchema {
-            found: 0,
-            expected: 2
-        })
-    ));
-    assert!(
-        fs::read(&path).unwrap() == before,
-        "Intake file was changed"
-    );
-}
-
-#[test]
-fn another_schema_version_is_refused_unchanged() {
-    let dir = private_dir();
-    let path = dir.path().join(FILE);
-    rusqlite::Connection::open(&path)
-        .unwrap()
-        .execute_batch("CREATE TABLE preserved (value TEXT); INSERT INTO preserved VALUES ('kept'); PRAGMA user_version = 9")
-        .unwrap();
-    let before = fs::read(&path).unwrap();
-    assert!(matches!(
-        SqliteIntakeStore::open(dir.path()),
-        Err(LedgerError::UnsupportedSchema {
-            found: 9,
-            expected: 2
-        })
-    ));
-    assert!(
-        fs::read(&path).unwrap() == before,
-        "unsupported Intake file was changed"
-    );
+        let documents = dir.path().join("documents.sqlite");
+        fs::write(&documents, b"existing documents").unwrap();
+        let before = fs::read(&path).unwrap();
+        let error = SqliteIntakeStore::open(dir.path()).err().unwrap();
+        let mut expected = format!("stored schema version {version} is not supported (this build reads 3)");
+        if version < 3 {
+            expected.push_str("; stop hex and remove intake.sqlite and documents.sqlite together");
+        } else {
+            assert!(matches!(error, LedgerError::UnsupportedSchema { found: 4, expected: 3 }));
+        }
+        assert_eq!(error.to_string(), expected);
+        assert!(fs::read(path).unwrap() == before, "version {version} changed");
+        assert_eq!(fs::read(documents).unwrap(), b"existing documents");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
 }
