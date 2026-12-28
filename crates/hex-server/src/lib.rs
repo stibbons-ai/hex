@@ -1,6 +1,7 @@
 //! hex service: the composition root. Selects the concrete services, then serves the local
-//! control socket, and accepts mail if a mailbox is configured, until SIGINT or SIGTERM.
+//! control socket, and accepts and processes mail if configured, until SIGINT or SIGTERM.
 
+mod extraction;
 mod mail;
 
 use std::path::Path;
@@ -63,10 +64,10 @@ fn serve(settings: &Settings, operations: Option<Operations<'_>>) -> Result<(), 
                 .as_ref()
                 .expect("settings require state with a mailbox");
             let store = SqliteIntakeStore::open(state)
-                .map_err(|e| diagnose!("hex-server: state {}: {e}", state.display()))?;
+                .map_err(|e| diagnose!("hex-server: cannot open Intake store: {e}"))?;
             let imap = ImapMailbox::new(mailbox, &stop)
                 .map_err(|e| diagnose!("hex-server: mailbox: {e}"))?;
-            Some((store, imap, mailbox))
+            Some((store, imap, mailbox, state))
         }
         None => None,
     };
@@ -75,18 +76,28 @@ fn serve(settings: &Settings, operations: Option<Operations<'_>>) -> Result<(), 
     let status = ReportStatus::start();
     diagnose!("hex-server: serving status on {socket}");
     let served = thread::scope(|scope| {
-        if let Some((store, imap, settings)) = &mail {
+        let mut wake_extraction = None;
+        if let Some((store, imap, settings, state)) = &mail {
+            let (wake, woken) = mpsc::sync_channel(1);
+            let stop = &stop;
+            scope.spawn(move || extraction::run(state, store, woken, stop));
+            let acceptance_wake = wake.clone();
+            wake_extraction = Some(wake);
             diagnose!("hex-server: accepting mail from INBOX");
-            scope.spawn(|| {
+            scope.spawn(move || {
+                let intake = extraction::WakeOnAcceptance {
+                    store,
+                    wake: acceptance_wake,
+                };
                 let source = imap.source();
                 let accept = AcceptMail::new(
-                    store,
+                    &intake,
                     &SystemClock,
                     &source,
                     settings.category,
                     settings.max_bytes,
                 );
-                mail::watch(imap, &accept, &stop);
+                mail::watch(imap, &accept, stop);
             });
         }
         let served = match operations {
@@ -116,6 +127,9 @@ fn serve(settings: &Settings, operations: Option<Operations<'_>>) -> Result<(), 
             }
         };
         stop.trigger();
+        if let Some(wake) = wake_extraction {
+            let _ = wake.try_send(());
+        }
         served
     });
     drop(endpoint);

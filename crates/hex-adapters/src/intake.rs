@@ -5,33 +5,31 @@
 //! Intake, or the reverse, never exist. A source and delivery have at most one outcome. Like
 //! the operation ledger, one process at a time holds the file's exclusive lock.
 
-use std::fs::{self, OpenOptions};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use hex_application::{IntakeStore, LedgerError, Recorded, StorageCause};
+use hex_application::{IntakeStore, IntakeWork, LedgerError, Recorded};
 use hex_domain::{
-    AcceptanceFailed, Category, EventId, IntakeAccepted, IntakeId, MailDelivery, MailSource,
-    OccurredAt, Refusal, RunId, Uid, UidValidity,
+    AcceptanceFailed, Category, EventId, IntakeAccepted, IntakeFailure, IntakeId, IntakeState,
+    MailDelivery, MailSource, OccurredAt, Refusal, RunId, Uid, UidValidity,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Row, Transaction, TransactionBehavior};
 
 use crate::control::euid;
 use crate::ledger::{id, millis, open_exclusive, storage, text};
+use crate::private_state::private_file;
 
 /// The file's name inside the state directory.
 pub const FILE: &str = "intake.sqlite";
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE intakes (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     -- The current attempt; a retry (#86) replaces it.
     run BLOB NOT NULL UNIQUE CHECK (length(run) = 16),
-    -- Completion (#89) adds its state.
     state TEXT NOT NULL CHECK (state IN ('pending')),
     source TEXT NOT NULL,
     uid_validity INTEGER NOT NULL CHECK (uid_validity BETWEEN 1 AND 4294967295),
@@ -68,7 +66,18 @@ BEGIN SELECT RAISE(ABORT, 'intake events are immutable'); END;
 PRAGMA user_version = 1;
 ";
 
-/// A stored accepted delivery: its pending Intake work and exact raw email.
+const UPGRADE_V1: &str = "
+ALTER TABLE intakes DROP COLUMN state;
+ALTER TABLE intakes ADD COLUMN state TEXT NOT NULL DEFAULT 'pending'
+    CHECK (state IN ('pending', 'extracted', 'failed'));
+ALTER TABLE intakes ADD COLUMN cause TEXT
+    CHECK (cause IN ('no-documents', 'unreadable-email'))
+    CHECK ((state = 'failed') = (cause IS NOT NULL));
+CREATE INDEX pending_intakes ON intakes(state) WHERE state = 'pending';
+PRAGMA user_version = 2;
+";
+
+/// A stored accepted delivery: its Intake state and exact raw email.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredIntake {
     pub id: IntakeId,
@@ -76,6 +85,7 @@ pub struct StoredIntake {
     pub run: RunId,
     pub delivery: MailDelivery,
     pub category: Category,
+    pub state: IntakeState,
     pub raw: Vec<u8>,
 }
 
@@ -101,41 +111,14 @@ impl SqliteIntakeStore {
 
     /// [`Self::open`] for the account `owner`; only tests name another.
     fn open_as(dir: &Path, owner: u32) -> Result<Self, LedgerError> {
-        let private = |cause| LedgerError::Storage {
-            during: "use the state directory (it must be yours, mode 700)",
-            cause,
-        };
-        let is_private = |dir: &Path| {
-            let meta = fs::symlink_metadata(dir).map_err(|_| private(StorageCause::CannotOpen))?;
-            if !meta.is_dir() || meta.uid() != owner || meta.mode() & 0o077 != 0 {
-                return Err(private(StorageCause::PermissionDenied));
-            }
-            Ok(())
-        };
-        is_private(dir)?;
-        // SQLite opens the file, and its journal, by name: use a name only this account or
-        // root can redirect, without symlinks, below directories no other account may change.
-        let dir = fs::canonicalize(dir).map_err(|_| private(StorageCause::CannotOpen))?;
-        is_private(&dir)?;
-        if !trusted_above(&dir, owner) {
-            return Err(LedgerError::Storage {
-                during: "use the state directory (every directory above it must be yours or \
-                         root's and writable by no one else, unless sticky like /tmp)",
-                cause: StorageCause::PermissionDenied,
-            });
-        }
-        let path = dir.join(FILE);
-        // Created private before SQLite opens it, which would follow the umask.
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)
-            .map_err(|_| private(StorageCause::CannotOpen))?;
+        let path = private_file(dir, FILE, owner)?;
         Ok(Self {
-            connection: Mutex::new(open_exclusive(&path, SCHEMA, SCHEMA_VERSION)?),
+            connection: Mutex::new(open_exclusive(
+                &path,
+                SCHEMA,
+                SCHEMA_VERSION,
+                Some(UPGRADE_V1),
+            )?),
         })
     }
 
@@ -151,7 +134,7 @@ impl SqliteIntakeStore {
         let connection = self.connection();
         let mut statement = connection
             .prepare(
-                "SELECT run, uid_validity, uid, category, raw, id FROM intakes
+                "SELECT run, uid_validity, uid, category, raw, id, state, cause FROM intakes
                  WHERE source = ?1 ORDER BY rowid",
             )
             .map_err(storage(during))?;
@@ -166,10 +149,8 @@ impl SqliteIntakeStore {
                 run: id(column(0)?, RunId::from_bytes, "run id")?,
                 delivery: delivery(row, 1, during)?,
                 category: category(column(3)?)?,
-                raw: column(4)?
-                    .as_blob()
-                    .map_err(|_| LedgerError::Corrupt("raw email"))?
-                    .to_vec(),
+                state: state(column(6)?, column(7)?)?,
+                raw: raw_email(column(4)?)?,
             });
         }
         Ok(found)
@@ -201,16 +182,24 @@ impl SqliteIntakeStore {
     }
 }
 
-/// Whether no account but `owner` and root can rename or replace any directory above the
-/// absolute, symlink-free `dir`: each belongs to one of them and is writable by no one else,
-/// or is sticky (like /tmp), where others cannot rename or remove what is not theirs.
-fn trusted_above(dir: &Path, owner: u32) -> bool {
-    dir.ancestors().skip(1).all(|ancestor| {
-        fs::symlink_metadata(ancestor).is_ok_and(|meta| {
-            (meta.uid() == owner || meta.uid() == 0)
-                && (meta.mode() & 0o022 == 0 || meta.mode() & 0o1000 != 0)
-        })
-    })
+fn raw_email(value: ValueRef<'_>) -> Result<Vec<u8>, LedgerError> {
+    value
+        .as_blob()
+        .map(<[u8]>::to_vec)
+        .map_err(|_| LedgerError::Corrupt("raw email"))
+}
+
+fn state(state: ValueRef<'_>, cause: ValueRef<'_>) -> Result<IntakeState, LedgerError> {
+    match (text(state, "Intake state")?, cause) {
+        ("pending", ValueRef::Null) => Ok(IntakeState::Pending),
+        ("extracted", ValueRef::Null) => Ok(IntakeState::Extracted),
+        ("failed", cause) => match text(cause, "Intake failure cause")? {
+            "no-documents" => Ok(IntakeState::Failed(IntakeFailure::NoDocuments)),
+            "unreadable-email" => Ok(IntakeState::Failed(IntakeFailure::UnreadableEmail)),
+            _ => Err(LedgerError::Corrupt("Intake failure cause")),
+        },
+        _ => Err(LedgerError::Corrupt("Intake state")),
+    }
 }
 
 fn category(value: ValueRef<'_>) -> Result<Category, LedgerError> {
@@ -436,9 +425,90 @@ impl IntakeStore for SqliteIntakeStore {
     }
 }
 
+impl SqliteIntakeStore {
+    fn record_extraction(
+        &self,
+        id: IntakeId,
+        run: RunId,
+        state: &str,
+        cause: Option<&str>,
+    ) -> Result<(), LedgerError> {
+        let changed = self.connection().execute(
+            "UPDATE intakes SET state = ?3, cause = ?4 WHERE id = ?1 AND run = ?2 AND state = 'pending'",
+            (id.to_bytes(), run.to_bytes(), state, cause),
+        ).map_err(storage("record extraction"))?;
+        if changed != 1 {
+            return Err(LedgerError::NotPending);
+        }
+        Ok(())
+    }
+}
+
+impl IntakeWork for SqliteIntakeStore {
+    fn pending(&self) -> Result<Vec<IntakeId>, LedgerError> {
+        let during = "list pending Intakes";
+        let connection = self.connection();
+        let mut statement = connection
+            .prepare("SELECT id FROM intakes WHERE state = 'pending' ORDER BY rowid")
+            .map_err(storage(during))?;
+        let mut rows = statement.query([]).map_err(storage(during))?;
+        let mut pending = Vec::new();
+        while let Some(row) = rows.next().map_err(storage(during))? {
+            pending.push(id(
+                row.get_ref(0).map_err(storage(during))?,
+                IntakeId::from_bytes,
+                "intake id",
+            )?);
+        }
+        Ok(pending)
+    }
+
+    fn load_pending(&self, intake: IntakeId) -> Result<Option<(RunId, Vec<u8>)>, LedgerError> {
+        let during = "load pending Intake";
+        let connection = self.connection();
+        let mut statement = connection
+            .prepare("SELECT run, raw FROM intakes WHERE id = ?1 AND state = 'pending'")
+            .map_err(storage(during))?;
+        let mut rows = statement
+            .query([intake.to_bytes()])
+            .map_err(storage(during))?;
+        let Some(row) = rows.next().map_err(storage(during))? else {
+            return Ok(None);
+        };
+        Ok(Some((
+            id(
+                row.get_ref(0).map_err(storage(during))?,
+                RunId::from_bytes,
+                "run id",
+            )?,
+            raw_email(row.get_ref(1).map_err(storage(during))?)?,
+        )))
+    }
+
+    fn record_extracted(&self, id: IntakeId, run: RunId) -> Result<(), LedgerError> {
+        self.record_extraction(id, run, "extracted", None)
+    }
+
+    fn record_failed(
+        &self,
+        id: IntakeId,
+        run: RunId,
+        cause: IntakeFailure,
+    ) -> Result<(), LedgerError> {
+        let cause = match cause {
+            IntakeFailure::NoDocuments => "no-documents",
+            IntakeFailure::UnreadableEmail => "unreadable-email",
+        };
+        self.record_extraction(id, run, "failed", Some(cause))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
+
+    use crate::private_state::trusted_above;
 
     use super::*;
 

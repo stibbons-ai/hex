@@ -4,8 +4,8 @@ Daniel's personal agentic assistant (see [GLOSSARY.md](GLOSSARY.md) and [docs/ad
 What runs today is [hex-sync](crates/hex-sync/README.md): it moves filed Documents from the
 Outbox into the Archive, one way and additively. The V1 service ([#76](https://github.com/stibbons-ai/hex/issues/76))
 answers local status queries ([Run the service](#run-the-service)) and, with a mailbox
-configured, durably accepts mail from its INBOX ([Accept mail](#accept-mail)); nothing processes
-accepted mail yet.
+configured, durably accepts mail from its INBOX and extracts eligible Documents
+([Accept mail](#accept-mail)).
 
 ## What it does
 
@@ -22,7 +22,7 @@ lowest free `invoice (n).pdf`). Nothing in the Archive is ever deleted or overwr
 - A file is eligible once it was last modified at least `min_age_secs` ago (default 60
   seconds). `*.partial` files and symlinks are skipped.
 
-Processing accepted mail (Documents, Filing, Forwarding), Slack and failure reports are planned in
+Filing, Forwarding, Slack and failure reports are planned in
 [#76](https://github.com/stibbons-ai/hex/issues/76) and not available. Local recovery commands
 are exercised in the verification service; the shipped server has no operations to recover, and
 they do not cover accepted mail.
@@ -113,7 +113,7 @@ Run ID before another retry: if that attempt failed, it has its own Run ID to re
 Recovery replies contain only safe Run and operation context, never raw dependency messages.
 These commands are for the verification service. The production `hex-server` does not
 expose mail failures through `failed`, `inspect`, or `retry`; check the service log for
-a refusal's Run ID.
+an acceptance refusal or extraction failure's Run ID.
 
 Exit codes: `0` stopped by signal (`hex-server`) or success (`hex-cli`), `1` failure or refusal,
 `2` usage.
@@ -193,6 +193,26 @@ extension; without `MOVE` nothing is moved and the service keeps reporting why.
   prevent startup even when `state` itself is private. Nothing protects against other
   processes of your own account.
 
+### Extract Documents
+
+After acceptance, a separate worker reads each pending Intake, including those left pending at
+restart. It stores eligible PDFs and raster images in `<state>/documents.sqlite` under stable
+Document IDs. A replay keeps the same IDs, bytes and original storage time. Raw accepted mail
+stays in `intake.sqlite`; existing accepted mail is left pending when the store is upgraded.
+
+- Eligibility uses the declared media type, not the contents. A generic binary part named
+  `*.pdf` counts as a PDF. Images below 10 KiB decoded and parts referenced by `cid:` in the HTML
+  body are decoration. An `inline` scan without such a reference can be a Document. Documents
+  inside attached emails are not extracted.
+- Bytes are stored after MIME transfer decoding, without conversion. For damaged transfer
+  encoding, hex keeps what the decoder yields and still handles the other parts.
+- An Intake with no eligible Documents, or unreadable MIME, is recorded as failed with its
+  Run ID and cause in the service log. Extraction failures do not move mail to `hex/failed`.
+  A storage failure instead leaves the Intake pending for another wake, a restart, or the
+  worker's five-minute check. Neither outcome changes how other emails are accepted or moved.
+- Successful extraction logs the Intake ID and its Document IDs. The log does not include
+  sender-supplied names, headers or content. Filing, Forwarding and expiry are not available yet.
+
 ## Development
 
 Design and testing rules for humans and agents. [#76](https://github.com/stibbons-ai/hex/issues/76) is the authority for V1. The Rust workspace (root `Cargo.toml`, edition 2024, one `Cargo.lock`) holds hex-sync and the V1 crates `hex-domain`, `hex-application`, `hex-adapters`, `hex-server` (composition root and service binary) and `hex-cli`; `crates/hex-server/tests/boundaries.rs` enforces their dependency direction. [`spikes/`](spikes/composition/README.md) holds non-production experiments, including the standalone Rust 2024 binary [`spikes/rig-loop`](spikes/rig-loop/README.md) for [#82](https://github.com/stibbons-ai/hex/issues/82). Before designing, read the list in [docs/agents/domain.md](docs/agents/domain.md#before-designing-read-these).
@@ -268,6 +288,9 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
   A file size limit on the service makes the store fail to write one large email: it stays in
   INBOX with the store's diagnostic while other mail is accepted and status answers, and a
   restart without the limit accepts it.
+  The extraction walkthrough moves mail even when Document storage is unavailable, kills the
+  service and restarts it against pending Intakes. It reads a replayed Document back by ID,
+  checks durable failures and redacted diagnostics, and then delivers fresh mail by IDLE.
 
   The service walkthrough's distinct-user test needs passwordless `sudo`:
   `cargo build --locked -p hex-cli && cargo test --locked -p hex-server --test walkthrough -- --ignored`.

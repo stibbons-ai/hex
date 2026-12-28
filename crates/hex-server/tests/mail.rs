@@ -17,8 +17,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
+use hex_adapters::documents::{self, SqliteDocumentStore};
 use hex_adapters::intake::SqliteIntakeStore;
-use hex_domain::{Category, MailSource, Refusal};
+use hex_application::{Document, DocumentStore, IntakeWork};
+use hex_domain::{
+    Category, DocumentId, DocumentType, IntakeFailure, IntakeState, MailSource, OccurredAt,
+    PartPosition, Refusal,
+};
 use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -865,6 +870,149 @@ fn read_and_unread_mail_is_accepted_moved_with_its_flags_and_new_mail_arrives_by
         log.contains(&format!("refused, failed run {}", failures[0].run)),
         "{log}"
     );
+}
+
+#[test]
+fn extraction_survives_restart_without_blocking_mail_and_wakes_on_new_acceptance() {
+    const NAME: &str = "SENTINEL-filename-6342.pdf";
+    const PDF: &[u8] = b"%PDF-1.7\0SENTINEL-document-6342";
+    let mut good =
+        b"From: supplier@example.test\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+         --b\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:logo@x\">\r\n\
+         --b\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\n\
+         Content-Disposition: attachment\r\n\r\n"
+            .to_vec();
+    good.extend([b'x'; 10 * 1024]);
+    good.extend(format!(
+        "\r\n--b\r\nContent-Type: application/pdf\r\nContent-Disposition: inline; filename={NAME}\r\n\r\n"
+    ).bytes());
+    good.extend(PDF);
+    good.extend(b"\r\n--b--\r\n");
+    let peer = Peer::start(
+        "IMAP4rev1 MOVE IDLE",
+        vec![
+            message(1, vec![], email("no-documents", 5)),
+            message(2, vec![], b"not an email header".to_vec()),
+            message(3, vec!["\\Seen"], good.clone()),
+        ],
+    );
+    let home = Home::new(&peer, "poll_secs = 3600\n");
+    let state_dir = home.path("state");
+    let document_file = state_dir.join(documents::FILE);
+    fs::create_dir(&document_file).unwrap();
+    let log_path = home.path("extraction.log");
+    let spawn = || {
+        Running(Some(
+            home.command()
+                .stderr(fs::File::create(&log_path).unwrap())
+                .spawn()
+                .unwrap(),
+        ))
+    };
+    let wait_for_log = |done: &dyn Fn(&str) -> bool| {
+        let deadline = Instant::now() + BOUND;
+        loop {
+            let log = fs::read_to_string(&log_path).unwrap();
+            if done(&log) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for extraction log: {log}"
+            );
+            sleep(Duration::from_millis(10));
+        }
+    };
+    let first = spawn();
+    assert!(home.status().starts_with("status running"));
+    peer.wait_for("all mail moved despite unavailable Document storage", |s| {
+        s.folder(ACCEPTED).len() == 3 && s.idling == 1
+    });
+    wait_for_log(&|log| log.contains("cannot open Document store"));
+    first.kill();
+    let (intake, source) = home.store(&peer);
+    let before = intake.intakes(&source).unwrap();
+    assert_eq!(
+        intake.pending().unwrap(),
+        before.iter().map(|mail| mail.id).collect::<Vec<_>>()
+    );
+    assert!(before.iter().all(|mail| mail.state == IntakeState::Pending));
+    drop(intake);
+    fs::remove_dir(&document_file).unwrap();
+
+    // Reproduce a crash after a Document was written but before the Intake was recorded.
+    let id = DocumentId::derive(before[2].id, PartPosition::new(3));
+    let first_storage = OccurredAt::from_unix_millis(1);
+    let store = SqliteDocumentStore::open(&state_dir).unwrap();
+    store
+        .put(
+            id,
+            &Document {
+                kind: DocumentType::Pdf,
+                name: Some(NAME.into()),
+                bytes: PDF.into(),
+            },
+            first_storage,
+        )
+        .unwrap();
+    drop(store);
+
+    let restarted = spawn();
+    assert!(home.status().starts_with("status running"));
+    let recovered = format!("Intake {} extracted 1 Document(s): {id}", before[2].id);
+    wait_for_log(&|log| log.contains(&recovered));
+    peer.wait_for("IDLE after restart", |s| s.idling == 1);
+    peer.deliver(good.clone(), vec![]);
+    peer.wait_for("the new IDLE delivery", |s| s.folder(ACCEPTED).len() == 4);
+    // The restart batch accounted for the first success; the next one needs an acceptance wake.
+    wait_for_log(&|log| log.matches("extracted 1 Document(s):").count() == 2);
+    restarted.stop();
+
+    let log = fs::read_to_string(&log_path).unwrap();
+    eprint!("{log}");
+    for private in [
+        NAME,
+        "SENTINEL-document-6342",
+        SECRET,
+        PASSWORD,
+        state_dir.to_str().unwrap(),
+    ] {
+        assert!(!log.contains(private), "leaked: {log}");
+    }
+    let (intake, source) = home.store(&peer);
+    let after = intake.intakes(&source).unwrap();
+    for (mail, cause) in [
+        (&after[0], IntakeFailure::NoDocuments),
+        (&after[1], IntakeFailure::UnreadableEmail),
+    ] {
+        assert_eq!(mail.state, IntakeState::Failed(cause));
+        let failure = format!("Intake {} failed (run {}): {cause}", mail.id, mail.run);
+        assert_eq!(log.matches(&failure).count(), 1, "{log}");
+    }
+    let store = SqliteDocumentStore::open(&state_dir).unwrap();
+    for mail in &after[2..] {
+        assert_eq!(mail.state, IntakeState::Extracted);
+        assert_eq!(mail.raw, good);
+        let document_id = DocumentId::derive(mail.id, PartPosition::new(3));
+        let stored = store.get(document_id).unwrap().unwrap();
+        assert_eq!(stored.document.kind, DocumentType::Pdf);
+        assert_eq!(stored.document.name.as_deref(), Some(NAME));
+        assert_eq!(stored.document.bytes.as_ref(), PDF);
+        if document_id == id {
+            assert_eq!(stored.stored_at, first_storage);
+        }
+        assert!(
+            store
+                .get(DocumentId::derive(mail.id, PartPosition::new(2)))
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(intake.pending().unwrap().is_empty());
+    let state = peer.state();
+    assert_eq!(state.folder(ACCEPTED)[2].flags, ["\\Seen"]);
+    assert!(state.folder(FAILED).is_empty());
+    assert!(state.violations.is_empty(), "{:?}", state.violations);
 }
 
 #[test]

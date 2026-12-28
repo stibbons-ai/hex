@@ -1,0 +1,180 @@
+//! Extracting one accepted Intake. Separate durable writes leave a replayable gap: the Intake
+//! stays pending until every Document is stored. A replay writes identical Documents by ID.
+
+use std::borrow::Cow;
+use std::{error::Error, fmt};
+
+use hex_domain::{
+    DocumentId, DocumentType, IntakeFailure, IntakeId, OccurredAt, PartPosition, RunId,
+};
+
+use crate::{Clock, LedgerError};
+
+pub struct CandidatePart<'a> {
+    pub position: PartPosition,
+    pub declared_type: Cow<'a, str>,
+    pub name: Option<Cow<'a, str>>,
+    pub referenced_by_cid: bool,
+    pub bytes: Cow<'a, [u8]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnreadableEmail;
+
+pub trait ReadEmail {
+    fn parts<'a>(&self, raw: &'a [u8]) -> Result<Vec<CandidatePart<'a>>, UnreadableEmail>;
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Document<'a> {
+    pub kind: DocumentType,
+    pub name: Option<Cow<'a, str>>,
+    pub bytes: Cow<'a, [u8]>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct StoredDocument {
+    pub document: Document<'static>,
+    pub stored_at: OccurredAt,
+}
+
+#[derive(Debug)]
+pub enum DocumentStoreError {
+    Conflict,
+    Storage(LedgerError),
+}
+
+impl From<LedgerError> for DocumentStoreError {
+    fn from(error: LedgerError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+impl fmt::Display for DocumentStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Conflict => f.write_str("a different Document is already stored under this ID"),
+            Self::Storage(error) => error.fmt(f),
+        }
+    }
+}
+
+impl Error for DocumentStoreError {}
+
+pub trait DocumentStore {
+    /// A replay of identical metadata and bytes keeps the original storage time; a differing
+    /// Document under the same ID is refused without changing the existing one.
+    fn put(
+        &self,
+        id: DocumentId,
+        document: &Document<'_>,
+        at: OccurredAt,
+    ) -> Result<(), DocumentStoreError>;
+    fn get(&self, id: DocumentId) -> Result<Option<StoredDocument>, LedgerError>;
+}
+
+pub trait IntakeWork {
+    fn pending(&self) -> Result<Vec<IntakeId>, LedgerError>;
+    /// The current run and raw email, only while this Intake is pending.
+    fn load_pending(&self, id: IntakeId) -> Result<Option<(RunId, Vec<u8>)>, LedgerError>;
+    /// Both recording methods require the Intake to still be pending under `run`.
+    fn record_extracted(&self, id: IntakeId, run: RunId) -> Result<(), LedgerError>;
+    fn record_failed(
+        &self,
+        id: IntakeId,
+        run: RunId,
+        cause: IntakeFailure,
+    ) -> Result<(), LedgerError>;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Extraction {
+    Extracted(Vec<DocumentId>),
+    Failed { run: RunId, cause: IntakeFailure },
+}
+
+#[derive(Debug)]
+pub enum ExtractError {
+    Intake(LedgerError),
+    Document(DocumentStoreError),
+}
+
+impl From<LedgerError> for ExtractError {
+    fn from(error: LedgerError) -> Self {
+        Self::Intake(error)
+    }
+}
+
+impl fmt::Display for ExtractError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Intake(error) => error.fmt(f),
+            Self::Document(error) => error.fmt(f),
+        }
+    }
+}
+
+impl Error for ExtractError {}
+
+pub struct ExtractDocuments<'a> {
+    intakes: &'a dyn IntakeWork,
+    email: &'a dyn ReadEmail,
+    documents: &'a dyn DocumentStore,
+    clock: &'a dyn Clock,
+}
+
+impl<'a> ExtractDocuments<'a> {
+    pub fn new(
+        intakes: &'a dyn IntakeWork,
+        email: &'a dyn ReadEmail,
+        documents: &'a dyn DocumentStore,
+        clock: &'a dyn Clock,
+    ) -> Self {
+        Self {
+            intakes,
+            email,
+            documents,
+            clock,
+        }
+    }
+
+    /// Only recorded outcomes are returned for logging. A technical error leaves work pending.
+    pub fn extract(&self, id: IntakeId) -> Result<Option<Extraction>, ExtractError> {
+        let Some((run, raw)) = self.intakes.load_pending(id)? else {
+            return Ok(None);
+        };
+        let failed = |cause| {
+            self.intakes.record_failed(id, run, cause)?;
+            Ok(Some(Extraction::Failed { run, cause }))
+        };
+        let Ok(parts) = self.email.parts(&raw) else {
+            return failed(IntakeFailure::UnreadableEmail);
+        };
+        let mut stored = Vec::new();
+        for part in parts {
+            let Some(kind) = DocumentType::eligible(
+                &part.declared_type,
+                part.name.as_deref(),
+                part.referenced_by_cid,
+                part.bytes.len(),
+            ) else {
+                continue;
+            };
+            let document = Document {
+                kind,
+                name: part.name,
+                bytes: part.bytes,
+            };
+            let doc = DocumentId::derive(id, part.position);
+            self.documents
+                .put(doc, &document, self.clock.now())
+                .map_err(ExtractError::Document)?;
+            stored.push(doc);
+        }
+        if stored.is_empty() {
+            return failed(IntakeFailure::NoDocuments);
+        }
+        self.intakes.record_extracted(id, run)?;
+        Ok(Some(Extraction::Extracted(stored)))
+    }
+}

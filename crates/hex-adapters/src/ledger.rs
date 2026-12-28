@@ -82,12 +82,13 @@ pub(crate) fn storage(during: &'static str) -> impl FnOnce(rusqlite::Error) -> L
 }
 
 /// Opens or creates the SQLite file at `path`, takes its exclusive lock for the connection's
-/// lifetime and creates `schema` (which sets `PRAGMA user_version` to `version`) in a new file.
-/// A file of another version is refused unchanged.
+/// lifetime, and creates `schema` in a new file. Only a store with a v1 upgrade supplied
+/// can open a v1 file when `version` is newer.
 pub(crate) fn open_exclusive(
     path: &Path,
     schema: &str,
     version: i64,
+    upgrade_v1: Option<&str>,
 ) -> Result<Connection, LedgerError> {
     let mut connection = Connection::open(path).map_err(storage("open the state file"))?;
     connection
@@ -109,19 +110,20 @@ pub(crate) fn open_exclusive(
     let found: i64 = tx
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(storage("read the schema version"))?;
-    match found {
-        0 => tx
-            .execute_batch(schema)
-            .map_err(storage("create the schema"))?,
-        found if found == version => {}
-        found => {
-            return Err(LedgerError::UnsupportedSchema {
-                found,
-                expected: version,
-            });
-        }
+    if found == 0 {
+        tx.execute_batch(schema)
+            .map_err(storage("create the schema"))?;
     }
-    tx.commit().map_err(storage("create the schema"))?;
+    if let Some(upgrade) = upgrade_v1.filter(|_| matches!(found, 0 | 1)) {
+        tx.execute_batch(upgrade)
+            .map_err(storage("upgrade the schema"))?;
+    } else if found != 0 && found != version {
+        return Err(LedgerError::UnsupportedSchema {
+            found,
+            expected: version,
+        });
+    }
+    tx.commit().map_err(storage("open the schema"))?;
     Ok(connection)
 }
 
@@ -130,7 +132,7 @@ impl SqliteLedger {
     /// the file in a private directory.
     pub fn open(path: &Path) -> Result<Self, LedgerError> {
         Ok(Self {
-            connection: Mutex::new(open_exclusive(path, SCHEMA, SCHEMA_VERSION)?),
+            connection: Mutex::new(open_exclusive(path, SCHEMA, SCHEMA_VERSION, None)?),
         })
     }
 

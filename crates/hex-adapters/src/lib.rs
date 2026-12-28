@@ -4,9 +4,12 @@
 pub mod clock;
 pub mod config;
 pub mod control;
+pub mod documents;
 pub mod imap;
 pub mod intake;
 pub mod ledger;
+pub mod mime;
+mod private_state;
 pub mod signal;
 
 /// Writes one diagnostic line to stderr and ignores failure. Unlike `eprintln!` it never

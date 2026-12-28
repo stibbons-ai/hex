@@ -3,7 +3,10 @@
 use std::collections::HashSet;
 use std::str::FromStr;
 
-use hex_domain::{EventId, IdError, IntakeId, OperationId, OperationName, PREFIXES, RunId};
+use hex_domain::{
+    DocumentId, EventId, IdError, IntakeId, OperationId, OperationName, PREFIXES, PartPosition,
+    RunId,
+};
 
 const RUN: &str = "run_01890a5d-ac96-774b-bcce-b302099a8057";
 const EVENT: &str = "evt_01890a5d-ac96-774b-bcce-b302099a8057";
@@ -22,9 +25,10 @@ fn prefixes_are_fixed_and_unique() {
             OperationId::PREFIX,
             RunId::PREFIX,
             EventId::PREFIX,
-            IntakeId::PREFIX
+            IntakeId::PREFIX,
+            DocumentId::PREFIX
         ],
-        ["op", "run", "evt", "intake"]
+        ["op", "run", "evt", "intake", "doc"]
     );
     assert_eq!(
         PREFIXES.iter().collect::<HashSet<_>>().len(),
@@ -159,6 +163,29 @@ fn operation_identity_is_a_fixed_vector_of_its_canonical_name() {
         assert!(OperationName::parse(text).is_err(), "{text:?}");
     }
     assert!(OperationName::parse(&"a".repeat(32)).is_ok());
+}
+
+#[test]
+fn document_identity_uses_the_intake_bytes_and_big_endian_position() {
+    let intake = "intake_01890a5d-ac96-774b-bcce-b302099a8057"
+        .parse()
+        .unwrap();
+    // Independently computed from SHA-1 over namespace, UUID bytes, and packed u32.
+    for (position, wire) in [
+        (0, "doc_9f8edfda-c491-5067-a6a9-6a7a7abd2489"),
+        (1, "doc_08de2f0d-2f2d-55cb-bda3-d9ffc046c961"),
+        (256, "doc_c85b471c-8c53-51eb-9766-efce5145d840"),
+    ] {
+        let doc = DocumentId::derive(intake, PartPosition::new(position));
+        assert_eq!(doc.to_string(), wire);
+        assert_eq!(format!("{doc:?}"), format!("DocumentId({wire})"));
+        assert_eq!(wire.parse(), Ok(doc));
+        assert_eq!(DocumentId::from_bytes(doc.to_bytes()), Ok(doc));
+        let value = toml::Value::try_from(doc).unwrap();
+        assert_eq!(value, toml::Value::String(wire.into()));
+        assert_eq!(value.try_into::<DocumentId>().unwrap(), doc);
+    }
+    assert!(RUN.parse::<DocumentId>().is_err());
 }
 
 #[test]

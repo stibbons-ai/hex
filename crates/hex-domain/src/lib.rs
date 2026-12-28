@@ -2,11 +2,13 @@
 
 use std::time::Duration;
 
+mod document;
 mod id;
 mod mail;
 mod operation;
 
-pub use id::{EventId, IdError, IntakeId, OperationId, PREFIXES, RunId};
+pub use document::{DocumentType, IntakeFailure, IntakeState, PartPosition};
+pub use id::{DocumentId, EventId, IdError, IntakeId, OperationId, PREFIXES, RunId};
 pub use mail::{
     AcceptanceFailed, Category, IntakeAccepted, MailDelivery, MailSource, Placement, Refusal, Uid,
     UidValidity, UnknownCategory,

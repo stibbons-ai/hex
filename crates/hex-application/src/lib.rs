@@ -2,9 +2,14 @@
 
 use std::time::Instant;
 
+mod extraction;
 mod mail;
 mod operations;
 
+pub use extraction::{
+    CandidatePart, Document, DocumentStore, DocumentStoreError, ExtractDocuments, ExtractError,
+    Extraction, IntakeWork, ReadEmail, StoredDocument, UnreadableEmail,
+};
 pub use hex_domain::ServiceStatus;
 pub use mail::{
     AcceptFailed, AcceptMail, ConnectionCause, InboxSession, IntakeStore, Listed, MailError,

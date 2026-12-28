@@ -1,0 +1,296 @@
+use std::borrow::Cow;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use hex_adapters::{
+    clock::SystemClock, documents::SqliteDocumentStore, intake::SqliteIntakeStore, mime::MimeEmail,
+};
+use hex_application::{DocumentStore, ExtractDocuments, Extraction, IntakeStore, ReadEmail};
+use hex_domain::{
+    Category, DocumentId, DocumentType, EventId, IntakeAccepted, IntakeFailure, IntakeId,
+    MailDelivery, MailSource, OccurredAt, PartPosition, RunId, Uid, UidValidity,
+};
+
+fn fixture(name: &str) -> Vec<u8> {
+    fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../eval/fixtures/synthetic")
+            .join(name),
+    )
+    .unwrap()
+}
+
+/// Independent base64 decoding of the only base64 body in fixtures 01 and 06.
+fn decoded_fixture(raw: &[u8]) -> Vec<u8> {
+    let mut lines = raw
+        .split(|&b| b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .skip_while(|line| *line != b"Content-Transfer-Encoding: base64")
+        .skip(2);
+    let base64 = lines
+        .by_ref()
+        .take_while(|line| !line.starts_with(b"--"))
+        .flatten();
+    let mut bits = 0u32;
+    let mut count = 0;
+    let mut decoded = Vec::new();
+    for &byte in base64.take_while(|&&b| b != b'=') {
+        let digit = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+            .iter()
+            .position(|&b| b == byte)
+            .unwrap();
+        bits = (bits << 6) | digit as u32;
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            decoded.push((bits >> count) as u8);
+        }
+    }
+    decoded
+}
+
+#[test]
+fn all_synthetic_intakes_store_the_expected_documents_in_order() {
+    // Cases and names from eval/fixtures/synthetic/expected.json.
+    let expected: [(&str, &[&str]); 14] = [
+        ("01-de-pdf-invoice.eml", &["Rechnung-RE-2026-1042.pdf"]),
+        ("02-en-pdf-invoice.eml", &["INV-2026-0815.pdf"]),
+        ("03-de-iso-date.eml", &["Rechnung_2026-0457.pdf"]),
+        ("04-de-long-date.eml", &["Abschlagsrechnung-2026-09.pdf"]),
+        ("05-en-month-boundary.eml", &["PP-3301.pdf"]),
+        ("06-de-scan-png.eml", &["Scan-Rechnung-W-778.png"]),
+        ("07-en-scan-pdf.eml", &["scan-0001.pdf"]),
+        ("08-de-inline-logo.eml", &["Rechnung-RE-2026-1077.pdf"]),
+        ("09-en-outlook-signature.eml", &["Invoice_DC-0101.pdf"]),
+        ("10-de-tracking-pixel.eml", &["Rechnung_2026-0311.pdf"]),
+        ("11-en-zero-documents-ics.eml", &[]),
+        ("12-de-zero-documents-plain.eml", &[]),
+        (
+            "13-de-multiple-documents.eml",
+            &[
+                "Rechnung-RE-2026-0612.pdf",
+                "Gutschrift-GS-2026-0031.pdf",
+                "Kassenbeleg.png",
+            ],
+        ),
+        ("14-de-undated-document.eml", &["Kostenvoranschlag.pdf"]),
+    ];
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let intakes = SqliteIntakeStore::open(dir.path()).unwrap();
+    let store = SqliteDocumentStore::open(dir.path()).unwrap();
+    let reader = MimeEmail::default();
+    let extract = ExtractDocuments::new(&intakes, &reader, &store, &SystemClock);
+    let source = MailSource::new("hex", "example.test", 993);
+    for (index, (file, names)) in expected.into_iter().enumerate() {
+        let raw = fixture(file);
+        let mail = IntakeAccepted {
+            id: EventId::generate(),
+            intake: IntakeId::generate(),
+            run: RunId::generate(),
+            category: Category::Er,
+            at: OccurredAt::from_unix_millis(1),
+            delivery: MailDelivery {
+                validity: UidValidity::new(1).unwrap(),
+                uid: Uid::new(index as u32 + 1).unwrap(),
+            },
+        };
+        intakes.accept(&source, &mail, &raw).unwrap();
+        let outcome = extract.extract(mail.intake).unwrap().unwrap();
+        if names.is_empty() {
+            assert_eq!(
+                outcome,
+                Extraction::Failed {
+                    run: mail.run,
+                    cause: IntakeFailure::NoDocuments
+                },
+                "{file}"
+            );
+            continue;
+        }
+        let Extraction::Extracted(ids) = outcome else {
+            panic!("{file}: {outcome:?}")
+        };
+        if matches!(index, 0 | 5) {
+            assert_eq!(ids, [DocumentId::derive(mail.intake, PartPosition::new(2))]);
+        }
+        let documents: Vec<_> = ids
+            .into_iter()
+            .map(|id| store.get(id).unwrap().unwrap().document)
+            .collect();
+        let actual: Vec<_> = documents
+            .iter()
+            .map(|document| document.name.as_deref().unwrap())
+            .collect();
+        assert_eq!(actual, names, "{file}");
+        if matches!(index, 0 | 5) {
+            assert_eq!(documents[0].bytes.as_ref(), decoded_fixture(&raw), "{file}");
+        }
+    }
+}
+
+type EligiblePart<'a> = (u32, DocumentType, Option<String>, Cow<'a, [u8]>);
+
+fn eligible(raw: &[u8]) -> Vec<EligiblePart<'_>> {
+    MimeEmail::default()
+        .parts(raw)
+        .unwrap()
+        .into_iter()
+        .filter_map(|part| {
+            DocumentType::eligible(
+                &part.declared_type,
+                part.name.as_deref(),
+                part.referenced_by_cid,
+                part.bytes.len(),
+            )
+            .map(|kind| {
+                (
+                    part.position.get(),
+                    kind,
+                    part.name.map(Cow::into_owned),
+                    part.bytes,
+                )
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn root_pdf_borrows_binary_and_encoded_names_are_decoded_without_sanitizing() {
+    let raw = b"Content-Type: Application/PDF\r\nContent-Disposition: inline; filename*=UTF-8''%20r%C3%A9sum%C3%A9.pdf%20\r\n\r\n%PDF-1.7\0\xff";
+    let docs = eligible(raw);
+    assert_eq!(
+        docs,
+        [(
+            0,
+            DocumentType::Pdf,
+            Some(" résumé.pdf ".into()),
+            Cow::Borrowed(b"%PDF-1.7\0\xff".as_slice())
+        )]
+    );
+    assert!(matches!(docs[0].3, Cow::Borrowed(_)));
+    let raw = b"Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"=?UTF-8?Q?r=C3=A9sum=C3=A9.PDF?=\"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n%PDF-1.7=00=FF=x";
+    assert_eq!(
+        eligible(raw),
+        [(
+            0,
+            DocumentType::Pdf,
+            Some("résumé.PDF".into()),
+            Cow::Borrowed(b"%PDF-1.7\0\xff=x".as_slice())
+        )]
+    );
+}
+
+#[test]
+fn only_the_root_html_body_can_reference_a_part_and_no_other_url_can() {
+    let mut raw = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/html\r\n\r\n<img src='CID:Logo%40X'><i style='background:url(cid:a%zz)'></i> https://x/cid:scan@x\r\n--b\r\nContent-Type: text/html\r\nContent-Disposition: attachment; filename=example.html\r\n\r\n<img src='cid:scan@x'>\r\n--b\r\nContent-Type: application/pdf\r\nContent-ID: <A%ZZ>\r\n\r\na\r\n--b\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\nContent-Disposition: attachment\r\n\r\n".to_vec();
+    raw.extend([b'x'; 10 * 1024]);
+    raw.extend(b"\r\n--b\r\nContent-Type: image/jpeg\r\nContent-ID: <scan@x>\r\nContent-Disposition: inline\r\n\r\n");
+    raw.extend([b'x'; 10 * 1024]);
+    raw.extend(b"\r\n--b\r\nContent-Type: image/jpeg\r\nContent-Disposition: inline\r\n\r\ntiny\r\n--b--\r\n");
+    let docs = eligible(&raw);
+    assert_eq!(
+        docs,
+        [(
+            5,
+            DocumentType::Jpeg,
+            None,
+            Cow::Borrowed([b'x'; 10 * 1024].as_slice())
+        )]
+    );
+    assert_eq!(docs[0].1.model_media_type(&docs[0].3), None);
+}
+
+#[test]
+fn forwarded_mail_is_not_extracted_and_does_not_shift_the_sibling_position() {
+    let nested = b"Content-Type: application/pdf\r\n\r\n%PDF-nested";
+    let mut raw = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: message/rfc822\r\n\r\n".to_vec();
+    raw.extend(nested);
+    let mut alone = raw.clone();
+    alone.extend(b"\r\n--b--\r\n");
+    assert!(eligible(&alone).is_empty());
+    raw.extend(b"\r\n--b\r\nContent-Type: message/rfc822\r\nContent-Transfer-Encoding: base64\r\n\r\nQ29udGVudC1UeXBlOiBhcHBsaWNhdGlvbi9wZGYNCg0KJVBERi1uZXN0ZWQ=\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-sibling\r\n--b--\r\n");
+    assert_eq!(
+        eligible(&raw),
+        [(
+            3,
+            DocumentType::Pdf,
+            None,
+            Cow::Borrowed(b"%PDF-sibling".as_slice())
+        )]
+    );
+
+    // Defective content inside a forwarded email does not make the outer MIME unreadable.
+    let raw = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: message/rfc822\r\n\r\nnot a nested header\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-sibling\r\n--b--\r\n";
+    assert_eq!(
+        eligible(raw),
+        [(
+            2,
+            DocumentType::Pdf,
+            None,
+            Cow::Borrowed(b"%PDF-sibling".as_slice())
+        )]
+    );
+}
+
+#[test]
+fn damaged_base64_keeps_decoded_bytes_and_intact_siblings() {
+    let raw = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: application/pdf\r\nContent-Transfer-Encoding: base64\r\n\r\nYW!Jj\r\n--b\r\nContent-Type: application/pdf\r\nContent-Transfer-Encoding: base64\r\n\r\nZGVm\r\n--b--\r\n";
+    assert_eq!(
+        eligible(raw),
+        [
+            (1, DocumentType::Pdf, None, Cow::Borrowed(b"abc".as_slice())),
+            (2, DocumentType::Pdf, None, Cow::Borrowed(b"def".as_slice())),
+        ]
+    );
+}
+
+#[test]
+fn partial_mime_and_parser_limits_are_unreadable() {
+    let reader = MimeEmail::default();
+    for raw in [b"just a body".as_slice(), b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-incomplete", b"Content-Type: multipart/mixed; boundary=b\r\n\r\nno delimiter"] {
+        assert!(reader.parts(raw).is_err());
+    }
+    let mut too_many = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n".to_vec();
+    for _ in 0..10_001 {
+        too_many.extend(b"--b\r\nContent-Type: application/pdf\r\n\r\na\r\n");
+    }
+    too_many.extend(b"--b--\r\n");
+    assert!(reader.parts(&too_many).is_err());
+    let mut deep = Vec::new();
+    for index in 0..65 {
+        deep.extend(
+            format!("Content-Type: multipart/mixed; boundary=b{index}\r\n\r\n--b{index}\r\n")
+                .bytes(),
+        );
+    }
+    deep.extend(b"Content-Type: application/pdf\r\n\r\na\r\n");
+    for index in (0..65).rev() {
+        deep.extend(format!("--b{index}--\r\n").bytes());
+    }
+    assert!(reader.parts(&deep).is_err());
+    let mut header_limit = b"Subject: ".to_vec();
+    header_limit.extend(vec![b'x'; 1 << 20]);
+    header_limit.extend(b"\r\nContent-Type: application/pdf\r\n\r\na");
+    assert!(reader.parts(&header_limit).is_err());
+}
+
+#[test]
+fn truncating_a_fixture_does_not_panic_or_yield_a_partial_document() {
+    let raw = fixture("01-de-pdf-invoice.eml");
+    let closing = raw
+        .windows(b"--=_hex_01_1--".len())
+        .rposition(|w| w == b"--=_hex_01_1--")
+        .unwrap();
+    let reader = MimeEmail::default();
+    for index in (0..closing).step_by(113) {
+        if let Ok(parts) = reader.parts(&raw[..index]) {
+            assert!(
+                parts
+                    .iter()
+                    .all(|part| part.declared_type != "application/pdf")
+            );
+        }
+    }
+}

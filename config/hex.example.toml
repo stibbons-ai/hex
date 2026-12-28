@@ -7,7 +7,7 @@
 socket = "/Users/you/.local/state/hex/hex.sock"
 
 # Accepting mail (README "Accept mail"). Without a [mailbox] table hex only serves status.
-# `state` is the private directory (yours, mode 700) holding accepted mail and its Intakes;
+# `state` is the private directory (yours, mode 700) holding accepted mail, Intakes and Documents;
 # every directory above it must belong to you or root and be writable by no one else (sticky
 # directories such as /tmp excepted).
 # state = "/Users/you/.local/state/hex"
