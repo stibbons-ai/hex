@@ -140,7 +140,9 @@ extension; without `MOVE` nothing is moved and the service keeps reporting why.
   `<state>/intake.sqlite` before the email is moved to `hex/accepted`, logged as `accepted:
   Intake intake_… pending (run run_…)`: the Intake ID names the work, the Run ID its first
   attempt. An email is never marked read and its flags are kept: it is fetched with
-  `BODY.PEEK[]` and moved with IMAP `MOVE`, never copied and deleted.
+  `BODY.PEEK[]` and moved with IMAP `MOVE`, never copied and deleted. The bytes kept are the
+  fetched body, complete, even when the server listed another `RFC822.SIZE` for it, as
+  Exchange does.
 - **Failed**: an email larger than `max_message_bytes` (25 MiB by default) can never be
   accepted. Its failure is recorded with its Run ID, logged as `INBOX <uidvalidity>/<uid>
   refused, failed run run_…`, and the email is moved to `hex/failed`. Its size is taken from
@@ -148,8 +150,8 @@ extension; without `MOVE` nothing is moved and the service keeps reporting why.
   is then not downloaded, and the email is moved after reconnecting. An oversized answer that
   is not certainly that email's body only ends the connection.
 - **Left in INBOX**: anything else that goes wrong (connection, timeout, a full disk, a refused
-  move, a body whose size differs from the server's listed `RFC822.SIZE`, or a listed size out
-  of range) leaves the email where it is, logged as `stays in INBOX, eligible again after …`,
+  move, an empty body for an email listed as nonempty, or a listed size out of range) leaves
+  the email where it is, logged as `stays in INBOX, eligible again after …`,
   to be tried again on the first INBOX scan after a growing delay (1 minute, doubling up to
   an hour) or after a restart, other mail at once. With IDLE
   and a quiet INBOX, scans come only every 5 minutes, so a retry may wait that long past its

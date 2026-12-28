@@ -116,6 +116,8 @@ struct State {
     trickle_record: Option<u32>,
     /// The trickled record was sent in full.
     trickled: bool,
+    /// The body fetch of this UID announces the whole email, then closes after half of it.
+    cut_fetch: Option<u32>,
 }
 
 impl State {
@@ -455,6 +457,10 @@ impl Session {
                         fetch
                     };
                     self.send(fetch.as_bytes())?;
+                    if self.lock().cut_fetch == Some(uid) {
+                        self.send(&raw[..raw.len() / 2])?;
+                        return Err(End::Closed);
+                    }
                     if self.lock().slow_fetch == Some(uid) {
                         for chunk in raw.chunks(raw.len().div_ceil(10)) {
                             sleep(Duration::from_millis(250));
@@ -1135,12 +1141,12 @@ fn replies_in_lower_case_still_list_fetch_and_move_the_email() {
 }
 
 #[test]
-fn a_body_of_another_size_than_listed_stays_in_inbox_while_other_mail_is_accepted() {
-    let (empty, short, long, other) = (
+fn a_body_of_another_size_than_listed_is_accepted_but_an_empty_or_cut_one_stays_in_inbox() {
+    let (empty, short, long, cut) = (
         email("empty", 5),
         email("short", 5),
         email("long", 5),
-        email("other", 5),
+        email("cut", 500),
     );
     let peer = Peer::start(
         "IMAP4rev1 MOVE IDLE",
@@ -1148,60 +1154,75 @@ fn a_body_of_another_size_than_listed_stays_in_inbox_while_other_mail_is_accepte
             message(1, vec![], empty.clone()),
             message(2, vec![], short.clone()),
             message(3, vec!["\\Seen"], long.clone()),
-            message(4, vec![], other.clone()),
+            message(4, vec![], cut.clone()),
         ],
     );
+    // Listed by the stored sizes, served shorter and longer, as Exchange may.
+    let shorter = short[..short.len() - 1].to_vec();
     let mut longer = long.clone();
     longer.extend_from_slice(b"extra");
-    peer.state().bodies = [
-        (1, Vec::new()),
-        (2, short[..short.len() - 1].to_vec()),
-        (3, longer),
-    ]
-    .into();
+    peer.state().bodies = [(1, Vec::new()), (2, shorter.clone()), (3, longer.clone())].into();
+    peer.state().cut_fetch = Some(4);
     let home = Home::new(&peer, "");
     let server = home.spawn();
-    peer.wait_for("the other email", |s| {
-        s.folder(ACCEPTED).len() == 1 && s.idling == 1
+    // The cut fetch ends the session; the next one finds 1 and 4 deferred.
+    peer.wait_for("both mismatched emails and a second session", |s| {
+        s.folder(ACCEPTED).len() == 2 && s.logins >= 2 && s.idling == 1
     });
     let log = server.stop();
-    for uid in 1..=3 {
-        assert!(
-            log.contains(&format!(
-                "INBOX {VALIDITY}/{uid} stays in INBOX, eligible again after 60s or a restart: \
-                 cannot fetch the email: the server reported an invalid email size"
-            )),
-            "{log}"
-        );
-    }
+    assert!(
+        log.contains(&format!(
+            "INBOX {VALIDITY}/1 stays in INBOX, eligible again after 60s or a restart: \
+             cannot fetch the email: the server reported an invalid email size"
+        )),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!("INBOX {VALIDITY}/4 stays in INBOX")),
+        "{log}"
+    );
     {
         let state = peer.state();
-        assert_eq!(state.folder(ACCEPTED)[0].raw, other);
-        assert_eq!(state.inbox().len(), 3);
+        // The peer moves the emails it stores; the store keeps the bytes it served.
+        assert_eq!(state.folder(ACCEPTED)[0].raw, short);
+        assert_eq!(state.folder(ACCEPTED)[1].raw, long);
+        assert_eq!(state.folder(ACCEPTED)[1].flags, ["\\Seen"]);
+        assert_eq!(
+            state.inbox(),
+            [
+                message(1, vec![], empty.clone()),
+                message(4, vec![], cut.clone())
+            ]
+        );
         assert!(state.folder(FAILED).is_empty());
-        // One session: an inconsistent size does not end it.
-        assert_eq!(state.logins, 1);
         assert!(
-            state.commands.iter().all(|c| !c.starts_with("UID MOVE 1 ")
-                && !c.starts_with("UID MOVE 2 ")
-                && !c.starts_with("UID MOVE 3 ")),
+            state
+                .commands
+                .iter()
+                .all(|c| !c.starts_with("UID MOVE 1 ") && !c.starts_with("UID MOVE 4 ")),
             "{:?}",
             state.commands
         );
     }
     {
+        // The exact bytes fetched are durable; nothing of the empty or cut email is.
         let (store, source) = home.store(&peer);
-        let intakes = store.intakes(&source).unwrap();
-        assert_eq!(intakes.len(), 1);
-        assert_eq!(intakes[0].raw, other);
+        let raws: Vec<_> = store
+            .intakes(&source)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.raw)
+            .collect();
+        assert_eq!(raws, [shorter.clone(), longer.clone()]);
         assert!(store.failures(&source).unwrap().is_empty());
     }
-    // Served whole after a restart, each is accepted with its exact bytes.
+    // Served whole after a restart, each is accepted once with its exact bytes.
     peer.state().bodies.clear();
+    peer.state().cut_fetch = None;
     let server = home.spawn();
     peer.wait_for("the rest", |s| s.folder(ACCEPTED).len() == 4);
     server.stop();
-    assert_eq!(peer.state().folder(ACCEPTED)[3].flags, ["\\Seen"]);
+    assert!(peer.state().inbox().is_empty());
     let (store, source) = home.store(&peer);
     let raws: Vec<_> = store
         .intakes(&source)
@@ -1209,7 +1230,7 @@ fn a_body_of_another_size_than_listed_stays_in_inbox_while_other_mail_is_accepte
         .into_iter()
         .map(|i| i.raw)
         .collect();
-    assert_eq!(raws, [other, empty, short, long]);
+    assert_eq!(raws, [shorter, longer, empty, cut]);
 }
 
 #[test]

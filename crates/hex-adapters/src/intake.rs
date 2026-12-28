@@ -208,7 +208,7 @@ fn trusted_above(dir: &Path, owner: u32) -> bool {
     dir.ancestors().skip(1).all(|ancestor| {
         fs::symlink_metadata(ancestor).is_ok_and(|meta| {
             (meta.uid() == owner || meta.uid() == 0)
-                && (meta.mode() & 0o022 == 0 || meta.mode() & u32::from(libc::S_ISVTX) != 0)
+                && (meta.mode() & 0o022 == 0 || meta.mode() & 0o1000 != 0)
         })
     })
 }

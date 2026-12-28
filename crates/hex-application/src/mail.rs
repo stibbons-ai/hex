@@ -278,8 +278,10 @@ impl<'a> AcceptMail<'a> {
             }
             None if listed.size > self.limit => self.refuse(delivery, listed.size)?,
             None => match inbox.fetch(delivery, self.limit) {
-                // A body of another size than listed is not certainly the complete email.
-                Ok(raw) if raw.len() as u64 != listed.size => {
+                // The literal is self-delimiting, so its bytes are the email even when some
+                // servers (Exchange) list another RFC822.SIZE; an empty one for a nonempty
+                // listing is not certainly the email.
+                Ok(raw) if raw.is_empty() && listed.size > 0 => {
                     return Err(AcceptFailed::Mail(MailError::InvalidSize {
                         during: "fetch the email",
                     }));
@@ -356,6 +358,7 @@ mod tests {
         calls: Vec<Call>,
         fetch_fails: bool,
         move_refused: bool,
+        empty_body: bool,
     }
 
     impl InboxSession for FakeInbox {
@@ -371,7 +374,12 @@ mod tests {
                     cause: ConnectionCause::TimedOut,
                 });
             }
-            let raw = vec![b'x'; delivery.uid.get() as usize];
+            let len = if self.empty_body {
+                0
+            } else {
+                delivery.uid.get()
+            };
+            let raw = vec![b'x'; len as usize];
             if raw.len() as u64 > limit {
                 return Err(MailError::TooLarge {
                     size: raw.len() as u64,
@@ -663,22 +671,39 @@ mod tests {
     }
 
     #[test]
-    fn a_body_of_another_size_than_listed_or_an_invalid_size_records_and_moves_nothing() {
+    fn a_nonempty_body_of_another_size_than_listed_is_accepted_with_its_exact_bytes() {
         let store = FakeStore::default();
         let mut inbox = FakeInbox::default();
-        // The body of UID 5 has 5 bytes: listed as empty, shorter or longer, it is not taken.
-        for listed in [0, 4, 6] {
-            let failed = accept(&store, &mut inbox, 5, listed).unwrap_err();
+        // UIDs 4 and 6 send 4 and 6 bytes, listed as 5: longer and shorter than listed.
+        for uid in [4, 6] {
+            let recorded = accept(&store, &mut inbox, uid, 5).unwrap();
             assert!(
-                matches!(
-                    failed,
-                    AcceptFailed::Mail(MailError::InvalidSize {
-                        during: "fetch the email"
-                    })
-                ) && !failed.ends_session(),
-                "{failed:?}"
+                matches!(recorded, Recorded::Accepted { .. }),
+                "{recorded:?}"
             );
         }
+        let outcomes = store.outcomes.borrow();
+        assert_eq!(outcomes[0].2, b"xxxx");
+        assert_eq!(outcomes[1].2, b"xxxxxx");
+    }
+
+    #[test]
+    fn an_empty_body_for_a_nonempty_listing_or_an_invalid_size_records_and_moves_nothing() {
+        let store = FakeStore::default();
+        let mut inbox = FakeInbox {
+            empty_body: true,
+            ..FakeInbox::default()
+        };
+        let failed = accept(&store, &mut inbox, 5, 5).unwrap_err();
+        assert!(
+            matches!(
+                failed,
+                AcceptFailed::Mail(MailError::InvalidSize {
+                    during: "fetch the email"
+                })
+            ) && !failed.ends_session(),
+            "{failed:?}"
+        );
         // Beyond any size a mailbox reports: never fetched, never refused as too large.
         let invalid = accept(&store, &mut inbox, 6, 9_223_372_036_854_775_808).unwrap_err();
         assert_eq!(
@@ -686,12 +711,13 @@ mod tests {
             "cannot list INBOX: the server reported an invalid email size"
         );
         assert!(store.outcomes.borrow().is_empty());
-        assert_eq!(
-            inbox.calls,
-            (0..3).map(|_| Call::Fetch(delivery(5))).collect::<Vec<_>>()
+        assert_eq!(inbox.calls, [Call::Fetch(delivery(5))]);
+        // The same session then accepts an empty email listed as empty.
+        let recorded = accept(&store, &mut inbox, 7, 0).unwrap();
+        assert!(
+            matches!(recorded, Recorded::Accepted { .. }),
+            "{recorded:?}"
         );
-        // The same session then accepts mail listed by its true size.
-        assert!(accept(&store, &mut inbox, 5, 5).is_ok());
-        assert_eq!(store.outcomes.borrow().len(), 1);
+        assert_eq!(store.outcomes.borrow()[0].2, b"");
     }
 }
