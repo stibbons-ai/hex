@@ -224,17 +224,36 @@ fn collect_references(mut html: &str, references: &mut HashSet<String>) {
                         collect_css_references(value, references);
                     }
                 }
-                if tag.eq_ignore_ascii_case("style") {
+                if [
+                    "style",
+                    "script",
+                    "title",
+                    "textarea",
+                    "xmp",
+                    "iframe",
+                    "noembed",
+                    "noframes",
+                    "plaintext",
+                ]
+                .iter()
+                .any(|name| tag.eq_ignore_ascii_case(name))
+                {
+                    // shortcut: skip to the matching end tag; use an HTML tokenizer if browser equivalence is needed.
                     let end = html
-                        .match_indices('<')
+                        .match_indices("</")
                         .find_map(|(at, _)| {
-                            let close = html.as_bytes().get(at + 1..at + 8)?;
-                            (close[..6].eq_ignore_ascii_case(b"/style")
-                                && (close[6] == b'>' || close[6].is_ascii_whitespace()))
+                            let (name, rest) =
+                                html.as_bytes()[at + 2..].split_at_checked(tag.len())?;
+                            (name.eq_ignore_ascii_case(tag.as_bytes())
+                                && rest.first().is_some_and(|&byte| {
+                                    matches!(byte, b'>' | b'/') || byte.is_ascii_whitespace()
+                                }))
                             .then_some(at)
                         })
                         .unwrap_or(html.len());
-                    collect_css_references(&html[..end], references);
+                    if tag.eq_ignore_ascii_case("style") {
+                        collect_css_references(&html[..end], references);
+                    }
                     html = &html[end..];
                 }
                 break;

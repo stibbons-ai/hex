@@ -251,6 +251,29 @@ fn cid_is_a_reference_only_at_the_start_of_an_attribute_or_css_url() {
             false,
         ),
         ("see cid:bill", "bill", false),
+        (
+            r#"<script>const s = '<img src="cid:bill">';</script>"#,
+            "bill",
+            false,
+        ),
+        ("<textarea><img src=cid:bill></textarea>", "bill", false),
+        ("<title><img src=cid:bill></title>", "bill", false),
+        ("<TITLE><img src=cid:bill></Title>", "bill", false),
+        ("<title><img src=cid:bill>", "bill", false),
+        ("<title></titles><img src=cid:bill></title>", "bill", false),
+        ("<xmp><img src=cid:bill></xmp>", "bill", false),
+        ("<iframe><img src=cid:bill></iframe>", "bill", false),
+        ("<noembed><img src=cid:bill></noembed>", "bill", false),
+        ("<noframes><img src=cid:bill></noframes>", "bill", false),
+        ("<plaintext><img src=cid:bill>", "bill", false),
+        ("<title>x</title><img src=cid:bill>", "bill", true),
+        (
+            "<script>if (a<b) {}</script><img src=cid:bill>",
+            "bill",
+            true,
+        ),
+        ("<textarea></textarea/><img src=cid:bill>", "bill", true),
+        ("<iframe src=cid:bill></iframe>", "bill", true),
         (r#"<img src="cid:">"#, "bill", false),
         (r#"<img src="cid:bill"#, "bill", false),
         (r#"<img src="cid:bill""#, "bill", false),
@@ -287,6 +310,15 @@ fn cid_is_a_reference_only_at_the_start_of_an_attribute_or_css_url() {
 #[test]
 fn a_link_query_does_not_hide_a_pdf_from_extraction() {
     let raw = mail_with_cid_and_two_pdfs(r#"<a href="https://foo/?q=cid:bill">x</a>"#, "bill");
+    assert_stored(raw.as_bytes(), &[(2, b"%PDF-first"), (3, b"%PDF-second")]);
+}
+
+#[test]
+fn html_element_text_does_not_hide_a_pdf_from_extraction() {
+    let raw = mail_with_cid_and_two_pdfs(
+        r#"<script>const s = '<img src="cid:bill">';</script>"#,
+        "bill",
+    );
     assert_stored(raw.as_bytes(), &[(2, b"%PDF-first"), (3, b"%PDF-second")]);
 }
 
