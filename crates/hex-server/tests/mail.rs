@@ -105,10 +105,10 @@ struct State {
     validity: u32,
     /// `SELECT` reports no UIDVALIDITY.
     omit_validity: bool,
-    /// The next SELECT reports this UIDVALIDITY before the usual one.
-    extra_validity: Option<u32>,
-    /// The next body fetch is followed by a new UIDVALIDITY, as if INBOX were recreated.
-    revalidate_on_fetch: Option<u32>,
+    /// Raw UIDVALIDITY lines replacing the usual one for the next SELECT.
+    select_validity_reply: Option<String>,
+    /// The next body fetch announces a recreated INBOX with this UIDVALIDITY and raw reply.
+    revalidate_on_fetch: Option<(u32, &'static str)>,
     /// `RFC822.SIZE` reports 1 byte for the email of this UID.
     underreport: Option<u32>,
     /// Replies name `SEARCH`, `FETCH` and their items and UIDVALIDITY in lower case.
@@ -373,10 +373,9 @@ impl Session {
                     self.selected = true;
                     let mut state = self.lock();
                     let exists = state.inbox().len();
-                    let extra = state.extra_validity.take().map_or_else(String::new, |n| {
-                        format!("* OK [uidvalidity {n}] UIDs valid\r\n")
-                    });
-                    let validity = if state.omit_validity {
+                    let validity = if let Some(reply) = state.select_validity_reply.take() {
+                        reply
+                    } else if state.omit_validity {
                         String::new()
                     } else {
                         let code = if state.lowercase {
@@ -388,7 +387,7 @@ impl Session {
                     };
                     format!(
                         "* {exists} EXISTS\r\n* FLAGS (\\Seen \\Flagged)\r\n\
-                         {extra}{validity}{tag} OK [READ-WRITE] selected\r\n"
+                         {validity}{tag} OK [READ-WRITE] selected\r\n"
                     )
                 }
                 ["UID", "SEARCH", "ALL"] if self.selected => {
@@ -500,12 +499,9 @@ impl Session {
                     }
                     let revalidated = self.lock().revalidate_on_fetch.take();
                     match revalidated {
-                        Some(validity) => {
+                        Some((validity, reply)) => {
                             self.changed(|state| state.validity = validity);
-                            format!(
-                                ")\r\n* OK [UidValidity {validity}] INBOX recreated\r\n\
-                                 {tag} OK done\r\n"
-                            )
+                            format!(")\r\n{reply}{tag} OK done\r\n")
                         }
                         None => format!(")\r\n{tag} OK done\r\n"),
                     }
@@ -2053,10 +2049,18 @@ fn without_a_uidvalidity_no_email_is_read_or_touched() {
 
 #[test]
 fn a_new_uidvalidity_mid_session_voids_the_fetched_email_before_any_move() {
+    uidvalidity_during_fetch("* OK [UidValidity 4000000001] INBOX recreated\r\n");
+}
+
+#[test]
+fn an_invalid_uidvalidity_mid_session_voids_the_fetched_email_before_any_move() {
+    uidvalidity_during_fetch("* OK [UIDVALIDITY bogus] INBOX recreated\r\n");
+}
+
+fn uidvalidity_during_fetch(reply: &'static str) {
     let raw = email("revalidated", 5);
     let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(1, vec![], raw.clone())]);
-    const NEW: u32 = 4_000_000_001;
-    peer.state().revalidate_on_fetch = Some(NEW);
+    peer.state().revalidate_on_fetch = Some((RECREATED_VALIDITY, reply));
     let home = Home::new(&peer, "");
     let server = home.spawn();
     peer.wait_for("the email under the new UIDVALIDITY", |s| {
@@ -2089,27 +2093,67 @@ fn a_new_uidvalidity_mid_session_voids_the_fetched_email_before_any_move() {
     let (store, source) = home.store(&peer);
     let intakes = store.intakes(&source).unwrap();
     assert_eq!(intakes.len(), 1);
-    assert_eq!(intakes[0].delivery.validity.get(), NEW);
+    assert_eq!(intakes[0].delivery.validity.get(), RECREATED_VALIDITY);
 }
 
 const RECREATED_VALIDITY: u32 = 4_000_000_001;
 
 #[test]
 fn after_a_new_uidvalidity_a_reused_uid_is_never_moved_on_the_old_outcome() {
-    reused_uid_after_select(None);
+    reused_uid_after_select(None, false);
 }
 
 #[test]
 fn conflicting_select_uidvalidities_end_the_session_without_touching_mail() {
-    reused_uid_after_select(Some(VALIDITY));
+    reused_uid_after_select(
+        Some(format!(
+            "* OK [uidvalidity {VALIDITY}]\r\n* OK [UIDVALIDITY {RECREATED_VALIDITY}]\r\n"
+        )),
+        true,
+    );
 }
 
 #[test]
 fn equal_select_uidvalidities_do_not_end_the_session() {
-    reused_uid_after_select(Some(RECREATED_VALIDITY));
+    reused_uid_after_select(
+        Some(format!(
+            "* OK [uidvalidity {RECREATED_VALIDITY}]\r\n* OK [UIDVALIDITY {RECREATED_VALIDITY}]\r\n"
+        )),
+        false,
+    );
 }
 
-fn reused_uid_after_select(extra_validity: Option<u32>) {
+#[test]
+fn select_uidvalidity_with_trailing_space_ends_the_session() {
+    reused_uid_after_select(
+        Some(format!(
+            "* OK [uidvalidity {VALIDITY}]\r\n* OK [UIDVALIDITY {RECREATED_VALIDITY} ]\r\n"
+        )),
+        true,
+    );
+}
+
+#[test]
+fn select_uidvalidity_with_nondigits_after_a_valid_code_ends_the_session() {
+    reused_uid_after_select(
+        Some(format!(
+            "* OK [uidvalidity {VALIDITY}]\r\n* OK [UIDVALIDITY bogus]\r\n"
+        )),
+        true,
+    );
+}
+
+#[test]
+fn select_uidvalidity_with_nondigits_before_a_valid_code_ends_the_session() {
+    reused_uid_after_select(
+        Some(format!(
+            "* OK [UIDVALIDITY bogus]\r\n* OK [uidvalidity {VALIDITY}]\r\n"
+        )),
+        true,
+    );
+}
+
+fn reused_uid_after_select(validity_reply: Option<String>, rejected: bool) {
     let old = email("old", 5);
     let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(7, vec![], old.clone())]);
     peer.state().hold_moves = true;
@@ -2124,7 +2168,7 @@ fn reused_uid_after_select(extra_validity: Option<u32>) {
         let mut state = peer.state();
         state.hold_moves = false;
         state.validity = RECREATED_VALIDITY;
-        state.extra_validity = extra_validity;
+        state.select_validity_reply = validity_reply;
         state
             .folders
             .insert("INBOX".to_owned(), vec![message(7, vec![], new.clone())]);
@@ -2137,7 +2181,7 @@ fn reused_uid_after_select(extra_validity: Option<u32>) {
     let log = server.stop();
     let state = peer.state();
     let commands = &state.commands[restart..];
-    if extra_validity == Some(VALIDITY) {
+    if rejected {
         let select = commands.iter().position(|c| c == "SELECT INBOX").unwrap();
         assert_eq!(commands[select + 1], "CAPABILITY", "{commands:?}");
         assert!(

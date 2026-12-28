@@ -300,14 +300,15 @@ impl<'a> ImapMailbox<'a> {
         session.idle = capabilities.contains("IDLE");
         let selected = session.command("select INBOX", "SELECT INBOX", MAX_LITERAL, None)?;
         selected.ok("select INBOX")?;
+        // `notice` has already rejected malformed codes.
         let mut validities = selected
             .untagged
             .iter()
-            .filter_map(|line| uid_validity(line));
-        let Some(validity) = validities.next().and_then(UidValidity::new) else {
+            .filter_map(|line| uid_validity(line)?.ok());
+        let Some(validity) = validities.next() else {
             return Err(connection("select INBOX", ConnectionCause::Protocol));
         };
-        if validities.any(|other| other != validity.get()) {
+        if validities.any(|other| other != validity) {
             return Err(connection("select INBOX", ConnectionCause::Protocol));
         }
         session.validity = Some(validity);
@@ -355,15 +356,37 @@ fn quoted(text: &str) -> String {
     out
 }
 
-/// The number in `* OK [UIDVALIDITY 42] …`.
-fn uid_validity(line: &[u8]) -> Option<u32> {
-    const PREFIX: &[u8] = b"* OK [UIDVALIDITY ";
-    let (prefix, rest) = line.split_at_checked(PREFIX.len())?;
-    if !prefix.eq_ignore_ascii_case(PREFIX) {
+/// An untagged UIDVALIDITY code, distinguished from unrelated lines even when malformed.
+fn uid_validity(line: &[u8]) -> Option<Result<UidValidity, ()>> {
+    const CODE: &[u8] = b"[UIDVALIDITY";
+    let blank = |b| matches!(b, b' ' | b'\t');
+    let line = line.strip_prefix(b"* ")?;
+    let (status, rest) = line.split_at(line.iter().position(|&b| blank(b))?);
+    if status.is_empty() {
         return None;
     }
-    let end = rest.iter().position(|&b| b == b']')?;
-    std::str::from_utf8(&rest[..end]).ok()?.parse().ok()
+    let code = &rest[rest.iter().position(|&b| !blank(b))?..];
+    let (name, value) = code.split_at_checked(CODE.len())?;
+    // RFC 3501 atom characters (excluding list wildcards and response specials).
+    let atom = |b: u8| b.is_ascii_graphic() && !b"(){%*]".contains(&b);
+    if !name.eq_ignore_ascii_case(CODE) || value.first().copied().is_some_and(atom) {
+        return None;
+    }
+
+    if !status.eq_ignore_ascii_case(b"OK") || rest.len() != code.len() + 1 || rest[0] != b' ' {
+        return Some(Err(()));
+    }
+    let parsed = (|| {
+        let value = value.strip_prefix(b" ")?;
+        let end = value.iter().position(|&b| b == b']')?;
+        let digits = &value[..end];
+        let text = &value[end + 1..];
+        if !digits.iter().all(u8::is_ascii_digit) || (!text.is_empty() && !text.starts_with(b" ")) {
+            return None;
+        }
+        UidValidity::new(std::str::from_utf8(digits).ok()?.parse().ok()?)
+    })();
+    Some(parsed.ok_or(()))
 }
 
 fn connection(during: &'static str, cause: ConnectionCause) -> MailError {
@@ -706,12 +729,14 @@ impl ImapSession<'_> {
         Ok(tag)
     }
 
-    /// Notes an untagged line, whenever the server sends it: a growth of INBOX, or a new
-    /// UIDVALIDITY, which voids the selected UIDs and so ends the session.
+    /// Notes an untagged line. An invalid or changed UIDVALIDITY ends the session.
     fn notice(&mut self, line: &[u8], during: &'static str) -> Result<(), MailError> {
-        if let Some(validity) = uid_validity(line)
-            && self.validity.is_some_and(|v| v.get() != validity)
-        {
+        let invalid = match uid_validity(line) {
+            Some(Ok(validity)) => self.validity.is_some_and(|v| v != validity),
+            Some(Err(())) => true,
+            None => false,
+        };
+        if invalid {
             self.conn.broken = true;
             return Err(connection(during, ConnectionCause::Protocol));
         }
@@ -762,11 +787,11 @@ impl ImapSession<'_> {
                 };
                 return Ok(reply);
             }
+            self.notice(line, during)?;
             if line.starts_with(b"* BYE") {
                 self.conn.broken = true;
                 return Err(connection(during, ConnectionCause::Closed));
             }
-            self.notice(line, during)?;
             match body {
                 Some(uid) if !reply.fetched.is_empty() || response.body(uid).is_none() => {}
                 _ => {
@@ -1512,9 +1537,51 @@ mod tests {
     #[test]
     fn quoted_strings_escape_quotes_and_backslashes() {
         assert_eq!(quoted(r#"a"b\c"#), r#""a\"b\\c""#);
-        assert_eq!(
-            uid_validity(b"* ok [UidValidity 3857529045] UIDs valid"),
-            Some(3_857_529_045)
-        );
+    }
+
+    #[test]
+    fn uidvalidity_distinguishes_invalid_codes_from_other_responses() {
+        let cases: &[(&[u8], _)] = &[
+            (
+                b"* ok [UidValidity 3857529045] UIDs valid",
+                Some(Ok(3_857_529_045)),
+            ),
+            (b"* OK [UIDVALIDITY 1]", Some(Ok(1))),
+            (b"* OK [UIDVALIDITY 4294967295]", Some(Ok(u32::MAX))),
+            (b"* OK [UIDVALIDITY]", Some(Err(()))),
+            (b"* OK [UIDVALIDITY ]", Some(Err(()))),
+            (b"* OK [UIDVALIDITY 0]", Some(Err(()))),
+            (b"* OK [UIDVALIDITY 4294967296]", Some(Err(()))),
+            (b"* OK [UIDVALIDITY +5]", Some(Err(()))),
+            (b"* OK [UIDVALIDITY -5]", Some(Err(()))),
+            (b"* OK [UIDVALIDITY 5 ]", Some(Err(()))),
+            (b"* OK [UIDVALIDITY  5]", Some(Err(()))),
+            (b"* OK  [UIDVALIDITY 5]", Some(Err(()))),
+            (b"* OK\t[UIDVALIDITY 5]", Some(Err(()))),
+            (b"* OK [UIDVALIDITY\t5]", Some(Err(()))),
+            (b"* OK [UIDVALIDITY bogus]", Some(Err(()))),
+            (b"* OK [UIDVALIDITY \xff]", Some(Err(()))),
+            (b"* OK [UIDVALIDITY", Some(Err(()))),
+            (b"* OK [UIDVALIDITY 5", Some(Err(()))),
+            (b"* OK [UIDVALIDITY 5]text", Some(Err(()))),
+            (b"* NO [UIDVALIDITY 5]", Some(Err(()))),
+            (b"* BYE [UIDVALIDITY 5]", Some(Err(()))),
+            (b"* OTHER [UIDVALIDITY 5]", Some(Err(()))),
+            (b"* OK [UIDVALIDITYX 1]", None),
+            (b"* OK [UIDVALIDITY-OTHER 1]", None),
+            (b"* OK [UIDNEXT 4]", None),
+            (b"* OK see [UIDVALIDITY 5]", None),
+            (b"* 1 EXISTS", None),
+            (b"* 1 FETCH (X \"[UIDVALIDITY 5]\")", None),
+            (b"h1 OK [UIDVALIDITY 5]", None),
+        ];
+        for &(line, expected) in cases {
+            assert_eq!(
+                uid_validity(line).map(|result| result.map(UidValidity::get)),
+                expected,
+                "{:?}",
+                String::from_utf8_lossy(line)
+            );
+        }
     }
 }
