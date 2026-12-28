@@ -377,7 +377,9 @@ fn scanning_pending_intakes_advances_past_corruption_in_acceptance_order() {
     let source = MailSource::new("hex", "imap.example.com", 993);
     let healthy = accepted(delivery(1, 3));
     let later = accepted(delivery(1, 2));
-    drop(SqliteIntakeStore::open(dir.path()).unwrap());
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    assert_eq!(store.last_pending().unwrap(), 0);
+    drop(store);
     rusqlite::Connection::open(&path)
         .unwrap()
         .execute(
@@ -387,18 +389,25 @@ fn scanning_pending_intakes_advances_past_corruption_in_acceptance_order() {
         )
         .unwrap();
     let store = SqliteIntakeStore::open(dir.path()).unwrap();
-    store.accept(&source, &healthy, b"raw").unwrap();
     let (position, corrupt) = store.next_pending(0).unwrap().unwrap();
     let error = corrupt.unwrap_err();
     assert!(matches!(error, LedgerError::Corrupt("intake id")));
     assert_eq!(error.to_string(), "stored intake id is invalid");
+    assert_eq!(store.last_pending().unwrap(), position);
+
+    store.accept(&source, &healthy, b"raw").unwrap();
+    let (first, row) = store.next_pending(position).unwrap().unwrap();
+    assert_eq!(row.unwrap(), healthy.intake);
+    assert_eq!(store.last_pending().unwrap(), first);
 
     store.accept(&source, &later, b"raw").unwrap();
-    let (position, row) = store.next_pending(position).unwrap().unwrap();
-    assert_eq!(row.unwrap(), healthy.intake);
-    let (position, row) = store.next_pending(position).unwrap().unwrap();
+    let (last, row) = store.next_pending(first).unwrap().unwrap();
     assert_eq!(row.unwrap(), later.intake);
-    assert!(store.next_pending(position).unwrap().is_none());
+    assert_eq!(store.last_pending().unwrap(), last);
+    assert!(store.next_pending(last).unwrap().is_none());
+
+    store.record_extracted(later.intake, later.run).unwrap();
+    assert_eq!(store.last_pending().unwrap(), first);
 }
 
 #[test]

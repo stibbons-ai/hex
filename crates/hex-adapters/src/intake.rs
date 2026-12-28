@@ -445,6 +445,17 @@ impl SqliteIntakeStore {
 }
 
 impl IntakeWork for SqliteIntakeStore {
+    fn last_pending(&self) -> Result<i64, LedgerError> {
+        self.connection()
+            .query_row(
+                "SELECT coalesce((SELECT rowid FROM intakes
+                 WHERE state = 'pending' ORDER BY rowid DESC LIMIT 1), 0)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(storage("list pending Intakes"))
+    }
+
     fn next_pending(&self, after: i64) -> Result<Option<PendingIntakeRow>, LedgerError> {
         let during = "list pending Intakes";
         let connection = self.connection();

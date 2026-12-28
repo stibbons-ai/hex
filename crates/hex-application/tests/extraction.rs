@@ -40,6 +40,10 @@ impl Intake {
 }
 
 impl IntakeWork for Intake {
+    fn last_pending(&self) -> Result<i64, LedgerError> {
+        unreachable!()
+    }
+
     fn next_pending(
         &self,
         _: i64,

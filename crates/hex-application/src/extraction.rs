@@ -77,6 +77,8 @@ pub trait DocumentStore {
 pub type PendingIntakeRow = (i64, Result<IntakeId, LedgerError>);
 
 pub trait IntakeWork {
+    /// The newest pending scan position, or 0 when none are pending.
+    fn last_pending(&self) -> Result<i64, LedgerError>;
     /// Start at 0, then pass back each opaque position, even for a corrupt row.
     fn next_pending(&self, after: i64) -> Result<Option<PendingIntakeRow>, LedgerError>;
     /// The current run and raw email, only while this Intake is pending.

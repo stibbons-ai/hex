@@ -3,7 +3,7 @@
 use std::fmt::{self, Write};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hex_adapters::clock::SystemClock;
 use hex_adapters::diagnose;
@@ -27,6 +27,7 @@ pub(crate) fn run(
     let reader = MimeEmail::default();
     let mut documents = None;
     while !stop.is_stopped() {
+        let started = Instant::now();
         if documents.is_none() {
             match SqliteDocumentStore::open(state) {
                 Ok(store) => documents = Some(store),
@@ -35,13 +36,22 @@ pub(crate) fn run(
                 ),
             }
         }
-        if let Some(store) = &documents {
+        if let Some(store) = &documents
+            && !stop.is_stopped()
+        {
+            let last = match intakes.last_pending() {
+                Ok(last) => last,
+                Err(error) => {
+                    diagnose!("hex-server: cannot scan pending Intakes: {error}");
+                    0
+                }
+            };
             let extract = ExtractDocuments::new(intakes, &reader, store, &SystemClock);
             let mut after = 0;
-            while !stop.is_stopped() {
+            while after < last && !stop.is_stopped() {
                 let (position, row) = match intakes.next_pending(after) {
-                    Ok(Some(row)) => row,
-                    Ok(None) => break,
+                    Ok(Some((position, row))) if position <= last => (position, row),
+                    Ok(_) => break,
                     Err(error) => {
                         diagnose!("hex-server: cannot scan pending Intakes: {error}");
                         break;
@@ -74,7 +84,10 @@ pub(crate) fn run(
                 }
             }
         }
-        if !stop.is_stopped() && woken.recv_timeout(retry) == Err(RecvTimeoutError::Disconnected) {
+        if !stop.is_stopped()
+            && woken.recv_timeout(retry.saturating_sub(started.elapsed()))
+                == Err(RecvTimeoutError::Disconnected)
+        {
             return;
         }
     }
@@ -151,18 +164,24 @@ mod tests {
     const BOUND: Duration = Duration::from_secs(2);
     const PDF: &[u8] = b"Content-Type: application/pdf\r\n\r\n%PDF-test";
 
-    struct Work<P, L, R> {
+    struct Work<H, P, L, R> {
+        last: H,
         scan: P,
         load: L,
         finish: R,
     }
 
-    impl<P, L, R> IntakeWork for Work<P, L, R>
+    impl<H, P, L, R> IntakeWork for Work<H, P, L, R>
     where
+        H: Fn() -> Result<i64, LedgerError>,
         P: Fn(i64) -> Result<Option<PendingIntakeRow>, LedgerError>,
         L: Fn(IntakeId) -> Result<Option<(RunId, Vec<u8>)>, LedgerError>,
         R: Fn(IntakeId, RunId),
     {
+        fn last_pending(&self) -> Result<i64, LedgerError> {
+            (self.last)()
+        }
+
         fn next_pending(&self, after: i64) -> Result<Option<PendingIntakeRow>, LedgerError> {
             (self.scan)(after)
         }
@@ -203,20 +222,24 @@ mod tests {
         let result = thread::scope(|scope| {
             let path = dir.path();
             scope.spawn(move || {
-                let scan = Cell::new(0);
+                let pass = Cell::new(0);
                 let failures = Cell::new(0);
                 let work = Work {
-                    scan: |after| {
-                        if after == 0 {
-                            scan.set(scan.get() + 1);
+                    last: || {
+                        pass.set(pass.get() + 1);
+                        match pass.get() {
+                            1 => Err(LedgerError::InUse),
+                            4 => Ok(3),
+                            _ => Ok(2),
                         }
-                        match (scan.get(), after) {
-                            (1, 0) => Err(LedgerError::InUse),
-                            (2 | 3, 0) => Ok(Some((1, Err(LedgerError::Corrupt("intake id"))))),
-                            (2 | 3, 1) => Ok(Some((2, Ok(bad)))),
-                            (3, 2) => Ok(Some((3, Ok(healthy)))),
-                            _ => Ok(None),
-                        }
+                    },
+                    scan: |after| match (pass.get(), after) {
+                        (1, _) => panic!("scanned after the high-water mark failed"),
+                        (2, 0) => Err(LedgerError::InUse),
+                        (3 | 4, 0) => Ok(Some((1, Err(LedgerError::Corrupt("intake id"))))),
+                        (3 | 4, 1) => Ok(Some((2, Ok(bad)))),
+                        (4, 2) => Ok(Some((3, Ok(healthy)))),
+                        _ => Ok(None),
                     },
                     load: |id| {
                         if id == bad {
@@ -234,6 +257,77 @@ mod tests {
             result
         });
         assert_eq!(result.unwrap(), (healthy, attempt, 2));
+    }
+
+    #[test]
+    fn new_arrivals_do_not_extend_the_pass_or_starve_retries() {
+        let dir = state();
+        let stop = Stop::new();
+        let ids = [(); 4].map(|()| IntakeId::generate());
+        let attempt = RunId::generate();
+        let newest = Cell::new(2);
+        let attempts = std::cell::RefCell::new(Vec::new());
+        let (wake, woken) = sync_channel(1);
+        let work = Work {
+            last: || Ok(newest.get()),
+            scan: |after: i64| {
+                let position = if after == 0 {
+                    1
+                } else {
+                    (after + 1).max(newest.get())
+                };
+                Ok((position <= newest.get()).then(|| (position, Ok(ids[position as usize - 1]))))
+            },
+            load: |id| {
+                attempts.borrow_mut().push(id);
+                if id == ids[0] {
+                    Err(LedgerError::InUse)
+                } else {
+                    Ok(Some((attempt, PDF.to_vec())))
+                }
+            },
+            finish: |id, _| {
+                if id == ids[3] {
+                    stop.trigger();
+                } else {
+                    newest.set(newest.get() + 1);
+                    let _ = wake.try_send(());
+                }
+            },
+        };
+        run(dir.path(), &work, woken, &stop, BOUND);
+        let [bad, first, second, third] = ids;
+        assert_eq!(attempts.into_inner(), [bad, first, bad, second, bad, third]);
+    }
+
+    #[test]
+    fn retry_timeout_counts_time_spent_in_the_pass() {
+        let dir = state();
+        let stop = Stop::new();
+        let id = IntakeId::generate();
+        let retry = Duration::from_secs(1);
+        let (_wake, woken) = sync_channel(1);
+        let (_held, hold) = channel::<()>();
+        let ended = Cell::new(None::<Instant>);
+        let gap = Cell::new(None);
+        let work = Work {
+            last: || Ok(1),
+            scan: |after| Ok((after == 0).then_some((1, Ok(id)))),
+            load: |_| {
+                if let Some(ended) = ended.get() {
+                    gap.set(Some(ended.elapsed()));
+                    stop.trigger();
+                } else {
+                    assert_eq!(hold.recv_timeout(retry), Err(RecvTimeoutError::Timeout));
+                    ended.set(Some(Instant::now()));
+                }
+                Err(LedgerError::InUse)
+            },
+            finish: |_, _| unreachable!(),
+        };
+        run(dir.path(), &work, woken, &stop, retry);
+        let gap = gap.get().unwrap();
+        assert!(gap < retry.mul_f32(0.75), "second attempt waited {gap:?}");
     }
 
     #[test]
@@ -259,6 +353,7 @@ mod tests {
             scope.spawn(move || {
                 let pending = Cell::new(true);
                 let work = Work {
+                    last: || Ok(i64::from(pending.get())),
                     scan: |after| Ok((pending.get() && after == 0).then_some((1, Ok(intake)))),
                     load: |_| Ok(Some((attempt, PDF.to_vec()))),
                     finish: |id, run| {
@@ -289,6 +384,7 @@ mod tests {
         let stop = Stop::new();
         let stepped = Cell::new(false);
         let work = Work {
+            last: || Ok(1),
             scan: |after| {
                 assert_eq!(after, 0);
                 assert!(!stepped.replace(true));
@@ -316,6 +412,7 @@ mod tests {
                 let stop = Stop::new();
                 let recorded = Cell::new(None);
                 let work = Work {
+                    last: || Ok(2),
                     scan: |after| {
                         assert_eq!(after, 0, "started a second step after Stop");
                         Ok(Some((1, Ok(first))))
