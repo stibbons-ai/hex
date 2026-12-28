@@ -475,6 +475,13 @@ fn multipart_in_a_well_formed_forward_is_unreadable_beside_a_pdf() {
 }
 
 #[test]
+fn attached_email_declaring_multipart_without_a_boundary_is_unreadable() {
+    assert_unreadable_without_storing(
+        b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: message/rfc822\r\n\r\nContent-Type: multipart/mixed\r\n\r\ntext\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-sibling\r\n--b--\r\n",
+    );
+}
+
+#[test]
 fn multipart_two_attached_emails_deep_is_unreadable() {
     assert_unreadable_without_storing(
         b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: message/rfc822\r\n\r\nContent-Type: message/rfc822\r\n\r\nContent-Type: Multipart/Mixed; boundary=c\r\n\r\n--c\r\nContent-Type: application/pdf\r\n\r\n%PDF-enclosed\r\n--c--\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-sibling\r\n--b--\r\n",

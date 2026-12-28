@@ -204,8 +204,8 @@ stays in `intake.sqlite`; existing accepted mail is left pending when the store 
   `*.pdf` counts as a PDF. Images below 10 KiB decoded and parts referenced by `cid:` in the HTML
   body are decoration. An `inline` scan without such a reference can be a Document. Documents
   inside attached emails are not extracted. If an attached email is not transfer-encoded and
-  has several parts of its own (common with “forward as attachment”), hex records the whole
-  Intake as unreadable and extracts none of its attachments.
+  is marked as multipart (common with “forward as attachment”), even if it contains only one
+  part, hex records the whole Intake as unreadable and extracts none of its attachments.
 - Bytes are stored after MIME transfer decoding, without conversion. For damaged transfer
   encoding, hex keeps what the decoder yields and still handles the other parts.
 - An Intake with no eligible Documents, or unreadable MIME, is recorded as failed with its
