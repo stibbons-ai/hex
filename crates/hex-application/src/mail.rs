@@ -237,6 +237,11 @@ impl fmt::Display for AcceptFailed {
             Self::Spent { store, cause } => write!(f, "{store} (session spent: {cause})"),
             Self::MoveUnconfirmed { recorded, cause } => {
                 match recorded {
+                    Recorded::Accepted {
+                        intake,
+                        repeat: true,
+                        ..
+                    } => write!(f, "repeat delivery for Intake {intake}")?,
                     Recorded::Accepted { intake, .. } => write!(f, "Intake {intake}")?,
                     Recorded::Failed { run, .. } => write!(f, "failed run {run}")?,
                 }

@@ -160,6 +160,14 @@ fn repeats_under_new_uid_validity_or_source_keep_the_original_intake_and_run() {
     drop(store);
 
     let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    let other = MailSource::new("hex", "imap.example.org", 993);
+    for (coordinate, account, key) in [
+        ("source", &other, delivery(1, 2)),
+        ("UIDVALIDITY", &source, delivery(3, 2)),
+        ("UID", &source, delivery(1, 3)),
+    ] {
+        assert_eq!(store.recorded(account, key).unwrap(), None, "{coordinate}");
+    }
     for (account, key) in deliveries {
         let outcome = store.recorded(account, key).unwrap().unwrap();
         assert!(matches!(outcome, Recorded::Accepted { intake, run, .. }
@@ -175,8 +183,43 @@ fn repeats_under_new_uid_validity_or_source_keep_the_original_intake_and_run() {
             run: first.run,
             delivery: first.delivery,
             category: first.category,
+            state: IntakeState::Pending,
             raw: raw.to_vec(),
         }]
+    );
+}
+
+#[test]
+fn a_failed_repeat_insert_leaves_the_delivery_unrecorded() {
+    let dir = private_dir();
+    let source = MailSource::new("hex", "imap.example.com", 993);
+    let raw = b"Message-ID: <repeat@example.test>\r\n\r\nbody";
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    let first = accepted(delivery(1, 1), raw);
+    let original = store.accept(&source, &first, raw).unwrap();
+    drop(store);
+    // FAIL preserves the statement's writes until the transaction rolls them back.
+    rusqlite::Connection::open(dir.path().join(FILE))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_repeat AFTER INSERT ON repeat_deliveries
+             BEGIN SELECT RAISE(FAIL, 'fixture failure'); END;",
+        )
+        .unwrap();
+
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    let repeat = accepted(delivery(1, 2), raw);
+    assert!(matches!(
+        store.accept(&source, &repeat, raw),
+        Err(LedgerError::Storage {
+            during: "accept the email",
+            cause: hex_application::StorageCause::Constraint,
+        })
+    ));
+    assert_eq!(store.recorded(&source, repeat.delivery).unwrap(), None);
+    assert_eq!(
+        store.recorded(&source, first.delivery).unwrap(),
+        Some(original)
     );
 }
 

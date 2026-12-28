@@ -20,11 +20,12 @@ use std::time::{Duration, Instant};
 use hex_adapters::clock::SystemClock;
 use hex_adapters::documents::{self, SqliteDocumentStore};
 use hex_adapters::intake::SqliteIntakeStore;
-use hex_application::{Clock, Document, DocumentReadError, DocumentStore, IntakeStore, IntakeWork};
+use hex_application::{
+    Clock, Document, DocumentReadError, DocumentStore, IntakeStore, IntakeWork, Recorded,
+};
 use hex_domain::{
     Category, DocumentId, DocumentType, EventId, IntakeAccepted, IntakeFailure, IntakeId,
-    IntakeState, MailDelivery, MailSource, OccurredAt, PartPosition, Refusal, RunId, Uid,
-    UidValidity,
+    IntakeState, MailDelivery, MailSource, OccurredAt, PartPosition, Refusal, RunId, Uid, UidValidity,
 };
 use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::pem::PemObject;
@@ -104,6 +105,8 @@ struct State {
     validity: u32,
     /// `SELECT` reports no UIDVALIDITY.
     omit_validity: bool,
+    /// The next SELECT reports this UIDVALIDITY before the usual one.
+    extra_validity: Option<u32>,
     /// The next body fetch is followed by a new UIDVALIDITY, as if INBOX were recreated.
     revalidate_on_fetch: Option<u32>,
     /// `RFC822.SIZE` reports 1 byte for the email of this UID.
@@ -368,8 +371,11 @@ impl Session {
                 }
                 ["SELECT", "INBOX"] => {
                     self.selected = true;
-                    let state = self.lock();
+                    let mut state = self.lock();
                     let exists = state.inbox().len();
+                    let extra = state.extra_validity.take().map_or_else(String::new, |n| {
+                        format!("* OK [uidvalidity {n}] UIDs valid\r\n")
+                    });
                     let validity = if state.omit_validity {
                         String::new()
                     } else {
@@ -382,7 +388,7 @@ impl Session {
                     };
                     format!(
                         "* {exists} EXISTS\r\n* FLAGS (\\Seen \\Flagged)\r\n\
-                         {validity}{tag} OK [READ-WRITE] selected\r\n"
+                         {extra}{validity}{tag} OK [READ-WRITE] selected\r\n"
                     )
                 }
                 ["UID", "SEARCH", "ALL"] if self.selected => {
@@ -2086,8 +2092,24 @@ fn a_new_uidvalidity_mid_session_voids_the_fetched_email_before_any_move() {
     assert_eq!(intakes[0].delivery.validity.get(), NEW);
 }
 
+const RECREATED_VALIDITY: u32 = 4_000_000_001;
+
 #[test]
 fn after_a_new_uidvalidity_a_reused_uid_is_never_moved_on_the_old_outcome() {
+    reused_uid_after_select(None);
+}
+
+#[test]
+fn conflicting_select_uidvalidities_end_the_session_without_touching_mail() {
+    reused_uid_after_select(Some(VALIDITY));
+}
+
+#[test]
+fn equal_select_uidvalidities_do_not_end_the_session() {
+    reused_uid_after_select(Some(RECREATED_VALIDITY));
+}
+
+fn reused_uid_after_select(extra_validity: Option<u32>) {
     let old = email("old", 5);
     let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(7, vec![], old.clone())]);
     peer.state().hold_moves = true;
@@ -2097,22 +2119,35 @@ fn after_a_new_uidvalidity_a_reused_uid_is_never_moved_on_the_old_outcome() {
     server.kill();
 
     // INBOX is recreated: a new UIDVALIDITY, and UID 7 is now another email.
-    const NEW: u32 = 4_000_000_001;
     let new = email("new", 5);
-    {
+    let restart = {
         let mut state = peer.state();
         state.hold_moves = false;
-        state.validity = NEW;
+        state.validity = RECREATED_VALIDITY;
+        state.extra_validity = extra_validity;
         state
             .folders
             .insert("INBOX".to_owned(), vec![message(7, vec![], new.clone())]);
-    }
+        state.commands.len()
+    };
     let server = home.spawn();
     peer.wait_for("the new email", |s| {
         s.folder(ACCEPTED).len() == 1 && s.idling == 1
     });
-    server.stop();
+    let log = server.stop();
     let state = peer.state();
+    let commands = &state.commands[restart..];
+    if extra_validity == Some(VALIDITY) {
+        let select = commands.iter().position(|c| c == "SELECT INBOX").unwrap();
+        assert_eq!(commands[select + 1], "CAPABILITY", "{commands:?}");
+        assert!(
+            log.contains("cannot select INBOX: unexpected server response"),
+            "{log}"
+        );
+        assert_eq!(state.logins, 3);
+    } else {
+        assert_eq!(state.logins, 2, "{log}");
+    }
     assert_eq!(state.folder(ACCEPTED)[0].raw, new);
     let fetches = state
         .commands
@@ -2128,7 +2163,7 @@ fn after_a_new_uidvalidity_a_reused_uid_is_never_moved_on_the_old_outcome() {
         .into_iter()
         .map(|i| (i.delivery.validity.get(), i.delivery.uid.get(), i.raw))
         .collect();
-    assert_eq!(stored, [(VALIDITY, 7, old), (NEW, 7, new)]);
+    assert_eq!(stored, [(VALIDITY, 7, old), (RECREATED_VALIDITY, 7, new)]);
 }
 
 #[test]
@@ -2192,6 +2227,71 @@ fn killed_at_the_move_the_email_is_already_durable_and_a_restart_only_moves_it()
     let intakes = store.intakes(&source).unwrap();
     assert_eq!(intakes.len(), 1, "a second Intake for the same delivery");
     assert_eq!((intakes[0].id, intakes[0].run), (intake, run));
+}
+
+#[test]
+fn a_repeat_is_durable_before_move_and_restart_does_not_fetch_it_again() {
+    let first = email("durable-repeat", 5);
+    let repeat = email("durable-repeat", 8);
+    let peer = Peer::start(
+        "IMAP4rev1 MOVE IDLE",
+        vec![message(1, vec![], first.clone())],
+    );
+    let home = Home::new(&peer, "");
+    let server = home.spawn();
+    peer.wait_for("the first delivery moved", |s| {
+        s.folder(ACCEPTED).len() == 1 && s.idling == 1
+    });
+    peer.state().hold_moves = true;
+    let uid = peer.deliver(repeat.clone(), vec![]);
+    peer.wait_for("the repeat's held MOVE", |s| s.held_moves == [uid]);
+    let log = server.kill();
+
+    let delivery = MailDelivery {
+        validity: UidValidity::new(VALIDITY).unwrap(),
+        uid: Uid::new(uid).unwrap(),
+    };
+    {
+        let (store, source) = home.store(&peer);
+        let intakes = store.intakes(&source).unwrap();
+        assert_eq!(intakes.len(), 1);
+        assert_eq!(intakes[0].raw, first);
+        assert!(
+            log.contains(&format!(
+                "INBOX {VALIDITY}/1 accepted: Intake {} pending (run {})",
+                intakes[0].id, intakes[0].run
+            )),
+            "{log}"
+        );
+        assert_eq!(
+            store.recorded(&source, delivery).unwrap(),
+            Some(Recorded::Accepted {
+                intake: intakes[0].id,
+                run: intakes[0].run,
+                category: Category::Er,
+                repeat: true,
+            })
+        );
+    }
+
+    let restart = {
+        let mut state = peer.state();
+        assert_eq!(state.inbox(), [message(uid, vec![], repeat.clone())]);
+        state.hold_moves = false;
+        state.commands.len()
+    };
+    let server = home.spawn();
+    peer.wait_for("the repeat moved after restart", |s| {
+        s.folder(ACCEPTED).len() == 2 && s.idling == 1
+    });
+    server.stop();
+    let state = peer.state();
+    let commands = &state.commands[restart..];
+    assert!(
+        commands.iter().all(|c| !c.contains("BODY.PEEK")),
+        "fetched the recorded repeat again: {commands:?}"
+    );
+    assert_eq!(state.folder(ACCEPTED)[1].raw, repeat);
 }
 
 #[test]
@@ -2294,6 +2394,44 @@ fn reconcile_move(disconnect: DropMove) {
     }
     let (store, source) = home.store(&peer);
     assert_eq!(store.intakes(&source).unwrap(), initial);
+}
+
+#[test]
+fn a_lost_move_reply_still_names_the_repeat_delivery() {
+    let first = email("repeat-move", 5);
+    let repeat = email("repeat-move", 8);
+    let peer = Peer::start(
+        "IMAP4rev1 MOVE IDLE",
+        vec![message(1, vec![], first.clone())],
+    );
+    let home = Home::new(&peer, "");
+    let server = home.spawn();
+    peer.wait_for("the first delivery moved", |s| {
+        s.folder(ACCEPTED).len() == 1 && s.idling == 1
+    });
+    peer.state().drop_move = Some(DropMove::After);
+    let uid = peer.deliver(repeat.clone(), vec![]);
+    peer.wait_for("the repeat moved and the service reconnected", |s| {
+        s.folder(ACCEPTED).len() == 2 && s.logins == 2 && s.idling == 1
+    });
+    let log = server.stop();
+    let (store, source) = home.store(&peer);
+    let intakes = store.intakes(&source).unwrap();
+    assert_eq!(intakes.len(), 1);
+    assert_eq!(intakes[0].raw, first);
+    assert_eq!(peer.state().folder(ACCEPTED)[1].raw, repeat);
+    let delivery = format!("INBOX {VALIDITY}/{uid}");
+    assert!(
+        log.contains(&format!(
+            "{delivery}: repeat delivery for Intake {} is recorded, but MOVE outcome is uncertain:",
+            intakes[0].id
+        )),
+        "{log}"
+    );
+    assert!(
+        !log.contains(&format!("{delivery} stays in INBOX")),
+        "{log}"
+    );
 }
 
 #[test]

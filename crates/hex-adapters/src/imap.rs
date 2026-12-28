@@ -300,14 +300,17 @@ impl<'a> ImapMailbox<'a> {
         session.idle = capabilities.contains("IDLE");
         let selected = session.command("select INBOX", "SELECT INBOX", MAX_LITERAL, None)?;
         selected.ok("select INBOX")?;
-        session.validity = selected
+        let mut validities = selected
             .untagged
             .iter()
-            .find_map(|line| uid_validity(line))
-            .and_then(UidValidity::new);
-        if session.validity.is_none() {
+            .filter_map(|line| uid_validity(line));
+        let Some(validity) = validities.next().and_then(UidValidity::new) else {
+            return Err(connection("select INBOX", ConnectionCause::Protocol));
+        };
+        if validities.any(|other| other != validity.get()) {
             return Err(connection("select INBOX", ConnectionCause::Protocol));
         }
+        session.validity = Some(validity);
         Ok(session)
     }
 
