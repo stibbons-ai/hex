@@ -27,6 +27,11 @@ impl ReadEmail for MimeEmail {
                         | PartFlags::HEADER_LIMIT
                         | PartFlags::FALLBACK_DELIMITER,
                 )
+                // A multipart in an attached email can consume a delimiter of the enclosing email.
+                || (part.message().id() != root.id()
+                    && part
+                        .content_type()
+                        .is_some_and(|ty| ty.ctype().eq_ignore_ascii_case("multipart")))
             })
         {
             return Err(UnreadableEmail);
@@ -102,8 +107,8 @@ impl ReadEmail for MimeEmail {
     }
 }
 
-// Every opening line in a multipart's raw body must have started exactly one of its children;
-// otherwise a forward took it or the parser skipped it, and a Document may be missing.
+// Every opening line in a multipart's raw body must have started one child;
+// an unmatched line can mean a Document was skipped.
 fn openings_match_children(body: &[u8], boundary: &[u8], children: usize) -> bool {
     if boundary.iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
         return false;

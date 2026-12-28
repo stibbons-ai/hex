@@ -212,7 +212,8 @@ fn forwarded_mail_is_not_extracted_and_does_not_shift_the_sibling_position() {
     let mut alone = raw.clone();
     alone.extend(b"\r\n--b--\r\n");
     assert!(eligible(&alone).is_empty());
-    raw.extend(b"\r\n--b\r\nContent-Type: message/rfc822\r\nContent-Transfer-Encoding: base64\r\n\r\nQ29udGVudC1UeXBlOiBhcHBsaWNhdGlvbi9wZGYNCg0KJVBERi1uZXN0ZWQ=\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-sibling\r\n--b--\r\n");
+    // The transfer-encoded forward contains a multipart with a PDF of its own.
+    raw.extend(b"\r\n--b\r\nContent-Type: message/rfc822\r\nContent-Transfer-Encoding: base64\r\n\r\nQ29udGVudC1UeXBlOiBtdWx0aXBhcnQvbWl4ZWQ7IGJvdW5kYXJ5PWMNCg0KLS1jDQpDb250ZW50LVR5cGU6IGFwcGxpY2F0aW9uL3BkZg0KDQolUERGLWVuY2xvc2VkDQotLWMtLQ0K\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-sibling\r\n--b--\r\n");
     assert_eq!(
         eligible(&raw),
         [(
@@ -281,7 +282,7 @@ fn assert_unreadable_without_storing(raw: &[u8]) {
         intakes.intakes(&source).unwrap()[0].state,
         IntakeState::Failed(IntakeFailure::UnreadableEmail)
     );
-    for position in 0..=2 {
+    for position in 0..=4 {
         let id = DocumentId::derive(mail.intake, PartPosition::new(position));
         assert!(store.get(id).unwrap().is_none());
     }
@@ -373,30 +374,30 @@ fn boundary_with_a_line_break_is_unreadable() {
     for raw in [
         b"Content-Type: multipart/mixed; boundary*=utf-8''b%0D%0Ac\r\n\r\n--b\r\nc\r\nContent-Type: application/pdf\r\n\r\n%PDF-data\r\n--b\r\nc--tail\r\n--b\r\nc\r\nContent-Type: application/pdf\r\n\r\n%PDF-second\r\n--b\r\nc--\r\n".as_slice(),
         b"Content-Type: multipart/mixed; boundary*=utf-8''b%0Ac\r\n\r\n--b\nc\r\nContent-Type: application/pdf\r\n\r\n%PDF-data\r\n--b\nc--tail\r\n--b\nc\r\nContent-Type: application/pdf\r\n\r\n%PDF-second\r\n--b\nc--\r\n",
-        b"Content-Type: multipart/mixed; boundary*=utf-8''b%0D\r\n\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-data\r\n--b\r--\r\n",
+        b"Content-Type: multipart/mixed; boundary*=utf-8''b%0D\r\n\r\n--b\r \r\nContent-Type: application/pdf\r\n\r\n%PDF-data\r\n--b\r--\r\n",
     ] {
         assert_unreadable_without_storing(raw);
     }
 }
 
 #[test]
-fn forward_cannot_take_an_outer_opening_as_its_close() {
+fn forward_cannot_let_epilogue_html_hide_a_pdf() {
     assert_unreadable_without_storing(
-        b"Content-Type: multipart/mixed; boundary=b--x\r\n\r\n--b--x\r\nContent-Type: application/pdf\r\n\r\n%PDF-first\r\n--b--x\r\nContent-Type: message/rfc822\r\n\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nforward\r\n--b--x\r\nContent-Type: application/pdf\r\n\r\n%PDF-second\r\n--b--x--\r\n",
+        b"Content-Type: multipart/mixed; boundary=b--x\r\n\r\n--b--x\r\nContent-Type: application/pdf\r\nContent-ID: <bill>\r\n\r\n%PDF-bill\r\n--b--x\r\nContent-Type: application/pdf\r\n\r\n%PDF-other\r\n--b--x\r\nContent-Type: message/rfc822\r\n\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nforward\r\n--b--x--\r\n--b--x\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:bill\">\r\n--b--x--\r\n",
     );
 }
 
 #[test]
-fn forward_with_the_outer_boundary_cannot_take_a_sibling_pdf() {
+fn forward_cannot_let_an_epilogue_pdf_be_extracted() {
     assert_unreadable_without_storing(
-        b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-first\r\n--b\r\nContent-Type: message/rfc822\r\n\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-second\r\n--b--\r\n--b--\r\n",
+        b"Content-Type: multipart/mixed; boundary=b--x\r\n\r\n--b--x\r\nContent-Type: message/rfc822\r\n\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nforward\r\n--b--x--\r\n--b--x\r\nContent-Type: application/pdf\r\n\r\n%PDF-epilogue\r\n--b--x--\r\n",
     );
 }
 
 #[test]
-fn forward_cannot_take_an_outer_opening_as_its_own() {
+fn nested_multipart_cannot_take_an_outer_close() {
     assert_unreadable_without_storing(
-        b"Content-Type: multipart/mixed; boundary=\"b x\"\r\n\r\n--b x\r\nContent-Type: application/pdf\r\n\r\n%PDF-first\r\n--b x\r\nContent-Type: message/rfc822\r\n\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nforward\r\n--b x\r\nContent-Type: application/pdf\r\n\r\n%PDF-second\r\n--b--\r\n--b x--\r\n",
+        b"Content-Type: multipart/mixed; boundary=b--x\r\n\r\n--b--x\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nnested\r\n--b--x--\r\n--b--x\r\nContent-Type: application/pdf\r\n\r\n%PDF-epilogue\r\n--b--x--\r\n",
     );
 }
 
@@ -467,16 +468,16 @@ fn nested_multipart_can_extend_the_outer_boundary_name() {
 }
 
 #[test]
-fn multipart_in_a_well_formed_forward_does_not_shift_the_sibling_position() {
-    let raw = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: message/rfc822\r\n\r\nContent-Type: multipart/mixed; boundary=c\r\n\r\n--c\r\nContent-Type: application/pdf\r\n\r\n%PDF-enclosed\r\n--c--\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-sibling\r\n--b--\r\n";
-    assert_eq!(
-        eligible(raw),
-        [(
-            2,
-            DocumentType::Pdf,
-            None,
-            Cow::Borrowed(b"%PDF-sibling".as_slice())
-        )]
+fn multipart_in_a_well_formed_forward_is_unreadable_beside_a_pdf() {
+    assert_unreadable_without_storing(
+        b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: message/rfc822\r\n\r\nContent-Type: multipart/mixed; boundary=c\r\n\r\n--c\r\nContent-Type: application/pdf\r\n\r\n%PDF-enclosed\r\n--c--\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-sibling\r\n--b--\r\n",
+    );
+}
+
+#[test]
+fn multipart_two_attached_emails_deep_is_unreadable() {
+    assert_unreadable_without_storing(
+        b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: message/rfc822\r\n\r\nContent-Type: message/rfc822\r\n\r\nContent-Type: Multipart/Mixed; boundary=c\r\n\r\n--c\r\nContent-Type: application/pdf\r\n\r\n%PDF-enclosed\r\n--c--\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-sibling\r\n--b--\r\n",
     );
 }
 
@@ -508,15 +509,12 @@ fn partial_mime_and_parser_limits_are_unreadable() {
 
 #[test]
 fn a_parser_limit_inside_an_unencoded_forward_is_unreadable() {
-    let mut attached = b"Content-Type: multipart/mixed; boundary=outer\r\n\r\n--outer\r\nContent-Type: application/pdf\r\n\r\n%PDF-valid\r\n--outer\r\nContent-Type: message/rfc822\r\n\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n".to_vec();
-    for _ in 0..10_001 {
-        attached.extend(b"--b\r\nContent-Type: application/pdf\r\n\r\na\r\n");
+    let mut attached = b"Content-Type: multipart/mixed; boundary=outer\r\n\r\n--outer\r\nContent-Type: application/pdf\r\n\r\n%PDF-valid\r\n--outer\r\n".to_vec();
+    for _ in 0..65 {
+        attached.extend(b"Content-Type: message/rfc822\r\n\r\n");
     }
-    attached.extend(b"--b--\r\n--outer--\r\n");
-    assert!(matches!(
-        MimeEmail::default().parts(&attached),
-        Err(UnreadableEmail)
-    ));
+    attached.extend(b"Subject: enclosed\r\n\r\ntext\r\n--outer--\r\n");
+    assert_unreadable_without_storing(&attached);
 }
 
 #[test]
