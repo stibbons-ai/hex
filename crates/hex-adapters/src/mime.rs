@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use hex_application::{CandidatePart, ReadEmail, UnreadableEmail};
 use hex_domain::PartPosition;
-use mail_parser::{MessageParser, PartFlags, PartKind};
+use mail_parser::{MessageParser, MessagePart, PartFlags, PartKind};
 
 pub struct MimeEmail(MessageParser);
 
@@ -54,14 +54,7 @@ impl ReadEmail for MimeEmail {
             return Err(UnreadableEmail);
         }
         let mut references = HashSet::new();
-        for part in root
-            .html_body()
-            .filter(|part| matches!(part.kind(), PartKind::Html))
-        {
-            if let Some(html) = part.text() {
-                collect_references(&html, &mut references);
-            }
-        }
+        collect_body_references(root.root_part(), false, &mut references);
         let mut candidates = Vec::new();
         // mail-parser also indexes unencoded attached emails; the root view excludes their parts.
         for (index, part) in root.parts().enumerate() {
@@ -148,43 +141,215 @@ fn normalize_id(mut value: &str) -> String {
     value.to_lowercase()
 }
 
-/// The retired Intake's CID URL boundaries. A CID inside another URL is not a reference.
-fn collect_references(html: &str, references: &mut HashSet<String>) {
-    let mut chars = html.char_indices().peekable();
-    while let Some((start, ch)) = chars.next() {
-        if !matches!(ch, 'c' | 'C') {
-            continue;
-        }
-        if start > 0 {
-            let prev = html.as_bytes()[start - 1];
-            if prev.is_ascii_alphanumeric() || b"_/.:%-".contains(&prev) {
-                continue;
+fn collect_body_references(
+    part: MessagePart<'_>,
+    selected: bool,
+    references: &mut HashSet<String>,
+) {
+    if part.is_multipart() {
+        if let Some(start) = part
+            .content_type()
+            .filter(|ty| ty.subtype() == Some("related"))
+            .and_then(|ty| ty.attribute("start"))
+        {
+            let start = normalize_id(start);
+            if let Some(root) = part.children().find(|child| {
+                child
+                    .content_id()
+                    .is_some_and(|id| normalize_id(id) == start)
+            }) {
+                collect_body_references(root, true, references);
+                return;
             }
         }
-        if !html
-            .as_bytes()
-            .get(start..start + 4)
-            .is_some_and(|bytes| bytes.eq_ignore_ascii_case(b"cid:"))
-        {
-            continue;
+        for child in part.children() {
+            collect_body_references(child, selected, references);
         }
-        let token = start + 4;
-        while chars
-            .next_if(|&(at, ch)| {
-                at < token
-                    || (!ch.is_whitespace()
-                        && !matches!(ch, '\u{feff}' | '"' | '\'' | '<' | '>' | '(' | ')'))
+    } else if matches!(part.kind(), PartKind::Html)
+        && (part.in_html_body()
+            || (selected
+                && !part
+                    .content_disposition()
+                    .is_some_and(|ty| ty.is_attachment())))
+        && let Some(html) = part.text()
+    {
+        collect_references(&html, references);
+    }
+}
+
+fn cid_prefix(value: &str) -> bool {
+    value
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"cid:"))
+}
+
+fn collect_cid(value: &str, references: &mut HashSet<String>) {
+    let value = value.trim();
+    if cid_prefix(value) {
+        let raw = &value[4..];
+        if !raw.is_empty()
+            && !raw.contains(|ch: char| {
+                ch.is_whitespace() || matches!(ch, '\u{feff}' | '"' | '\'' | '<' | '>' | '(' | ')')
             })
-            .is_some()
-        {}
-        let end = chars.peek().map_or(html.len(), |&(at, _)| at);
-        if token < end {
-            let raw = &html[token..end];
+        {
             references.insert(normalize_id(
                 &percent_decode(raw).unwrap_or(Cow::Borrowed(raw)),
             ));
         }
     }
+}
+
+// A missed reference keeps extra decoration; a false reference loses a Document.
+fn collect_references(mut html: &str, references: &mut HashSet<String>) {
+    let mut values = Vec::new();
+    while let Some((_, rest)) = html.split_once('<') {
+        html = rest;
+        if !html.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+            continue;
+        }
+        let name_end = html
+            .find(|c: char| c.is_ascii_whitespace() || "/><".contains(c))
+            .unwrap_or(html.len());
+        let (tag, rest) = html.split_at(name_end);
+        html = rest;
+        values.clear();
+        loop {
+            html = html.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
+            if let Some(rest) = html.strip_prefix('>') {
+                html = rest;
+                for (value, style) in values.drain(..) {
+                    collect_cid(value, references);
+                    if style {
+                        collect_css_references(value, references);
+                    }
+                }
+                if tag.eq_ignore_ascii_case("style") {
+                    let end = html
+                        .match_indices('<')
+                        .find_map(|(at, _)| {
+                            let close = html.as_bytes().get(at + 1..at + 8)?;
+                            (close[..6].eq_ignore_ascii_case(b"/style")
+                                && (close[6] == b'>' || close[6].is_ascii_whitespace()))
+                            .then_some(at)
+                        })
+                        .unwrap_or(html.len());
+                    collect_css_references(&html[..end], references);
+                    html = &html[end..];
+                }
+                break;
+            }
+            if html.is_empty() || html.starts_with('<') {
+                break;
+            }
+            let name_end = html
+                .find(|c: char| c.is_ascii_whitespace() || "=/><".contains(c))
+                .unwrap_or(html.len());
+            let (name, rest) = html.split_at(name_end);
+            html = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            let Some(rest) = html.strip_prefix('=') else {
+                continue;
+            };
+            html = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            let value;
+            if let Some(quote @ ('"' | '\'')) = html.chars().next() {
+                let Some((quoted, rest)) = html[1..].split_once(quote) else {
+                    return;
+                };
+                value = quoted;
+                html = rest;
+            } else {
+                let end = html
+                    .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '<')
+                    .unwrap_or(html.len());
+                (value, html) = html.split_at(end);
+            }
+            let style = name.eq_ignore_ascii_case("style");
+            if !name.is_empty() && (style || cid_prefix(value.trim_start())) {
+                values.push((value, style));
+            }
+        }
+    }
+}
+
+fn collect_css_references(css: &str, references: &mut HashSet<String>) {
+    let bytes = css.as_bytes();
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        match byte {
+            quote @ (b'\'' | b'"') => at = css_string_end(bytes, at, quote),
+            b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                let Some(end) = css[at + 2..].find("*/") else {
+                    return;
+                };
+                at += end + 4;
+            }
+            b'\\' => at += 2,
+            _ if css_ident_byte(byte) => {
+                let start = at;
+                while bytes.get(at).is_some_and(|&byte| css_ident_byte(byte)) {
+                    at += 1;
+                }
+                if !bytes[start..at].eq_ignore_ascii_case(b"url") || bytes.get(at) != Some(&b'(') {
+                    continue;
+                }
+                at += 1;
+                let start = at;
+                let mut depth = 1;
+                // Do not look for another URL inside this argument, even if it is malformed.
+                while let Some(&byte) = bytes.get(at) {
+                    match byte {
+                        quote @ (b'\'' | b'"') => {
+                            at = css_string_end(bytes, at, quote);
+                            continue;
+                        }
+                        b'\\' => {
+                            at += 2;
+                            continue;
+                        }
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                let arg = css[start..at].trim();
+                                let arg = arg
+                                    .strip_prefix('"')
+                                    .and_then(|s| s.strip_suffix('"'))
+                                    .or_else(|| {
+                                        arg.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
+                                    })
+                                    .unwrap_or(arg);
+                                collect_cid(arg, references);
+                                at += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    at += 1;
+                }
+            }
+            _ => at += 1,
+        }
+    }
+}
+
+fn css_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') || !byte.is_ascii()
+}
+
+fn css_string_end(bytes: &[u8], mut at: usize, quote: u8) -> usize {
+    at += 1;
+    while let Some(&byte) = bytes.get(at) {
+        at += 1;
+        if byte == quote {
+            break;
+        }
+        if byte == b'\\' {
+            at += 1;
+        }
+    }
+    at
 }
 
 fn percent_decode(text: &str) -> Option<Cow<'_, str>> {

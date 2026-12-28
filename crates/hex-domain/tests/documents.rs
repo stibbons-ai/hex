@@ -22,6 +22,7 @@ fn eligibility_depends_on_declared_type_decoded_size_and_cid_not_content() {
             None,
         ),
         ("application/octet-stream", None, false, big, None),
+        ("application/octet-stream", Some("pdf"), false, big, None),
         ("image/jpeg", Some("scan.jpg"), false, big, Some(Jpeg)),
         ("image/jpeg", Some("scan.jpg"), false, big - 1, None),
         ("image/jpg", None, false, big, Some(Jpeg)),

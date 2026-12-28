@@ -204,6 +204,193 @@ fn only_the_root_html_body_can_reference_a_part_and_no_other_url_can() {
     assert_eq!(docs[0].1.model_media_type(&docs[0].3), None);
 }
 
+fn mail_with_cid_and_two_pdfs(html: &str, cid: &str) -> String {
+    format!(
+        "Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+         --b\r\nContent-Type: text/html\r\n\r\n{html}\r\n\
+         --b\r\nContent-Type: application/pdf\r\nContent-ID: <{cid}>\r\n\r\n%PDF-first\r\n\
+         --b\r\nContent-Type: application/pdf\r\n\r\n%PDF-second\r\n--b--\r\n"
+    )
+}
+
+#[test]
+fn cid_is_a_reference_only_at_the_start_of_an_attribute_or_css_url() {
+    for (html, cid, referenced) in [
+        (r#"<a href="https://foo/?q=cid:bill">x</a>"#, "bill", false),
+        ("<a href=https://foo/?q=cid:bill>x</a>", "bill", false),
+        (
+            r#"<a href="https://foo/?x&q=cid:bill">x</a>"#,
+            "bill",
+            false,
+        ),
+        (r#"<a href="https://foo/#cid:bill">x</a>"#, "bill", false),
+        (r#"<a href="https://foo/?a,cid:bill">x</a>"#, "bill", false),
+        (
+            r#"<a href="https://foo/?q='cid:bill'">x</a>"#,
+            "bill",
+            false,
+        ),
+        (
+            r#"<a href="https://foo/?a b=cid:bill">x</a>"#,
+            "bill",
+            false,
+        ),
+        (
+            r#"<i style="a:url(https://foo/?q=cid:bill)">"#,
+            "bill",
+            false,
+        ),
+        (
+            r#"<i style='a:url("https://foo/?q=url(cid:bill)")'>"#,
+            "bill",
+            false,
+        ),
+        (
+            r#"<i style="a:url(https://foo/?q=url(cid:bill))">"#,
+            "bill",
+            false,
+        ),
+        ("see cid:bill", "bill", false),
+        (r#"<img src="cid:">"#, "bill", false),
+        (r#"<img src="cid:bill"#, "bill", false),
+        (r#"<img src="cid:bill""#, "bill", false),
+        (r#"<img src="cid:bill">"#, "bill", true),
+        ("<img src='cid:bill'>", "bill", true),
+        ("<img src=cid:bill alt=x>", "bill", true),
+        (r#"<img src = " CID:bill">"#, "bill", true),
+        ("<img src=cid:bill>", "bill", true),
+        (r#"<i style="a:url(cid:bill)">"#, "bill", true),
+        (r#"<i style="a:url( 'cid:bill' )">"#, "bill", true),
+        (
+            "<style>.x { background: URL(cid:bill) }</style>",
+            "bill",
+            true,
+        ),
+        (
+            r#"<!--[if mso]><v:fill src="cid:bill"><![endif]-->"#,
+            "bill",
+            true,
+        ),
+        (r#"<img src="cid:bill%">"#, "bill%", true),
+        (r#"<img src="cid:bill%FF">"#, "bill%ff", true),
+    ] {
+        let raw = mail_with_cid_and_two_pdfs(html, cid);
+        let docs = eligible(raw.as_bytes());
+        assert_eq!(
+            docs.iter().map(|doc| doc.0).collect::<Vec<_>>(),
+            if referenced { &[3][..] } else { &[2, 3][..] },
+            "{html}"
+        );
+    }
+}
+
+#[test]
+fn a_link_query_does_not_hide_a_pdf_from_extraction() {
+    let raw = mail_with_cid_and_two_pdfs(r#"<a href="https://foo/?q=cid:bill">x</a>"#, "bill");
+    assert_stored(raw.as_bytes(), &[(2, b"%PDF-first"), (3, b"%PDF-second")]);
+}
+
+fn related(start: &str, first: &str, second: &str) -> String {
+    format!(
+        "Content-Type: multipart/related; boundary=b; type=\"text/html\"; start=\"{start}\"\r\n\
+         \r\n--b\r\n{first}\r\n--b\r\n{second}\r\n--b--\r\n"
+    )
+}
+
+#[test]
+fn explicit_related_html_root_excludes_its_logo_from_extraction() {
+    let logo = format!(
+        "Content-Type: image/png\r\nContent-ID: <logo@x>\r\n\r\n{}",
+        "x".repeat(10 * 1024)
+    );
+    let html = "Content-Type: text/html\r\nContent-ID: <body@x>\r\n\r\n<img src=\"cid:logo@x\">";
+    assert_stored(related("<body@x>", &logo, html).as_bytes(), &[]);
+}
+
+#[test]
+fn related_start_selects_the_body_subtree_or_leaves_the_default_body() {
+    let pdf = "Content-Type: application/pdf\r\nContent-ID: <bill>\r\n\r\n%PDF-data";
+    let decorates = "Content-Type: text/html\r\nContent-ID: <first>\r\n\r\n<img src=cid:bill>";
+    let ignores = "Content-Type: text/html\r\nContent-ID: <second>\r\n\r\nplain";
+    let alternative = "Content-Type: multipart/alternative; boundary=c\r\nContent-ID: <alternative>\r\n\r\n\
+                       --c\r\nContent-Type: text/plain\r\n\r\nplain\r\n\
+                       --c\r\nContent-Type: text/html\r\n\r\n<img src=cid:bill>\r\n--c--";
+    assert!(eligible(related("<ALTERNATIVE>", pdf, alternative).as_bytes()).is_empty());
+
+    let with_pdf = |start: &str| {
+        let mut raw = related(start, decorates, ignores);
+        raw.truncate(raw.len() - "--b--\r\n".len());
+        raw.push_str(&format!("--b\r\n{pdf}\r\n--b--\r\n"));
+        raw
+    };
+    assert_eq!(
+        eligible(with_pdf("<second>").as_bytes())
+            .iter()
+            .map(|doc| doc.0)
+            .collect::<Vec<_>>(),
+        [3]
+    );
+    assert!(eligible(with_pdf("<missing>").as_bytes()).is_empty());
+}
+
+#[test]
+fn a_content_type_without_a_subtype_is_not_a_candidate() {
+    assert!(
+        MimeEmail::default()
+            .parts(b"Content-Type: application\r\n\r\n%PDF-data")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+fn assert_stored(raw: &[u8], expected: &[(u32, &[u8])]) {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let intakes = SqliteIntakeStore::open(dir.path()).unwrap();
+    let store = SqliteDocumentStore::open(dir.path()).unwrap();
+    let reader = MimeEmail::default();
+    let source = MailSource::new("hex", "example.test", 993);
+    let mail = IntakeAccepted {
+        id: EventId::generate(),
+        intake: IntakeId::generate(),
+        run: RunId::generate(),
+        category: Category::Er,
+        at: OccurredAt::from_unix_millis(1),
+        delivery: MailDelivery {
+            validity: UidValidity::new(1).unwrap(),
+            uid: Uid::new(1).unwrap(),
+        },
+    };
+    intakes.accept(&source, &mail, raw).unwrap();
+    let extract = ExtractDocuments::new(&intakes, &reader, &store, &SystemClock);
+    let outcome = extract.extract(mail.intake).unwrap().unwrap();
+    let state = intakes.intakes(&source).unwrap()[0].state;
+    let id = |position| DocumentId::derive(mail.intake, PartPosition::new(position));
+    if expected.is_empty() {
+        assert_eq!(
+            outcome,
+            Extraction::Failed {
+                run: mail.run,
+                cause: IntakeFailure::NoDocuments,
+            }
+        );
+        assert_eq!(state, IntakeState::Failed(IntakeFailure::NoDocuments));
+        assert!(store.get(id(1)).unwrap().is_none());
+    } else {
+        assert_eq!(
+            outcome,
+            Extraction::Extracted(expected.iter().map(|&(position, _)| id(position)).collect())
+        );
+        assert_eq!(state, IntakeState::Extracted);
+        for &(position, bytes) in expected {
+            assert_eq!(
+                store.get(id(position)).unwrap().unwrap().document.bytes,
+                bytes
+            );
+        }
+    }
+}
+
 #[test]
 fn forwarded_mail_is_not_extracted_and_does_not_shift_the_sibling_position() {
     let nested = b"Content-Type: application/pdf\r\n\r\n%PDF-nested";
