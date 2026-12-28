@@ -3,7 +3,9 @@
 Daniel's personal agentic assistant (see [GLOSSARY.md](GLOSSARY.md) and [docs/adr](docs/adr)).
 What runs today is [hex-sync](crates/hex-sync/README.md): it moves filed Documents from the
 Outbox into the Archive, one way and additively. The V1 service ([#76](https://github.com/stibbons-ai/hex/issues/76))
-starts and answers local status queries ([Run the service](#run-the-service)); it does no work yet.
+answers local status queries ([Run the service](#run-the-service)) and, with a mailbox
+configured, durably accepts mail from its INBOX ([Accept mail](#accept-mail)); nothing processes
+accepted mail yet.
 
 ## What it does
 
@@ -20,9 +22,10 @@ lowest free `invoice (n).pdf`). Nothing in the Archive is ever deleted or overwr
 - A file is eligible once it was last modified at least `min_age_secs` ago (default 60
   seconds). `*.partial` files and symlinks are skipped.
 
-Mail intake, Filing, Forwarding and Slack are planned in
+Processing accepted mail (Documents, Filing, Forwarding), Slack and failure reports are planned in
 [#76](https://github.com/stibbons-ai/hex/issues/76) and not available. Local recovery commands
-are exercised in the verification service; the shipped server has no operations to recover.
+are exercised in the verification service; the shipped server has no operations to recover, and
+they do not cover accepted mail.
 
 ## Setup
 
@@ -67,9 +70,9 @@ cargo run --locked -p hex-cli -- --socket ~/.local/state/hex/hex.sock status   #
 gracefully: it stops accepting, waits for in-flight connections and removes its socket and
 `.bound` marker. The `.lock` file stays; do not remove or replace it while the service is running.
 
-- The service validates settings before listening. `socket` is the only setting, and the file
-  must be no larger than 64 KiB. Diagnostics may name `socket` or a TOML line number but do not
-  print values or unknown setting names.
+- The service validates settings before listening; the file must be no larger than 64 KiB.
+  Diagnostics may name a setting or a TOML line number but do not print values or unknown
+  setting names. Without a `[mailbox]` table, `socket` is the only setting needed.
 - Only the account running the service can query it: the socket's directory must be a real
   directory owned by that account with no group or other access, the socket is created mode
   0600, and the service rejects connections from any other account. This keeps out other
@@ -108,11 +111,87 @@ replaced at most once; a repeat returns its existing successor, even after resta
 repeats stay unavailable, check the service log for restart guidance. Inspect the returned
 Run ID before another retry: if that attempt failed, it has its own Run ID to retry.
 Recovery replies contain only safe Run and operation context, never raw dependency messages.
-The production `hex-server` runs no operations yet, so these commands say there is nothing
-to recover.
+These commands are for the verification service. The production `hex-server` does not
+expose mail failures through `failed`, `inspect`, or `retry`; check the service log for
+a refusal's Run ID.
 
 Exit codes: `0` stopped by signal (`hex-server`) or success (`hex-cli`), `1` failure or refusal,
 `2` usage.
+
+### Accept mail
+
+With a `[mailbox]` table (see [config/hex.example.toml](config/hex.example.toml)), the service
+also accepts every email in that IMAP account's INBOX, read and unread alike, including ones
+flagged `\Deleted` but not yet expunged, for the Category the table names (`ER`, the only
+one). Use a dedicated mailbox, not one you read mail in.
+
+```sh
+mkdir -p -m 700 ~/.local/state/hex                                 # `state`: yours, mode 700
+mkdir -p -m 700 ~/.config/hex
+install -m 600 /dev/null ~/.config/hex/imap-password               # then write the password into it
+```
+
+Create the folders `hex/accepted` and `hex/failed` on the server first (or name others with
+`accepted` and `failed`: printable ASCII, sent to the server as written, so without `&`,
+which IMAP folder names use to encode other characters). The server must offer IMAP over
+implicit TLS with a certificate the system trusts (or one from `ca_file`), and the `MOVE`
+extension; without `MOVE` nothing is moved and the service keeps reporting why.
+
+- **Accepted**: each email's exact bytes and its pending Intake are committed together to
+  `<state>/intake.sqlite` before the email is moved to `hex/accepted`, logged as `accepted:
+  Intake intake_… pending (run run_…)`: the Intake ID names the work, the Run ID its first
+  attempt. An email is never marked read and its flags are kept: it is fetched with
+  `BODY.PEEK[]` and moved with IMAP `MOVE`, never copied and deleted. A complete, nonempty
+  fetched body within the limit is kept byte for byte even if it is shorter or longer than
+  listed ([#87](https://github.com/stibbons-ai/hex/issues/87#issuecomment-8144158668)).
+- **Failed**: a listing above `max_message_bytes` (25 MiB by default), but within IMAP's
+  size range, is refused without fetching the body, even if the listing overstates its size.
+  If a fetch announces that the requested body exceeds the limit, hex records the refusal
+  without downloading the body and moves the email after reconnecting. In both cases the
+  failure is recorded before the move to `hex/failed` and logged as `INBOX <uidvalidity>/<uid>
+  refused, failed run run_…`. An oversized reply that is not certainly that email's body
+  only ends the connection.
+- **Left in INBOX**: a failed delivery attempt (for example a timeout, a full disk, a refused
+  move, or an empty body listed as nonempty) is logged as `stays in INBOX, eligible again
+  after …`. For a delivery without a recorded outcome, a listed size from 2^63 to 2^64 - 1
+  bytes is logged as an invalid size and no fetch is attempted. A fetch announcing a body
+  above IMAP's largest size, 2^63 - 1 bytes, ends the session as a protocol error, not a
+  size refusal. Size entries the adapter cannot parse (for example missing, negative, or at
+  least 2^64) are skipped without a per-delivery log.
+  A logged delivery failure is eligible again on the first scan after a growing delay
+  (1 minute, doubling up to an hour) or after a restart; other mail can still proceed. With IDLE
+  and a quiet INBOX, scans come only every 5 minutes, so a retry may wait that long past its
+  delay. A connection that fails is reopened after 1 second, doubling up to 5 minutes, and
+  back to 1 second once a session lists INBOX again.
+- New mail is noticed at once with IMAP IDLE (renewed every 5 minutes), including mail the
+  server announces while hex is busy; without IDLE, INBOX is scanned every `poll_secs`. One
+  email is handled at a time on a single connection.
+- Time bounds: a connection step or command fails after `timeout_secs` without receiving a
+  byte; resolving the host name is bounded by the system resolver instead. Stopping the
+  service waits for a name resolution or a connection attempt already under way (at most
+  `timeout_secs`), but starts no further one. Beyond its first `timeout_secs` a command
+  must average 16 KiB/s: each 16 KiB received extends its deadline by a
+  second, up to `timeout_secs` plus `max_message_bytes` at 16 KiB/s (about
+  27 minutes for 25 MiB with the defaults). A slower link cannot accept the largest emails.
+- After a service crash, an email whose bytes were committed but which was not yet moved
+  is moved on the next start without a second Intake. That holds while the email keeps
+  its UIDVALIDITY and UID on the server and the `[mailbox]` `user`, `host` and `port` stay
+  exactly as written: a delivery is recorded under them literally, so changing any of them,
+  even the letter case of `host`, makes the email a new delivery with a second Intake. The
+  same email delivered twice is two deliveries; recognizing repeats is not done yet.
+- INBOX size: each scan lists all of INBOX in one search and one size listing, each bounded
+  (1 MiB per line, 16 MiB per reply). An INBOX of very many emails, roughly a hundred thousand,
+  exceeds them: every scan then fails with `cannot list INBOX: unexpected server response` and
+  no mail is accepted, though none is lost. Move part of INBOX into another folder on the
+  server, and back in smaller batches once hex has accepted the rest.
+- Diagnostics name deliveries by UIDVALIDITY and UID, never mail content, server text or the
+  password. Only one service may use a state directory at a time.
+- Trust: the password file is checked as opened (a regular file of yours, mode 600, not a
+  symlink). `state` must be yours with mode 700, and every directory above it yours or root's
+  and writable by no one else, unless sticky like `/tmp`, so no other account can redirect
+  the store. A group-writable parent, such as a directory created under `umask 002`, can
+  prevent startup even when `state` itself is private. Nothing protects against other
+  processes of your own account.
 
 ## Development
 
@@ -168,6 +247,27 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
 
   The verification ledger uses schema v2 and does not migrate v1 state. Use a fresh state
   file for v2; keep a v1 file separately if you still need it with the older code.
+
+  The mail walkthrough (`crates/hex-server/tests/mail.rs`) runs the production `hex-server`
+  against a controlled IMAP peer over TLS (test certificates in
+  `crates/hex-server/tests/fixtures/tls`, valid until 2126) with isolated state. It observes
+  placement and flags of read, unread and oversized mail, delivery by IDLE and by polling, a
+  server without `MOVE`, a refused move, an untrusted certificate, a trusted certificate for
+  another name, a stalled email beside
+  another and a slow one, an email trickled within one TLS record, and mail announced during a
+  move or before IDLE starts. It checks exact bytes and MOVE for complete bodies shorter and
+  longer than listed, and no recorded outcome or MOVE for an empty body listed as nonempty
+  or a cut transfer before restart. It also checks refusal for a fetched body over the limit,
+  an out-of-range body announcement that instead ends the session, an oversized literal of
+  another email, literals too large only together, a line without end, other emails' bodies beside
+  the fetched one, a reply of too many lines, refused or `BAD` credentials with growing
+  reconnect delays, `LOGINDISABLED`, shutdown during a long poll, unusable password and CA
+  files at startup, a missing or changed UIDVALIDITY, and a
+  kill while the peer holds the `MOVE`: the email's bytes and Intake are read back through the
+  intake store, and the restart moves it without fetching it again or adding a second Intake.
+  A file size limit on the service makes the store fail to write one large email: it stays in
+  INBOX with the store's diagnostic while other mail is accepted and status answers, and a
+  restart without the limit accepts it.
 
   The service walkthrough's distinct-user test needs passwordless `sudo`:
   `cargo build --locked -p hex-cli && cargo test --locked -p hex-server --test walkthrough -- --ignored`.

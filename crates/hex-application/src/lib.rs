@@ -2,9 +2,14 @@
 
 use std::time::Instant;
 
+mod mail;
 mod operations;
 
 pub use hex_domain::ServiceStatus;
+pub use mail::{
+    AcceptFailed, AcceptMail, ConnectionCause, InboxSession, IntakeStore, Listed, MailError,
+    Recorded,
+};
 pub use operations::{
     Clock, DispatchAborted, DispatchPending, Dispatched, FAILED_PAGE, FailedPage, LedgerError,
     NewAttempt, OperationLedger, PendingRun, Perform, PerformFailed, RecoverRuns, Recovery,
