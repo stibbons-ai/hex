@@ -22,21 +22,25 @@ impl ReadEmail for MimeEmail {
         if root.headers().iter().next().is_none()
             || root.root_part().flags().contains(PartFlags::NO_BLANK_LINE)
             || message.parts().any(|part| {
-                part.flags()
-                    .intersects(PartFlags::LIMIT_REACHED | PartFlags::HEADER_LIMIT)
+                part.flags().intersects(
+                    PartFlags::LIMIT_REACHED
+                        | PartFlags::HEADER_LIMIT
+                        | PartFlags::FALLBACK_DELIMITER,
+                )
             })
         {
             return Err(UnreadableEmail);
         }
         if root.parts().any(|part| {
-            part.flags().intersects(
-                PartFlags::UNTERMINATED
-                    | PartFlags::FALLBACK_DELIMITER
-                    | PartFlags::MISSING_DELIMITER,
-            ) || (part
-                .content_type()
-                .is_some_and(|ty| ty.ctype().eq_ignore_ascii_case("multipart"))
-                && !matches!(part.kind(), PartKind::Multipart))
+            part.flags()
+                .intersects(PartFlags::UNTERMINATED | PartFlags::MISSING_DELIMITER)
+                || (part
+                    .content_type()
+                    .is_some_and(|ty| ty.ctype().eq_ignore_ascii_case("multipart"))
+                    && !matches!(part.kind(), PartKind::Multipart))
+                || part.boundary().is_some_and(|boundary| {
+                    !valid_delimiter_lines(part.raw_body(), boundary.as_bytes())
+                })
         }) {
             return Err(UnreadableEmail);
         }
@@ -92,6 +96,36 @@ impl ReadEmail for MimeEmail {
         }
         Ok(candidates)
     }
+}
+
+// mail-parser's multipart body includes its close and epilogue, up to the parent's delimiter.
+fn valid_delimiter_lines(body: &[u8], boundary: &[u8]) -> bool {
+    let mut closed = false;
+    for line in body.split_inclusive(|&byte| byte == b'\n') {
+        let line = line
+            .strip_suffix(b"\r\n")
+            .or_else(|| line.strip_suffix(b"\n"))
+            .unwrap_or(line);
+        let Some(rest) = line
+            .strip_prefix(b"--")
+            .and_then(|line| line.strip_prefix(boundary))
+        else {
+            continue;
+        };
+        let padding = match rest {
+            [b'-', b'-', padding @ ..] => {
+                closed = true;
+                padding
+            }
+            [] | [b' ' | b'\t' | b'\r', ..] if !closed => rest,
+            [] | [b' ' | b'\t' | b'\r', ..] => return false,
+            _ => continue,
+        };
+        if !padding.iter().all(|byte| matches!(byte, b' ' | b'\t')) {
+            return false;
+        }
+    }
+    true
 }
 
 fn normalize_id(mut value: &str) -> String {

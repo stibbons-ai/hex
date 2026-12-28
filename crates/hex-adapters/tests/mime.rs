@@ -316,6 +316,115 @@ fn midline_boundary_text_is_preserved_when_a_real_close_exists() {
 }
 
 #[test]
+fn closing_delimiter_with_trailing_text_is_unreadable_at_eof() {
+    assert_unreadable_without_storing(
+        b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-data\r\n--b--tail",
+    );
+}
+
+#[test]
+fn closing_delimiter_with_trailing_text_cannot_hide_a_later_pdf() {
+    assert_unreadable_without_storing(
+        b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-data\r\n--b--tail\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-second\r\n--b--\r\n",
+    );
+}
+
+#[test]
+fn midline_close_inside_a_forward_is_unreadable() {
+    assert_unreadable_without_storing(
+        b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-data\r\n--b\r\nContent-Type: message/rfc822\r\n\r\nSubject: enclosed\r\n\r\ntext--b--tail",
+    );
+}
+
+#[test]
+fn closing_delimiter_with_trailing_text_inside_a_forward_is_unreadable() {
+    assert_unreadable_without_storing(
+        b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-data\r\n--b\r\nContent-Type: message/rfc822\r\n\r\nSubject: enclosed\r\n\r\ntext\r\n--b--tail",
+    );
+}
+
+#[test]
+fn opening_delimiter_with_trailing_text_cannot_cut_a_pdf() {
+    let prefix = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-data\r\n--b";
+    for suffix in [b" tail".as_slice(), b"\rtail"] {
+        let mut raw = prefix.to_vec();
+        raw.extend(suffix);
+        raw.extend(b"\r\nContent-Type: application/pdf\r\n\r\n%PDF-second\r\n--b--\r\n");
+        assert_unreadable_without_storing(&raw);
+    }
+}
+
+#[test]
+fn closing_delimiter_with_trailing_text_inside_a_nested_multipart_is_unreadable() {
+    assert_unreadable_without_storing(
+        b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: multipart/mixed; boundary=c\r\n\r\n--c\r\nContent-Type: application/pdf\r\n\r\n%PDF-data\r\n--c--tail\r\n--b--\r\n",
+    );
+}
+
+#[test]
+fn opening_delimiter_after_a_real_close_cannot_hide_a_later_pdf() {
+    assert_unreadable_without_storing(
+        b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-data\r\n--b--\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-second\r\n--b--\r\n",
+    );
+}
+
+#[test]
+fn legal_closing_lines_keep_exact_pdf_bytes_and_position() {
+    let prefix = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-data\r\n";
+    for close in [
+        b"--b-- \t\r\n".as_slice(),
+        b"--b--",
+        b"--b--\r\nEpilogue\r\n",
+        b"--b--\r\n--b--\r\n",
+    ] {
+        let mut raw = prefix.to_vec();
+        raw.extend(close);
+        assert_eq!(
+            eligible(&raw),
+            [(
+                1,
+                DocumentType::Pdf,
+                None,
+                Cow::Borrowed(b"%PDF-data".as_slice())
+            )]
+        );
+    }
+
+    assert_eq!(
+        eligible(b"Content-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: application/pdf\n\n%PDF-data\n--b--\n"),
+        [(1, DocumentType::Pdf, None, Cow::Borrowed(b"%PDF-data".as_slice()))]
+    );
+}
+
+#[test]
+fn nested_multipart_can_extend_the_outer_boundary_name() {
+    let raw = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: multipart/mixed; boundary=bc\r\n\r\n--bc\r\nContent-Type: application/pdf\r\n\r\n%PDF-data\r\n--bc--\r\n--b--\r\n";
+    assert_eq!(
+        eligible(raw),
+        [(
+            2,
+            DocumentType::Pdf,
+            None,
+            Cow::Borrowed(b"%PDF-data".as_slice())
+        )]
+    );
+}
+
+#[test]
+fn multipart_in_a_well_formed_forward_does_not_shift_the_sibling_position() {
+    let raw = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: message/rfc822\r\n\r\nContent-Type: multipart/mixed; boundary=c\r\n\r\n--c\r\nContent-Type: application/pdf\r\n\r\n%PDF-enclosed\r\n--c--\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-sibling\r\n--b--\r\n";
+    assert_eq!(
+        eligible(raw),
+        [(
+            2,
+            DocumentType::Pdf,
+            None,
+            Cow::Borrowed(b"%PDF-sibling".as_slice())
+        )]
+    );
+}
+
+#[test]
 fn partial_mime_and_parser_limits_are_unreadable() {
     let reader = MimeEmail::default();
     for raw in [b"just a body".as_slice(), b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-incomplete", b"Content-Type: multipart/mixed; boundary=b\r\n\r\nno delimiter"] {
