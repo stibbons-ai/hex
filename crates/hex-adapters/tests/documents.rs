@@ -1,8 +1,12 @@
-use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::ffi::CString;
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+use std::sync::mpsc::channel;
+use std::thread;
+use std::time::Duration;
 
 use hex_adapters::documents::{FILE, SqliteDocumentStore};
-use hex_application::{Document, DocumentStore, DocumentStoreError, LedgerError};
+use hex_application::{Document, DocumentStore, DocumentStoreError, LedgerError, StorageCause};
 use hex_domain::{DocumentId, DocumentType, IntakeId, OccurredAt, PartPosition};
 
 fn private_dir() -> tempfile::TempDir {
@@ -93,6 +97,50 @@ fn a_nonprivate_directory_and_symlink_are_refused_without_touching_the_target() 
     let alias = other.path().join("alias");
     symlink(dir.path(), &alias).unwrap();
     assert!(SqliteDocumentStore::open(&alias).is_err());
+}
+
+#[test]
+fn fifo_database_is_refused_promptly_without_a_reader() {
+    assert_fifo_refused(false);
+}
+
+#[test]
+fn fifo_database_is_refused_promptly_with_a_reader() {
+    assert_fifo_refused(true);
+}
+
+fn assert_fifo_refused(with_reader: bool) {
+    let dir = private_dir();
+    let fifo = dir.path().join(FILE);
+    let path = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: path is a NUL-terminated string valid for the call.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let _reader = with_reader.then(|| {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap()
+    });
+    let (done, result) = channel();
+    let state = dir.path().to_owned();
+    thread::spawn(move || {
+        let error = SqliteDocumentStore::open(&state).err();
+        let _ = done.send(error);
+    });
+    let error = result
+        .recv_timeout(Duration::from_secs(2))
+        .expect("FIFO open blocked");
+    assert!(
+        matches!(
+            error,
+            Some(LedgerError::Storage {
+                during: "use the state directory (it must be yours, mode 700)",
+                cause: StorageCause::CannotOpen,
+            })
+        ),
+        "{error:?}"
+    );
 }
 
 #[test]
