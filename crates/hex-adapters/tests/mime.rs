@@ -385,6 +385,29 @@ fn attached_multipart_html_cannot_hide_documents() {
             assert_eq!(docs[0].3.as_ref(), b"%PDF-nested");
         }
     }
+
+    let pdfs: [(u32, &[u8]); 2] = [(2, b"%PDF-x"), (3, b"%PDF-y")];
+    let attachment = "Content-Disposition: attachment; filename=package.mht\r\n";
+    for (kind, disposition, html_disposition, expected) in [
+        ("related", attachment, attachment, &pdfs[..]),
+        ("mixed", attachment, "", &pdfs[..]),
+        (
+            "related",
+            "Content-Disposition: inline\r\n",
+            attachment,
+            &pdfs[1..],
+        ),
+        ("related", "", attachment, &pdfs[1..]),
+    ] {
+        let raw = format!(
+            "Content-Type: multipart/{kind}; boundary=b; type=\"text/html\"\r\n{disposition}\r\n\
+             --b\r\nContent-Type: text/html\r\n{html_disposition}\r\n\
+             <a href=\"cid:bill@x\">Invoice</a>\r\n\
+             --b\r\nContent-Type: application/pdf\r\nContent-ID: <bill@x>\r\n\r\n%PDF-x\r\n\
+             --b\r\nContent-Type: application/pdf\r\n\r\n%PDF-y\r\n--b--\r\n"
+        );
+        assert_stored(raw.as_bytes(), expected);
+    }
 }
 
 #[test]

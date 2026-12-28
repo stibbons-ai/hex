@@ -147,6 +147,13 @@ fn collect_body_references(
     references: &mut HashSet<String>,
 ) {
     if part.is_multipart() {
+        if !related_root
+            && part
+                .content_disposition()
+                .is_some_and(|ty| ty.is_attachment())
+        {
+            return;
+        }
         if let Some(ty) = part
             .content_type()
             .filter(|ty| ty.subtype() == Some("related"))
@@ -164,13 +171,6 @@ fn collect_body_references(
             }
         } else {
             for child in part.children() {
-                if child.is_multipart()
-                    && child
-                        .content_disposition()
-                        .is_some_and(|ty| ty.is_attachment())
-                {
-                    continue;
-                }
                 collect_body_references(child, false, references);
             }
         }
