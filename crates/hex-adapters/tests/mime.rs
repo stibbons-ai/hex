@@ -6,10 +6,12 @@ use std::path::Path;
 use hex_adapters::{
     clock::SystemClock, documents::SqliteDocumentStore, intake::SqliteIntakeStore, mime::MimeEmail,
 };
-use hex_application::{DocumentStore, ExtractDocuments, Extraction, IntakeStore, ReadEmail};
+use hex_application::{
+    DocumentStore, ExtractDocuments, Extraction, IntakeStore, ReadEmail, UnreadableEmail,
+};
 use hex_domain::{
     Category, DocumentId, DocumentType, EventId, IntakeAccepted, IntakeFailure, IntakeId,
-    MailDelivery, MailSource, OccurredAt, PartPosition, RunId, Uid, UidValidity,
+    IntakeState, MailDelivery, MailSource, OccurredAt, PartPosition, RunId, Uid, UidValidity,
 };
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -246,6 +248,73 @@ fn damaged_base64_keeps_decoded_bytes_and_intact_siblings() {
     );
 }
 
+fn assert_unreadable_without_storing(raw: &[u8]) {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let intakes = SqliteIntakeStore::open(dir.path()).unwrap();
+    let store = SqliteDocumentStore::open(dir.path()).unwrap();
+    let reader = MimeEmail::default();
+    let mail = IntakeAccepted {
+        id: EventId::generate(),
+        intake: IntakeId::generate(),
+        run: RunId::generate(),
+        category: Category::Er,
+        at: OccurredAt::from_unix_millis(1),
+        delivery: MailDelivery {
+            validity: UidValidity::new(1).unwrap(),
+            uid: Uid::new(1).unwrap(),
+        },
+    };
+    let source = MailSource::new("hex", "example.test", 993);
+    intakes.accept(&source, &mail, raw).unwrap();
+    assert_eq!(
+        ExtractDocuments::new(&intakes, &reader, &store, &SystemClock)
+            .extract(mail.intake)
+            .unwrap(),
+        Some(Extraction::Failed {
+            run: mail.run,
+            cause: IntakeFailure::UnreadableEmail,
+        })
+    );
+    assert!(matches!(reader.parts(raw), Err(UnreadableEmail)));
+    assert_eq!(
+        intakes.intakes(&source).unwrap()[0].state,
+        IntakeState::Failed(IntakeFailure::UnreadableEmail)
+    );
+    for position in 0..=2 {
+        let id = DocumentId::derive(mail.intake, PartPosition::new(position));
+        assert!(store.get(id).unwrap().is_none());
+    }
+}
+
+#[test]
+fn midline_boundary_does_not_replace_a_missing_close() {
+    assert_unreadable_without_storing(
+        b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-data--b--tail",
+    );
+}
+
+#[test]
+fn nested_multipart_with_only_a_closing_delimiter_is_unreadable() {
+    assert_unreadable_without_storing(
+        b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-valid\r\n--b\r\nContent-Type: multipart/mixed; boundary=c\r\n\r\n--c--\r\n--b--\r\n",
+    );
+}
+
+#[test]
+fn midline_boundary_text_is_preserved_when_a_real_close_exists() {
+    let raw = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-data--b--tail\r\n--b--\r\n";
+    assert_eq!(
+        eligible(raw),
+        [(
+            1,
+            DocumentType::Pdf,
+            None,
+            Cow::Borrowed(b"%PDF-data--b--tail".as_slice())
+        )]
+    );
+}
+
 #[test]
 fn partial_mime_and_parser_limits_are_unreadable() {
     let reader = MimeEmail::default();
@@ -270,10 +339,39 @@ fn partial_mime_and_parser_limits_are_unreadable() {
         deep.extend(format!("--b{index}--\r\n").bytes());
     }
     assert!(reader.parts(&deep).is_err());
-    let mut header_limit = b"Subject: ".to_vec();
+}
+
+#[test]
+fn a_parser_limit_inside_an_unencoded_forward_is_unreadable() {
+    let mut attached = b"Content-Type: multipart/mixed; boundary=outer\r\n\r\n--outer\r\nContent-Type: application/pdf\r\n\r\n%PDF-valid\r\n--outer\r\nContent-Type: message/rfc822\r\n\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n".to_vec();
+    for _ in 0..10_001 {
+        attached.extend(b"--b\r\nContent-Type: application/pdf\r\n\r\na\r\n");
+    }
+    attached.extend(b"--b--\r\n--outer--\r\n");
+    assert!(matches!(
+        MimeEmail::default().parts(&attached),
+        Err(UnreadableEmail)
+    ));
+}
+
+#[test]
+fn the_header_limit_is_unreadable_even_after_a_valid_field() {
+    let mut header_limit = b"Content-Type: application/pdf\r\nSubject: ".to_vec();
     header_limit.extend(vec![b'x'; 1 << 20]);
-    header_limit.extend(b"\r\nContent-Type: application/pdf\r\n\r\na");
-    assert!(reader.parts(&header_limit).is_err());
+    header_limit.extend(b"\r\n\r\n%PDF-data");
+    assert!(matches!(
+        MimeEmail::default().parts(&header_limit),
+        Err(UnreadableEmail)
+    ));
+}
+
+#[test]
+fn a_pdf_without_a_header_body_separator_is_unreadable_beside_a_valid_pdf() {
+    let raw = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-valid\r\n--b\r\nContent-Type: application/pdf\r\n--b--\r\n";
+    assert!(matches!(
+        MimeEmail::default().parts(raw),
+        Err(UnreadableEmail)
+    ));
 }
 
 #[test]

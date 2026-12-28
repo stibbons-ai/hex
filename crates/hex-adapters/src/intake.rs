@@ -445,7 +445,7 @@ impl SqliteIntakeStore {
 }
 
 impl IntakeWork for SqliteIntakeStore {
-    fn pending(&self) -> Result<Vec<IntakeId>, LedgerError> {
+    fn pending(&self) -> Result<Vec<Result<IntakeId, LedgerError>>, LedgerError> {
         let during = "list pending Intakes";
         let connection = self.connection();
         let mut statement = connection
@@ -454,11 +454,11 @@ impl IntakeWork for SqliteIntakeStore {
         let mut rows = statement.query([]).map_err(storage(during))?;
         let mut pending = Vec::new();
         while let Some(row) = rows.next().map_err(storage(during))? {
-            pending.push(id(
-                row.get_ref(0).map_err(storage(during))?,
-                IntakeId::from_bytes,
-                "intake id",
-            )?);
+            pending.push(
+                row.get_ref(0)
+                    .map_err(storage(during))
+                    .and_then(|value| id(value, IntakeId::from_bytes, "intake id")),
+            );
         }
         Ok(pending)
     }

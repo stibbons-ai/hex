@@ -96,6 +96,50 @@ fn a_nonprivate_directory_and_symlink_are_refused_without_touching_the_target() 
 }
 
 #[test]
+fn malformed_names_and_negative_times_are_corrupt_and_not_overwritten() {
+    let id = document_id(0);
+    let document = Document {
+        kind: DocumentType::Pdf,
+        name: Some("private name".into()),
+        bytes: b"private content".as_slice().into(),
+    };
+    let time = OccurredAt::from_unix_millis(1);
+    for (corruption, field) in [
+        ("name = CAST(X'FF' AS TEXT)", "Document name"),
+        ("stored_at = -1", "Document storage time"),
+    ] {
+        let dir = private_dir();
+        let path = dir.path().join(FILE);
+        let store = SqliteDocumentStore::open(dir.path()).unwrap();
+        store.put(id, &document, time).unwrap();
+        drop(store);
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(&format!(
+                "PRAGMA ignore_check_constraints = ON; UPDATE documents SET {corruption}"
+            ))
+            .unwrap();
+
+        let before = fs::read(&path).unwrap();
+        let store = SqliteDocumentStore::open(dir.path()).unwrap();
+        let error = store.get(id).err().unwrap();
+        assert!(matches!(error, LedgerError::Corrupt(actual) if actual == field));
+        let message = format!("stored {field} is invalid");
+        assert_eq!(error.to_string(), message);
+        let error = store.put(id, &document, time).unwrap_err();
+        assert!(
+            matches!(error, DocumentStoreError::Storage(LedgerError::Corrupt(actual)) if actual == field)
+        );
+        assert_eq!(error.to_string(), message);
+        drop(store);
+        assert!(
+            fs::read(&path).unwrap() == before,
+            "replay changed corrupt Document"
+        );
+    }
+}
+
+#[test]
 fn a_corrupt_row_and_unknown_schema_are_refused_with_safe_errors() {
     let dir = private_dir();
     let path = dir.path().join(FILE);

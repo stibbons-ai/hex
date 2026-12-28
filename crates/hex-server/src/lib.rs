@@ -80,7 +80,7 @@ fn serve(settings: &Settings, operations: Option<Operations<'_>>) -> Result<(), 
         if let Some((store, imap, settings, state)) = &mail {
             let (wake, woken) = mpsc::sync_channel(1);
             let stop = &stop;
-            scope.spawn(move || extraction::run(state, store, woken, stop));
+            scope.spawn(move || extraction::run(state, store, woken, stop, extraction::RETRY));
             let acceptance_wake = wake.clone();
             wake_extraction = Some(wake);
             diagnose!("hex-server: accepting mail from INBOX");

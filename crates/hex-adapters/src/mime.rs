@@ -29,11 +29,14 @@ impl ReadEmail for MimeEmail {
             return Err(UnreadableEmail);
         }
         if root.parts().any(|part| {
-            part.flags().contains(PartFlags::UNTERMINATED)
-                || (part
-                    .content_type()
-                    .is_some_and(|ty| ty.ctype().eq_ignore_ascii_case("multipart"))
-                    && !matches!(part.kind(), PartKind::Multipart))
+            part.flags().intersects(
+                PartFlags::UNTERMINATED
+                    | PartFlags::FALLBACK_DELIMITER
+                    | PartFlags::MISSING_DELIMITER,
+            ) || (part
+                .content_type()
+                .is_some_and(|ty| ty.ctype().eq_ignore_ascii_case("multipart"))
+                && !matches!(part.kind(), PartKind::Multipart))
         }) {
             return Err(UnreadableEmail);
         }

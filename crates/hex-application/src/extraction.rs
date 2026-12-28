@@ -74,7 +74,8 @@ pub trait DocumentStore {
 }
 
 pub trait IntakeWork {
-    fn pending(&self) -> Result<Vec<IntakeId>, LedgerError>;
+    /// A failed scan is distinct from a corrupt row, which does not hide other Intakes.
+    fn pending(&self) -> Result<Vec<Result<IntakeId, LedgerError>>, LedgerError>;
     /// The current run and raw email, only while this Intake is pending.
     fn load_pending(&self, id: IntakeId) -> Result<Option<(RunId, Vec<u8>)>, LedgerError>;
     /// Both recording methods require the Intake to still be pending under `run`.

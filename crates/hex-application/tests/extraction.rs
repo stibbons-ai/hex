@@ -3,28 +3,55 @@ use std::collections::HashMap;
 
 use hex_application::{
     CandidatePart, Clock, Document, DocumentStore, DocumentStoreError, ExtractDocuments,
-    Extraction, IntakeWork, LedgerError, ReadEmail, StoredDocument, UnreadableEmail,
+    ExtractError, Extraction, IntakeWork, LedgerError, ReadEmail, StoredDocument, UnreadableEmail,
 };
 use hex_domain::{
     DocumentId, DocumentType, IntakeFailure, IntakeId, IntakeState, OccurredAt, PartPosition, RunId,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum IntakeFault {
+    Load,
+    Extracted,
+    Failed,
+}
+
 struct Intake {
     state: Cell<IntakeState>,
     run: RunId,
+    fault: Cell<Option<IntakeFault>>,
+}
+
+impl Intake {
+    fn new() -> Self {
+        Self {
+            state: Cell::new(IntakeState::Pending),
+            run: RunId::generate(),
+            fault: Cell::new(None),
+        }
+    }
+
+    fn check(&self, fault: IntakeFault) -> Result<(), LedgerError> {
+        if self.fault.get() == Some(fault) {
+            return Err(LedgerError::InUse);
+        }
+        Ok(())
+    }
 }
 
 impl IntakeWork for Intake {
-    fn pending(&self) -> Result<Vec<IntakeId>, LedgerError> {
+    fn pending(&self) -> Result<Vec<Result<IntakeId, LedgerError>>, LedgerError> {
         unreachable!()
     }
 
     fn load_pending(&self, _: IntakeId) -> Result<Option<(RunId, Vec<u8>)>, LedgerError> {
+        self.check(IntakeFault::Load)?;
         Ok((self.state.get() == IntakeState::Pending).then(|| (self.run, b"accepted".to_vec())))
     }
 
     fn record_extracted(&self, _: IntakeId, run: RunId) -> Result<(), LedgerError> {
         assert_eq!(run, self.run);
+        self.check(IntakeFault::Extracted)?;
         self.state.set(IntakeState::Extracted);
         Ok(())
     }
@@ -36,6 +63,7 @@ impl IntakeWork for Intake {
         cause: IntakeFailure,
     ) -> Result<(), LedgerError> {
         assert_eq!(run, self.run);
+        self.check(IntakeFault::Failed)?;
         self.state.set(IntakeState::Failed(cause));
         Ok(())
     }
@@ -108,10 +136,7 @@ impl Clock for Time {
 #[test]
 fn writing_only_some_documents_leaves_the_intake_pending_and_replay_finishes_it() {
     let id = IntakeId::generate();
-    let intake = Intake {
-        state: Cell::new(IntakeState::Pending),
-        run: RunId::generate(),
-    };
+    let intake = Intake::new();
     let store = Store::default();
     let reader = Reader(Ok(&[(2, b"first"), (4, b"second")]));
     let first = DocumentId::derive(id, PartPosition::new(2));
@@ -144,16 +169,82 @@ fn writing_only_some_documents_leaves_the_intake_pending_and_replay_finishes_it(
 }
 
 #[test]
+fn intake_errors_leave_the_original_work_pending_for_replay() {
+    for fault in [
+        IntakeFault::Load,
+        IntakeFault::Extracted,
+        IntakeFault::Failed,
+    ] {
+        let id = IntakeId::generate();
+        let intake = Intake::new();
+        intake.fault.set(Some(fault));
+        let store = Store::default();
+        let reader = Reader(if fault == IntakeFault::Failed {
+            Err(UnreadableEmail)
+        } else {
+            Ok(&[(2, b"document")])
+        });
+        let document = DocumentId::derive(id, PartPosition::new(2));
+        let assert_bytes = || {
+            assert_eq!(
+                store
+                    .get(document)
+                    .unwrap()
+                    .unwrap()
+                    .document
+                    .bytes
+                    .as_ref(),
+                b"document"
+            );
+        };
+
+        let extract = ExtractDocuments::new(&intake, &reader, &store, &Time);
+        assert!(
+            matches!(
+                extract.extract(id),
+                Err(ExtractError::Intake(LedgerError::InUse))
+            ),
+            "{fault:?}"
+        );
+        assert_eq!(intake.state.get(), IntakeState::Pending);
+        if fault == IntakeFault::Extracted {
+            assert_bytes();
+        } else {
+            assert!(store.documents.borrow().is_empty());
+        }
+
+        intake.fault.set(None);
+        let outcome = extract.extract(id).unwrap();
+        if fault == IntakeFault::Failed {
+            assert_eq!(
+                outcome,
+                Some(Extraction::Failed {
+                    run: intake.run,
+                    cause: IntakeFailure::UnreadableEmail,
+                })
+            );
+            assert_eq!(
+                intake.state.get(),
+                IntakeState::Failed(IntakeFailure::UnreadableEmail)
+            );
+            assert!(store.documents.borrow().is_empty());
+        } else {
+            assert_eq!(outcome, Some(Extraction::Extracted(vec![document])));
+            assert_eq!(intake.state.get(), IntakeState::Extracted);
+            assert_bytes();
+        }
+        assert_eq!(extract.extract(id).unwrap(), None);
+    }
+}
+
+#[test]
 fn unreadable_and_empty_intakes_record_distinct_failures_once_under_the_current_run() {
     for (parts, cause) in [
         (Err(UnreadableEmail), IntakeFailure::UnreadableEmail),
         (Ok(&[][..]), IntakeFailure::NoDocuments),
     ] {
         let id = IntakeId::generate();
-        let intake = Intake {
-            state: Cell::new(IntakeState::Pending),
-            run: RunId::generate(),
-        };
+        let intake = Intake::new();
         let store = Store::default();
         let reader = Reader(parts);
         let extract = ExtractDocuments::new(&intake, &reader, &store, &Time);

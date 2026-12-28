@@ -900,19 +900,20 @@ fn extraction_survives_restart_without_blocking_mail_and_wakes_on_new_acceptance
     let state_dir = home.path("state");
     let document_file = state_dir.join(documents::FILE);
     fs::create_dir(&document_file).unwrap();
-    let log_path = home.path("extraction.log");
-    let spawn = || {
+    let first_log_path = home.path("extraction-first.log");
+    let log_path = home.path("extraction-restarted.log");
+    let spawn = |path: &std::path::Path| {
         Running(Some(
             home.command()
-                .stderr(fs::File::create(&log_path).unwrap())
+                .stderr(fs::File::create(path).unwrap())
                 .spawn()
                 .unwrap(),
         ))
     };
-    let wait_for_log = |done: &dyn Fn(&str) -> bool| {
+    let wait_for_log = |path: &std::path::Path, done: &dyn Fn(&str) -> bool| {
         let deadline = Instant::now() + BOUND;
         loop {
-            let log = fs::read_to_string(&log_path).unwrap();
+            let log = fs::read_to_string(path).unwrap();
             if done(&log) {
                 break;
             }
@@ -923,17 +924,24 @@ fn extraction_survives_restart_without_blocking_mail_and_wakes_on_new_acceptance
             sleep(Duration::from_millis(10));
         }
     };
-    let first = spawn();
+    let first = spawn(&first_log_path);
     assert!(home.status().starts_with("status running"));
     peer.wait_for("all mail moved despite unavailable Document storage", |s| {
         s.folder(ACCEPTED).len() == 3 && s.idling == 1
     });
-    wait_for_log(&|log| log.contains("cannot open Document store"));
+    wait_for_log(&first_log_path, &|log| {
+        log.contains("cannot open Document store")
+    });
     first.kill();
     let (intake, source) = home.store(&peer);
     let before = intake.intakes(&source).unwrap();
     assert_eq!(
-        intake.pending().unwrap(),
+        intake
+            .pending()
+            .unwrap()
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
         before.iter().map(|mail| mail.id).collect::<Vec<_>>()
     );
     assert!(before.iter().all(|mail| mail.state == IntakeState::Pending));
@@ -957,27 +965,38 @@ fn extraction_survives_restart_without_blocking_mail_and_wakes_on_new_acceptance
         .unwrap();
     drop(store);
 
-    let restarted = spawn();
+    let restarted = spawn(&log_path);
     assert!(home.status().starts_with("status running"));
     let recovered = format!("Intake {} extracted 1 Document(s): {id}", before[2].id);
-    wait_for_log(&|log| log.contains(&recovered));
+    wait_for_log(&log_path, &|log| log.contains(&recovered));
     peer.wait_for("IDLE after restart", |s| s.idling == 1);
     peer.deliver(good.clone(), vec![]);
     peer.wait_for("the new IDLE delivery", |s| s.folder(ACCEPTED).len() == 4);
     // The restart batch accounted for the first success; the next one needs an acceptance wake.
-    wait_for_log(&|log| log.matches("extracted 1 Document(s):").count() == 2);
+    wait_for_log(&log_path, &|log| {
+        log.matches("extracted 1 Document(s):").count() == 2
+    });
     restarted.stop();
 
+    let first_log = fs::read_to_string(&first_log_path).unwrap();
     let log = fs::read_to_string(&log_path).unwrap();
-    eprint!("{log}");
-    for private in [
-        NAME,
-        "SENTINEL-document-6342",
-        SECRET,
-        PASSWORD,
-        state_dir.to_str().unwrap(),
-    ] {
-        assert!(!log.contains(private), "leaked: {log}");
+    eprint!("{first_log}{log}");
+    let real_state = fs::canonicalize(&state_dir).unwrap();
+    for (phase, log) in [("failed open", &first_log), ("restart", &log)] {
+        for private in [
+            NAME,
+            "SENTINEL-document-6342",
+            "supplier@example.test",
+            SECRET,
+            PASSWORD,
+            state_dir.to_str().unwrap(),
+            real_state.to_str().unwrap(),
+        ] {
+            assert!(
+                !log.contains(private),
+                "{phase} leaked a private value: {log}"
+            );
+        }
     }
     let (intake, source) = home.store(&peer);
     let after = intake.intakes(&source).unwrap();

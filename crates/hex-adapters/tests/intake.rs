@@ -285,7 +285,7 @@ fn v1_mail_and_history_survive_migration_and_only_the_current_pending_run_can_re
     }
     {
         let store = SqliteIntakeStore::open(dir.path()).unwrap();
-        assert_eq!(store.pending().unwrap(), [mail.intake]);
+        assert!(matches!(store.pending().unwrap().as_slice(), [Ok(id)] if *id == mail.intake));
         assert_eq!(
             store.load_pending(mail.intake).unwrap(),
             Some((mail.run, raw.to_vec()))
@@ -369,13 +369,119 @@ fn v1_mail_and_history_survive_migration_and_only_the_current_pending_run_can_re
 }
 
 #[test]
+fn a_corrupt_pending_id_does_not_hide_the_next_intake() {
+    let dir = private_dir();
+    let path = dir.path().join(FILE);
+    let source = MailSource::new("hex", "imap.example.com", 993);
+    let healthy = accepted(delivery(1, 2));
+    drop(SqliteIntakeStore::open(dir.path()).unwrap());
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO intakes (id, run, source, uid_validity, uid, category, raw, accepted_at)
+             VALUES (zeroblob(16), ?1, ?2, 1, 1, 'ER', X'00', 1)",
+            (RunId::generate().to_bytes(), source.as_str()),
+        )
+        .unwrap();
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    store.accept(&source, &healthy, b"raw").unwrap();
+    let pending = store.pending().unwrap();
+    assert!(
+        matches!(
+            pending.as_slice(),
+            [Err(LedgerError::Corrupt("intake id")), Ok(id)] if *id == healthy.intake
+        ),
+        "{pending:?}"
+    );
+    assert_eq!(
+        pending[0].as_ref().unwrap_err().to_string(),
+        "stored intake id is invalid"
+    );
+}
+
+#[test]
+fn a_late_migration_failure_leaves_the_populated_v1_file_unchanged() {
+    let dir = private_dir();
+    let path = dir.path().join(FILE);
+    let source = MailSource::new("hex", "imap.example.com", 993);
+    let mail = accepted(delivery(1, 1));
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(include_str!("fixtures/intake-v1.sql"))
+        .unwrap();
+    db.execute(
+        "INSERT INTO intakes VALUES (?1, ?2, 'pending', ?3, 1, 1, 'ER', X'00FF', 1)",
+        (mail.intake.to_bytes(), mail.run.to_bytes(), source.as_str()),
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO intake_events VALUES (?1, 'accepted', ?2, ?3, 1)",
+        (
+            mail.id.to_bytes(),
+            mail.intake.to_bytes(),
+            mail.run.to_bytes(),
+        ),
+    )
+    .unwrap();
+    db.execute_batch("CREATE INDEX pending_intakes ON intakes(uid)")
+        .unwrap();
+    drop(db);
+
+    let before = fs::read(&path).unwrap();
+    assert!(matches!(
+        SqliteIntakeStore::open(dir.path()),
+        Err(LedgerError::Storage {
+            during: "upgrade the schema",
+            ..
+        })
+    ));
+    // Includes the original version, table constraints, index, mail and history.
+    assert!(
+        fs::read(&path).unwrap() == before,
+        "the failed upgrade changed the v1 file"
+    );
+}
+
+#[test]
+fn corrupt_run_and_state_are_reported_without_row_values() {
+    let source = MailSource::new("hex", "imap.example.com", 993);
+    for (corruption, field, pending) in [
+        ("run = zeroblob(16)", "run id", true),
+        ("state = 'failed'", "Intake failure cause", false),
+        ("cause = 'no-documents'", "Intake state", false),
+    ] {
+        let dir = private_dir();
+        let mail = accepted(delivery(1, 1));
+        let store = SqliteIntakeStore::open(dir.path()).unwrap();
+        store.accept(&source, &mail, b"private mail").unwrap();
+        drop(store);
+        rusqlite::Connection::open(dir.path().join(FILE))
+            .unwrap()
+            .execute_batch(&format!(
+                "PRAGMA ignore_check_constraints = ON; UPDATE intakes SET {corruption}"
+            ))
+            .unwrap();
+
+        let store = SqliteIntakeStore::open(dir.path()).unwrap();
+        let assert_corrupt = |error: LedgerError| {
+            assert!(matches!(error, LedgerError::Corrupt(actual) if actual == field));
+            assert_eq!(error.to_string(), format!("stored {field} is invalid"));
+        };
+        assert_corrupt(store.intakes(&source).unwrap_err());
+        if pending {
+            assert_corrupt(store.load_pending(mail.intake).unwrap_err());
+        }
+    }
+}
+
+#[test]
 fn another_schema_version_is_refused_unchanged() {
     let dir = private_dir();
     let path = dir.path().join(FILE);
     rusqlite::Connection::open(&path)
         .unwrap()
-        .execute_batch("PRAGMA user_version = 9")
+        .execute_batch("CREATE TABLE preserved (value TEXT); INSERT INTO preserved VALUES ('kept'); PRAGMA user_version = 9")
         .unwrap();
+    let before = fs::read(&path).unwrap();
     assert!(matches!(
         SqliteIntakeStore::open(dir.path()),
         Err(LedgerError::UnsupportedSchema {
@@ -383,4 +489,8 @@ fn another_schema_version_is_refused_unchanged() {
             expected: 2
         })
     ));
+    assert!(
+        fs::read(&path).unwrap() == before,
+        "unsupported Intake file was changed"
+    );
 }
