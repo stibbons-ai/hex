@@ -33,8 +33,10 @@ const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
 /// How often the reader wakes without traffic, to notice shutdown.
 const TICK: Duration = Duration::from_millis(250);
 /// Silence after which the service pings Slack, and after which it reconnects.
-const PING_AFTER: Duration = Duration::from_secs(30);
-const DEAD_AFTER: Duration = Duration::from_secs(60);
+const SILENCE: Silence = Silence {
+    ping_after: Duration::from_secs(30),
+    dead_after: Duration::from_secs(60),
+};
 /// Longest wait between reconnect attempts.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// Largest WebSocket message accepted, in bytes.
@@ -334,11 +336,16 @@ pub struct SocketMode<'a> {
 
 impl SocketMode<'_> {
     pub fn run(&self, deliver: &dyn Fn(ChatRequest)) {
+        self.run_with(deliver, SILENCE);
+    }
+
+    /// [`Self::run`] with liveness thresholds `silence`, so tests need not wait a minute.
+    fn run_with(&self, deliver: &dyn Fn(ChatRequest), silence: Silence) {
         let agent = http::agent(self.tls, API_DEADLINE);
         let mut dialer = Dialer::default();
         let mut backoff = MIN_BACKOFF;
         loop {
-            match self.connection(&agent, &mut dialer, deliver, &mut backoff) {
+            match self.connection(&agent, &mut dialer, deliver, &mut backoff, silence) {
                 Ended::Shutdown => return,
                 Ended::Reconnect(why) => diagnose!("hex-server: slack: reconnecting: {why}"),
                 Ended::Failed(why) => diagnose!("hex-server: slack: connection failed: {why}"),
@@ -357,6 +364,7 @@ impl SocketMode<'_> {
         dialer: &mut Dialer,
         deliver: &dyn Fn(ChatRequest),
         backoff: &mut Duration,
+        silence: Silence,
     ) -> Ended {
         let mut socket = match self.open(agent, dialer, CONNECT_DEADLINE) {
             Ok(socket) => socket,
@@ -390,7 +398,7 @@ impl SocketMode<'_> {
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) =>
                 {
-                    match liveness(heard.elapsed(), pinged) {
+                    match liveness(heard.elapsed(), pinged, silence) {
                         Liveness::Dead => return Ended::Reconnect("no traffic from Slack"),
                         Liveness::Ping => {
                             pinged = true;
@@ -513,11 +521,18 @@ enum Liveness {
     Dead,
 }
 
-/// After `silent` without traffic: ping once after [`PING_AFTER`], give up at [`DEAD_AFTER`].
-fn liveness(silent: Duration, pinged: bool) -> Liveness {
-    if silent >= DEAD_AFTER {
+/// How long a connection may stay silent.
+#[derive(Debug, Clone, Copy)]
+struct Silence {
+    ping_after: Duration,
+    dead_after: Duration,
+}
+
+/// After `silent` without traffic: ping once after `ping_after`, give up at `dead_after`.
+fn liveness(silent: Duration, pinged: bool, silence: Silence) -> Liveness {
+    if silent >= silence.dead_after {
         Liveness::Dead
-    } else if silent >= PING_AFTER && !pinged {
+    } else if silent >= silence.ping_after && !pinged {
         Liveness::Ping
     } else {
         Liveness::Wait
@@ -708,10 +723,32 @@ mod tests {
 
     /// A Web API peer whose `apps.connections.open` always hands out `ws_url`.
     fn api(ws_url: String) -> Url {
+        scripted_api(ws_url, 0).0
+    }
+
+    /// A WebSocket peer's next connection, or `None` after 5 s.
+    fn accepted(listener: &TcpListener) -> Option<std::net::TcpStream> {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok((stream, _)) = listener.accept() {
+                stream.set_nonblocking(false).unwrap();
+                return Some(stream);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        None
+    }
+
+    /// A Web API peer whose `apps.connections.open` refuses the first `failures` calls, then
+    /// hands out `ws_url`. Reports when each call arrived; stops reporting after 15 s.
+    fn scripted_api(ws_url: String, failures: usize) -> (Url, impl Iterator<Item = Instant>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let (opened, opens) = std::sync::mpsc::channel();
         thread::spawn(move || {
-            for stream in listener.incoming() {
+            for (n, stream) in listener.incoming().enumerate() {
+                let _ = opened.send(Instant::now());
                 let mut stream = stream.unwrap();
                 // Read the whole request, so closing does not reset the connection.
                 let mut reader = BufReader::new(&stream);
@@ -723,7 +760,11 @@ mod tests {
                     line.clear();
                 }
                 reader.read_exact(&mut vec![0; length]).unwrap();
-                let body = format!(r#"{{"ok":true,"url":"{ws_url}"}}"#);
+                let body = if n < failures {
+                    r#"{"ok":false,"error":"internal_error"}"#.to_owned()
+                } else {
+                    format!(r#"{{"ok":true,"url":"{ws_url}"}}"#)
+                };
                 let _ = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -731,7 +772,14 @@ mod tests {
                 );
             }
         });
-        Url::http(&format!("http://127.0.0.1:{port}/api")).unwrap()
+        let url = Url::http(&format!("http://127.0.0.1:{port}/api")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let opens = std::iter::from_fn(move || {
+            opens
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .ok()
+        });
+        (url, opens)
     }
 
     /// Opens against a WebSocket peer at `scheme://127.0.0.1:{port}`; returns the outcome and
@@ -898,7 +946,94 @@ mod tests {
             (s(60), true, Liveness::Dead),
             (s(60), false, Liveness::Dead),
         ] {
-            assert_eq!(liveness(silent, pinged), want, "{silent:?} {pinged}");
+            assert_eq!(
+                liveness(silent, pinged, SILENCE),
+                want,
+                "{silent:?} {pinged}"
+            );
         }
+    }
+
+    /// Runs Socket Mode against `api` on another thread until the test's `body` returns, then
+    /// raises shutdown, so a regression fails the test instead of hanging it.
+    fn running<T>(api: Url, silence: Silence, body: impl FnOnce() -> T) -> T {
+        let settings = SlackSettings { api, ..settings() };
+        let app = Secret::parse("xapp-x", "xapp-").unwrap();
+        let shutdown = ShutdownSignal::install().unwrap();
+        let socket_mode = SocketMode {
+            settings: &settings,
+            app: &app,
+            tls: None,
+            shutdown: &shutdown,
+        };
+        thread::scope(|scope| {
+            let run = scope.spawn(|| socket_mode.run_with(&|_| {}, silence));
+            let result = body();
+            shutdown.raise();
+            run.join().unwrap();
+            result
+        })
+    }
+
+    #[test]
+    fn a_silent_connection_is_pinged_once_then_replaced() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ws_url = format!("ws://{}/link", listener.local_addr().unwrap());
+        let (api, mut opens) = scripted_api(ws_url, 0);
+        let silence = Silence {
+            ping_after: Duration::from_millis(300),
+            dead_after: Duration::from_millis(900),
+        };
+        let (sent, opened_again) = running(api, silence, || {
+            let first = accepted(&listener).expect("no connection");
+            let mut socket = tungstenite::accept(first).unwrap();
+            socket.send(Message::text(r#"{"type":"hello"}"#)).unwrap();
+            // Read raw bytes, so tungstenite never answers a Ping with a Pong.
+            let stream = socket.get_mut();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            let mut sent = Vec::new();
+            let _ = stream.read_to_end(&mut sent);
+            let opened_again = opens.nth(1).is_some() && accepted(&listener).is_some();
+            (sent, opened_again)
+        });
+        // One masked, empty Ping frame and nothing else, then the socket was dropped.
+        assert_eq!(sent.len(), 6, "{sent:x?}");
+        assert_eq!(sent[..2], [0x89, 0x80], "{sent:x?}");
+        assert!(
+            opened_again,
+            "no second apps.connections.open and connection"
+        );
+    }
+
+    #[test]
+    fn reconnect_waits_grow_after_failures_and_reset_after_hello() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ws_url = format!("ws://{}/link", listener.local_addr().unwrap());
+        let (api, opens) = scripted_api(ws_url, 2);
+        let times = running(api, SILENCE, || {
+            let mut times = Vec::new();
+            for (n, time) in opens.take(4).enumerate() {
+                times.push(time);
+                if n == 2 {
+                    let Some(stream) = accepted(&listener) else {
+                        break;
+                    };
+                    let mut socket = tungstenite::accept(stream).unwrap();
+                    socket.send(Message::text(r#"{"type":"hello"}"#)).unwrap();
+                    let disconnect = r#"{"type":"disconnect","envelope_id":"e1"}"#;
+                    socket.send(Message::text(disconnect)).unwrap();
+                    let _ = socket.read();
+                }
+            }
+            times
+        });
+        let gaps: Vec<_> = times.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(gaps.len(), 3, "{gaps:?}");
+        // Failed opens wait 1 s, then 2 s; a greeted connection waits 1 s again, not 4 s.
+        let margin = Duration::from_millis(500);
+        assert!(gaps[0] + margin < gaps[1], "{gaps:?}");
+        assert!(gaps[2] + margin < gaps[1], "{gaps:?}");
     }
 }
