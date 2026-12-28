@@ -2094,12 +2094,20 @@ fn startup_refuses_a_shared_password_file_or_state_directory() {
     );
     assert!(!log.contains(PASSWORD));
 
+    let assert_path_redacted = |log: &str, name: &str| {
+        let configured = home.path(name);
+        let canonical = configured.canonicalize().unwrap();
+        for path in [configured, canonical] {
+            assert!(!log.contains(path.to_str().unwrap()), "{log}");
+        }
+    };
     fs::set_permissions(home.path("password"), fs::Permissions::from_mode(0o600)).unwrap();
     fs::set_permissions(home.path("state"), fs::Permissions::from_mode(0o755)).unwrap();
     let out = wait(home.spawn().0.take().unwrap());
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let log = String::from_utf8(out.stderr).unwrap();
     assert!(log.contains("it must be yours, mode 700"), "{log}");
+    assert_path_redacted(&log, "state");
     assert_eq!(peer.state().logins, 0);
     fs::set_permissions(home.path("state"), fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -2112,6 +2120,10 @@ fn startup_refuses_a_shared_password_file_or_state_directory() {
         let log = String::from_utf8(out.stderr).unwrap();
         assert!(log.contains(expected), "{log}");
         assert!(!log.contains(PASSWORD));
+        if swap == "state" {
+            assert_path_redacted(&log, swap);
+            assert_path_redacted(&log, target);
+        }
         fs::remove_file(home.path(swap)).unwrap();
         fs::rename(home.path(target), home.path(swap)).unwrap();
     };
