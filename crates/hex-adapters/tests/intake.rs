@@ -458,6 +458,11 @@ fn corrupt_run_and_state_are_reported_without_row_values() {
     for (corruption, field, pending) in [
         ("run = zeroblob(16)", "run id", true),
         ("state = 'failed'", "Intake failure cause", false),
+        (
+            "state = 'failed', cause = 'private value'",
+            "Intake failure cause",
+            false,
+        ),
         ("cause = 'no-documents'", "Intake state", false),
     ] {
         let dir = private_dir();

@@ -968,12 +968,14 @@ fn extraction_survives_restart_without_blocking_mail_and_wakes_on_new_acceptance
     let recovered = format!("Intake {} extracted 1 Document(s): {id}", before[2].id);
     wait_for_log(&log_path, &|log| log.contains(&recovered));
     peer.wait_for("IDLE after restart", |s| s.idling == 1);
-    peer.deliver(good.clone(), vec![]);
-    peer.wait_for("the new IDLE delivery", |s| s.folder(ACCEPTED).len() == 4);
-    // The restart batch accounted for the first success; the next one needs an acceptance wake.
+    peer.state().hold_moves = true;
+    let fresh = peer.deliver(good.clone(), vec![]);
+    peer.wait_for("the new delivery's held MOVE", |s| s.held_moves == [fresh]);
+    // The acceptance wake must reach extraction without waiting for MOVE.
     wait_for_log(&log_path, &|log| {
         log.matches("extracted 1 Document(s):").count() == 2
     });
+    assert_eq!(peer.state().inbox(), [message(fresh, vec![], good.clone())]);
     restarted.stop();
 
     let first_log = fs::read_to_string(&first_log_path).unwrap();
@@ -998,6 +1000,8 @@ fn extraction_survives_restart_without_blocking_mail_and_wakes_on_new_acceptance
     }
     let (intake, source) = home.store(&peer);
     let after = intake.intakes(&source).unwrap();
+    assert_eq!(after.len(), 4);
+    assert_eq!(after[3].delivery.uid.get(), fresh);
     for (mail, cause) in [
         (&after[0], IntakeFailure::NoDocuments),
         (&after[1], IntakeFailure::UnreadableEmail),

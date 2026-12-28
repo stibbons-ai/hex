@@ -289,6 +289,32 @@ fn cid_is_a_reference_only_at_the_start_of_an_attribute_or_css_url() {
             "bill",
             true,
         ),
+        ("<style>/* url(cid:bill) */</style>", "bill", false),
+        (
+            r#"<style>.x { content: "url(cid:bill)" }</style>"#,
+            "bill",
+            false,
+        ),
+        (
+            r#"<style>.x { content: "a\" url(cid:bill)" }</style>"#,
+            "bill",
+            false,
+        ),
+        (
+            "<style>/* url(cid:bill) */ .x { background: url(cid:bill) }</style>",
+            "bill",
+            true,
+        ),
+        (
+            r#"<style>.x { content: "url(cid:bill)"; background: url(cid:bill) }</style>"#,
+            "bill",
+            true,
+        ),
+        (
+            r#"<style>.x { content: "a\" url(cid:bill)"; background: url(cid:bill) }</style>"#,
+            "bill",
+            true,
+        ),
         (
             r#"<!--[if mso]><v:fill src="cid:bill"><![endif]-->"#,
             "bill",
@@ -621,6 +647,20 @@ fn assert_unreadable_without_storing(raw: &[u8]) {
         let id = DocumentId::derive(mail.intake, PartPosition::new(position));
         assert!(store.get(id).unwrap().is_none());
     }
+}
+
+#[test]
+fn root_headers_without_a_separator_are_unreadable() {
+    assert_unreadable_without_storing(b"Subject: example\r\n");
+}
+
+#[test]
+fn boundaryless_multipart_beside_a_document_is_unreadable() {
+    assert_unreadable_without_storing(
+        b"Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+          --b\r\nContent-Type: application/pdf\r\n\r\n%PDF-valid\r\n\
+          --b\r\nContent-Type: multipart/mixed\r\n\r\nmissing boundary\r\n--b--\r\n",
+    );
 }
 
 #[test]

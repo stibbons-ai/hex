@@ -94,6 +94,7 @@ fn a_nonprivate_directory_and_symlink_are_refused_without_touching_the_target() 
     symlink(&file, dir.path().join(FILE)).unwrap();
     assert!(SqliteDocumentStore::open(dir.path()).is_err());
     assert_eq!(fs::read(file).unwrap(), b"kept");
+    fs::remove_file(dir.path().join(FILE)).unwrap();
     let alias = other.path().join("alias");
     symlink(dir.path(), &alias).unwrap();
     assert!(SqliteDocumentStore::open(&alias).is_err());
