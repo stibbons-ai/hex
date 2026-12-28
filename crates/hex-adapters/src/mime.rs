@@ -39,7 +39,11 @@ impl ReadEmail for MimeEmail {
                     .is_some_and(|ty| ty.ctype().eq_ignore_ascii_case("multipart"))
                     && !matches!(part.kind(), PartKind::Multipart))
                 || part.boundary().is_some_and(|boundary| {
-                    !valid_delimiter_lines(part.raw_body(), boundary.as_bytes())
+                    !openings_match_children(
+                        part.raw_body(),
+                        boundary.as_bytes(),
+                        part.children().len(),
+                    )
                 })
         }) {
             return Err(UnreadableEmail);
@@ -98,9 +102,13 @@ impl ReadEmail for MimeEmail {
     }
 }
 
-// mail-parser's multipart body includes its close and epilogue, up to the parent's delimiter.
-fn valid_delimiter_lines(body: &[u8], boundary: &[u8]) -> bool {
-    let mut closed = false;
+// Every opening line in a multipart's raw body must have started exactly one of its children;
+// otherwise a forward took it or the parser skipped it, and a Document may be missing.
+fn openings_match_children(body: &[u8], boundary: &[u8], children: usize) -> bool {
+    if boundary.iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
+        return false;
+    }
+    let mut openings = 0;
     for line in body.split_inclusive(|&byte| byte == b'\n') {
         let line = line
             .strip_suffix(b"\r\n")
@@ -113,19 +121,18 @@ fn valid_delimiter_lines(body: &[u8], boundary: &[u8]) -> bool {
             continue;
         };
         let padding = match rest {
-            [b'-', b'-', padding @ ..] => {
-                closed = true;
-                padding
+            [b'-', b'-', padding @ ..] => padding,
+            [] | [b' ' | b'\t' | b'\r', ..] => {
+                openings += 1;
+                rest
             }
-            [] | [b' ' | b'\t' | b'\r', ..] if !closed => rest,
-            [] | [b' ' | b'\t' | b'\r', ..] => return false,
             _ => continue,
         };
         if !padding.iter().all(|byte| matches!(byte, b' ' | b'\t')) {
             return false;
         }
     }
-    true
+    openings == children
 }
 
 fn normalize_id(mut value: &str) -> String {

@@ -369,6 +369,62 @@ fn opening_delimiter_after_a_real_close_cannot_hide_a_later_pdf() {
 }
 
 #[test]
+fn boundary_with_a_line_break_is_unreadable() {
+    for raw in [
+        b"Content-Type: multipart/mixed; boundary*=utf-8''b%0D%0Ac\r\n\r\n--b\r\nc\r\nContent-Type: application/pdf\r\n\r\n%PDF-data\r\n--b\r\nc--tail\r\n--b\r\nc\r\nContent-Type: application/pdf\r\n\r\n%PDF-second\r\n--b\r\nc--\r\n".as_slice(),
+        b"Content-Type: multipart/mixed; boundary*=utf-8''b%0Ac\r\n\r\n--b\nc\r\nContent-Type: application/pdf\r\n\r\n%PDF-data\r\n--b\nc--tail\r\n--b\nc\r\nContent-Type: application/pdf\r\n\r\n%PDF-second\r\n--b\nc--\r\n",
+        b"Content-Type: multipart/mixed; boundary*=utf-8''b%0D\r\n\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-data\r\n--b\r--\r\n",
+    ] {
+        assert_unreadable_without_storing(raw);
+    }
+}
+
+#[test]
+fn forward_cannot_take_an_outer_opening_as_its_close() {
+    assert_unreadable_without_storing(
+        b"Content-Type: multipart/mixed; boundary=b--x\r\n\r\n--b--x\r\nContent-Type: application/pdf\r\n\r\n%PDF-first\r\n--b--x\r\nContent-Type: message/rfc822\r\n\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nforward\r\n--b--x\r\nContent-Type: application/pdf\r\n\r\n%PDF-second\r\n--b--x--\r\n",
+    );
+}
+
+#[test]
+fn forward_with_the_outer_boundary_cannot_take_a_sibling_pdf() {
+    assert_unreadable_without_storing(
+        b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-first\r\n--b\r\nContent-Type: message/rfc822\r\n\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-second\r\n--b--\r\n--b--\r\n",
+    );
+}
+
+#[test]
+fn forward_cannot_take_an_outer_opening_as_its_own() {
+    assert_unreadable_without_storing(
+        b"Content-Type: multipart/mixed; boundary=\"b x\"\r\n\r\n--b x\r\nContent-Type: application/pdf\r\n\r\n%PDF-first\r\n--b x\r\nContent-Type: message/rfc822\r\n\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nforward\r\n--b x\r\nContent-Type: application/pdf\r\n\r\n%PDF-second\r\n--b--\r\n--b x--\r\n",
+    );
+}
+
+#[test]
+fn empty_parts_do_not_make_a_pdf_unreadable() {
+    for (raw, position) in [
+        (
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-data\r\n--b--\r\n".as_slice(),
+            2,
+        ),
+        (
+            b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-data\r\n--b\r\n--b--\r\n",
+            1,
+        ),
+    ] {
+        assert_eq!(
+            eligible(raw),
+            [(
+                position,
+                DocumentType::Pdf,
+                None,
+                Cow::Borrowed(b"%PDF-data".as_slice())
+            )]
+        );
+    }
+}
+
+#[test]
 fn legal_closing_lines_keep_exact_pdf_bytes_and_position() {
     let prefix = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-data\r\n";
     for close in [
