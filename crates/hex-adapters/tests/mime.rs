@@ -366,6 +366,71 @@ fn related_start_selects_the_body_subtree_or_leaves_the_default_body() {
 }
 
 #[test]
+fn each_related_multipart_uses_only_its_own_root_for_cid_references() {
+    let plain = "Content-Type: text/html\r\n\r\nplain";
+    let decorates = "Content-Type: text/html\r\nContent-ID: <body>\r\n\r\n<img src=cid:bill>";
+    let inner = |start: &str, first: &str, second: &str| {
+        format!(
+            "Content-Type: multipart/related; boundary=c{start}\r\n\
+             Content-ID: <chosen>\r\n\r\n--c\r\n{first}\r\n--c\r\n{second}\r\n--c--"
+        )
+    };
+    let mixed =
+        format!("Content-Type: multipart/mixed; boundary=c\r\n\r\n--c\r\n{decorates}\r\n--c--");
+    let outer = |start: &str, body: &str| {
+        format!(
+            "Content-Type: multipart/related; boundary=b{start}\r\n\r\n\
+             --b\r\n{body}\r\n\
+             --b\r\nContent-Type: application/pdf\r\nContent-ID: <bill>\r\n\r\n%PDF-first\r\n\
+             --b\r\nContent-Type: application/pdf\r\n\r\n%PDF-second\r\n--b--\r\n"
+        )
+    };
+    let chosen = "; start=\"<chosen>\"";
+    let first_root = inner("", plain, decorates);
+    let nested = outer(chosen, &first_root);
+    for (case, raw, expected) in [
+        ("default inner root", nested.as_str(), &[4, 5][..]),
+        (
+            "unmatched inner start",
+            &outer(chosen, &inner("; start=\"<missing>\"", plain, decorates)),
+            &[4, 5],
+        ),
+        (
+            "non-root mixed",
+            &outer("", &format!("{plain}\r\n--b\r\n{mixed}")),
+            &[4, 5],
+        ),
+        (
+            "non-root related with matching start",
+            &outer(
+                "",
+                &format!(
+                    "{plain}\r\n--b\r\n{}",
+                    inner("; start=\"<body>\"", plain, decorates)
+                ),
+            ),
+            &[5, 6],
+        ),
+        (
+            "selected container has its own referencing root",
+            &outer(chosen, &inner("", decorates, plain)),
+            &[5],
+        ),
+    ] {
+        let docs = eligible(raw.as_bytes());
+        assert_eq!(
+            docs.iter().map(|doc| doc.0).collect::<Vec<_>>(),
+            expected,
+            "{case}"
+        );
+    }
+    assert_stored(
+        nested.as_bytes(),
+        &[(4, b"%PDF-first"), (5, b"%PDF-second")],
+    );
+}
+
+#[test]
 fn a_content_type_without_a_subtype_is_not_a_candidate() {
     assert!(
         MimeEmail::default()

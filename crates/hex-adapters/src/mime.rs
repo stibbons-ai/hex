@@ -143,31 +143,35 @@ fn normalize_id(mut value: &str) -> String {
 
 fn collect_body_references(
     part: MessagePart<'_>,
-    selected: bool,
+    named_by_start: bool,
     references: &mut HashSet<String>,
 ) {
     if part.is_multipart() {
-        if let Some(start) = part
+        if let Some(ty) = part
             .content_type()
             .filter(|ty| ty.subtype() == Some("related"))
-            .and_then(|ty| ty.attribute("start"))
         {
-            let start = normalize_id(start);
-            if let Some(root) = part.children().find(|child| {
-                child
-                    .content_id()
-                    .is_some_and(|id| normalize_id(id) == start)
-            }) {
+            let named_root = ty.attribute("start").and_then(|start| {
+                let start = normalize_id(start);
+                part.children().find(|child| {
+                    child
+                        .content_id()
+                        .is_some_and(|id| normalize_id(id) == start)
+                })
+            });
+            if let Some(root) = named_root {
                 collect_body_references(root, true, references);
-                return;
+            } else if let Some(root) = part.children().next() {
+                collect_body_references(root, false, references);
             }
-        }
-        for child in part.children() {
-            collect_body_references(child, selected, references);
+        } else {
+            for child in part.children() {
+                collect_body_references(child, false, references);
+            }
         }
     } else if matches!(part.kind(), PartKind::Html)
         && (part.in_html_body()
-            || (selected
+            || (named_by_start
                 && !part
                     .content_disposition()
                     .is_some_and(|ty| ty.is_attachment())))
