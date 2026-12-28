@@ -1173,7 +1173,7 @@ fn a_body_of_another_size_than_listed_is_accepted_but_an_empty_or_cut_one_stays_
     assert!(
         log.contains(&format!(
             "INBOX {VALIDITY}/1 stays in INBOX, eligible again after 60s or a restart: \
-             cannot fetch the email: the server reported an invalid email size"
+             cannot fetch the email: the server sent an empty body for an email listed as nonempty"
         )),
         "{log}"
     );
@@ -1271,6 +1271,47 @@ fn an_email_gone_before_its_fetch_is_skipped_while_the_next_is_accepted() {
 fn an_oversized_literal_of_another_email_refuses_nothing() {
     // A huge BODY[] of another UID.
     refuses_nothing(b"* 99 FETCH (UID 999 BODY[] {100000000}\r\n".to_vec());
+}
+
+#[test]
+fn a_body_size_beyond_any_mailbox_of_the_fetched_email_refuses_nothing() {
+    // IMAP sizes end at i64::MAX; beyond it, even past u64::MAX, is no verdict on the email.
+    for size in [
+        "9223372036854775808",
+        "18446744073709551615",
+        "18446744073709551616",
+    ] {
+        refuses_nothing(format!("* 1 FETCH (UID 1 BODY[] {{{size}}}\r\n").into_bytes());
+    }
+}
+
+#[test]
+fn a_body_announced_at_the_largest_mailbox_size_is_refused_as_too_large() {
+    let raw = email("huge", 5);
+    let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(1, vec![], raw.clone())]);
+    let announced = b"* 1 FETCH (UID 1 BODY[] {9223372036854775807}\r\n".to_vec();
+    peer.state().fetch_prelude = Some(announced);
+    let home = Home::new(&peer, "max_message_bytes = 100000\n");
+    let server = home.spawn();
+    peer.wait_for("the email moved to failed after reconnecting", |s| {
+        s.folder(FAILED).len() == 1 && s.logins >= 2 && s.idling == 1
+    });
+    server.stop();
+    {
+        let state = peer.state();
+        assert_eq!(state.folder(FAILED)[0].raw, raw);
+        assert!(state.inbox().is_empty());
+    }
+    let (store, source) = home.store(&peer);
+    let failures = store.failures(&source).unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(
+        failures[0].refusal,
+        Refusal::TooLarge {
+            size: 9_223_372_036_854_775_807,
+            limit: 100_000
+        }
+    );
 }
 
 #[test]

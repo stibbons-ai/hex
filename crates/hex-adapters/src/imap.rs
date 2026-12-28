@@ -561,7 +561,11 @@ impl Conn<'_> {
                 self.broken = true;
                 return Err(connection(during, ConnectionCause::Protocol));
             }
-            let Some(size) = literal_size(&line) else {
+            let Ok(size) = literal_size(&line) else {
+                self.broken = true;
+                return Err(connection(during, ConnectionCause::Protocol));
+            };
+            let Some(size) = size else {
                 break;
             };
             literals.push((line.len(), Vec::new()));
@@ -635,11 +639,23 @@ impl Line {
     }
 }
 
-/// The size of a literal announced at the end of `line` (`{n}`).
-fn literal_size(line: &[u8]) -> Option<u64> {
-    let open = line.strip_suffix(b"}")?;
-    let start = open.iter().rposition(|&b| b == b'{')?;
-    std::str::from_utf8(&open[start + 1..]).ok()?.parse().ok()
+/// The size of a literal announced at the end of `line` (`{n}`), if any; `Err` for a size
+/// beyond IMAP's number64 (i64::MAX), which no server may send.
+fn literal_size(line: &[u8]) -> Result<Option<u64>, ()> {
+    let Some(open) = line.strip_suffix(b"}") else {
+        return Ok(None);
+    };
+    let Some(start) = open.iter().rposition(|&b| b == b'{') else {
+        return Ok(None);
+    };
+    let digits = &open[start + 1..];
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return Ok(None);
+    }
+    let size = std::str::from_utf8(digits).map_err(drop)?;
+    size.parse::<i64>()
+        .map(|size| Some(size.unsigned_abs()))
+        .map_err(drop)
 }
 
 /// A session with INBOX selected under `validity`.
@@ -1066,8 +1082,20 @@ mod tests {
         assert_eq!(item(&pairs, "FLAGS"), Some(&Value::List));
         assert_eq!(item(&pairs, "BODY[]"), Some(&Value::Literal(0)));
         assert!(fetch_items(b"* OK [UIDVALIDITY 3] ok").is_none());
-        assert_eq!(literal_size(b"* 1 FETCH (BODY[] {123}"), Some(123));
-        assert_eq!(literal_size(b"* OK done"), None);
+        assert_eq!(literal_size(b"* 1 FETCH (BODY[] {123}"), Ok(Some(123)));
+        assert_eq!(literal_size(b"* OK done"), Ok(None));
+        assert_eq!(literal_size(b"* OK {foo}"), Ok(None));
+        // IMAP's number64 ends at i64::MAX; a larger size is no literal hex can read.
+        assert_eq!(
+            literal_size(b"* 1 FETCH (BODY[] {9223372036854775807}"),
+            Ok(Some(i64::MAX as u64))
+        );
+        for line in [
+            &b"* 1 FETCH (BODY[] {9223372036854775808}"[..],
+            b"* 1 FETCH (BODY[] {18446744073709551616}",
+        ] {
+            assert_eq!(literal_size(line), Err(()), "{line:?}");
+        }
     }
 
     #[test]

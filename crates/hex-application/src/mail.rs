@@ -41,9 +41,11 @@ pub enum MailError {
     Unsupported(&'static str),
     /// The email is larger than the limit; the session is unusable, as its bytes were not read.
     TooLarge { size: u64 },
-    /// While doing `during`, the server reported an email size out of range, or a body whose
-    /// size differs from the one listed; the session stays usable.
+    /// While doing `during`, the server reported an email size out of range; the session
+    /// stays usable.
     InvalidSize { during: &'static str },
+    /// The server sent an empty body for an email listed as nonempty; the session stays usable.
+    EmptyBody,
     /// The service is shutting down.
     Stopped,
 }
@@ -66,7 +68,10 @@ pub enum ConnectionCause {
 impl MailError {
     /// Whether the session can no longer be used.
     pub fn ends_session(&self) -> bool {
-        !matches!(self, Self::Refused { .. } | Self::InvalidSize { .. })
+        !matches!(
+            self,
+            Self::Refused { .. } | Self::InvalidSize { .. } | Self::EmptyBody
+        )
     }
 }
 
@@ -101,6 +106,10 @@ impl fmt::Display for MailError {
                     "cannot {during}: the server reported an invalid email size"
                 )
             }
+            Self::EmptyBody => f.write_str(
+                "cannot fetch the email: the server sent an empty body for an email listed as \
+                 nonempty",
+            ),
             Self::Stopped => f.write_str("stopped"),
         }
     }
@@ -282,9 +291,7 @@ impl<'a> AcceptMail<'a> {
                 // servers (Exchange) list another RFC822.SIZE; an empty one for a nonempty
                 // listing is not certainly the email.
                 Ok(raw) if raw.is_empty() && listed.size > 0 => {
-                    return Err(AcceptFailed::Mail(MailError::InvalidSize {
-                        during: "fetch the email",
-                    }));
+                    return Err(AcceptFailed::Mail(MailError::EmptyBody));
                 }
                 Ok(raw) => {
                     let accepted = IntakeAccepted {
@@ -696,12 +703,7 @@ mod tests {
         };
         let failed = accept(&store, &mut inbox, 5, 5).unwrap_err();
         assert!(
-            matches!(
-                failed,
-                AcceptFailed::Mail(MailError::InvalidSize {
-                    during: "fetch the email"
-                })
-            ) && !failed.ends_session(),
+            matches!(failed, AcceptFailed::Mail(MailError::EmptyBody)) && !failed.ends_session(),
             "{failed:?}"
         );
         // Beyond any size a mailbox reports: never fetched, never refused as too large.

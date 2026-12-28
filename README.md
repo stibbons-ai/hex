@@ -150,7 +150,8 @@ extension; without `MOVE` nothing is moved and the service keeps reporting why.
   is then not downloaded, and the email is moved after reconnecting. An oversized answer that
   is not certainly that email's body only ends the connection.
 - **Left in INBOX**: anything else that goes wrong (connection, timeout, a full disk, a refused
-  move, an empty body for an email listed as nonempty, or a listed size out of range) leaves
+  move, an empty body for an email listed as nonempty, or a listed or announced size beyond
+  IMAP's largest, 2^63 - 1 bytes) leaves
   the email where it is, logged as `stays in INBOX, eligible again after …`,
   to be tried again on the first INBOX scan after a growing delay (1 minute, doubling up to
   an hour) or after a restart, other mail at once. With IDLE
