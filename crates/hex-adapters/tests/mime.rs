@@ -330,6 +330,57 @@ fn related(start: &str, first: &str, second: &str) -> String {
 }
 
 #[test]
+fn attached_multipart_html_cannot_hide_documents() {
+    let raw = |kind, disposition, extra| {
+        format!(
+            "Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+             --b\r\nContent-Type: text/html\r\n\r\nbody\r\n\
+             --b\r\nContent-Type: multipart/{kind}; boundary=c\r\n{disposition}\r\n\
+             --c\r\nContent-Type: text/html\r\n\r\n<img src=cid:bill@x>\r\n{extra}--c--\r\n\
+             --b\r\nContent-Type: application/pdf\r\nContent-ID: <bill@x>\r\n\r\n%PDF-first\r\n\
+             --b\r\nContent-Type: application/pdf\r\n\r\n%PDF-second\r\n--b--\r\n"
+        )
+    };
+    let attachment = "Content-Disposition: attachment\r\n";
+    assert_stored(
+        raw("mixed", attachment, "").as_bytes(),
+        &[(4, b"%PDF-first"), (5, b"%PDF-second")],
+    );
+    let extra = "--c\r\nContent-Type: application/pdf\r\n\r\n%PDF-nested\r\n";
+    for (kind, disposition, extra, positions) in [
+        ("related", attachment, "", &[4, 5][..]),
+        ("mixed", "", "", &[5]),
+        ("mixed", attachment, extra, &[4, 5, 6]),
+    ] {
+        let mail = raw(kind, disposition, extra);
+        let docs = eligible(mail.as_bytes());
+        assert_eq!(docs.iter().map(|doc| doc.0).collect::<Vec<_>>(), positions);
+        if !extra.is_empty() {
+            assert_eq!(docs[0].3.as_ref(), b"%PDF-nested");
+        }
+    }
+}
+
+#[test]
+fn related_body_root_can_be_marked_attachment() {
+    let logo = format!(
+        "Content-Type: image/png\r\nContent-ID: <logo@x>\r\n\r\n{}",
+        "x".repeat(10 * 1024)
+    );
+    let html = "Content-Type: text/html\r\nContent-ID: <body@x>\r\n\
+                Content-Disposition: attachment\r\n\r\n<img src=cid:logo@x>";
+    let default = related("", html, &logo).replace("; start=\"\"", "");
+    assert_stored(default.as_bytes(), &[]);
+    assert_stored(related("<body@x>", &logo, html).as_bytes(), &[]);
+
+    let alternative = "Content-Type: multipart/alternative; boundary=c\r\n\
+                       Content-ID: <body@x>\r\nContent-Disposition: attachment\r\n\r\n\
+                       --c\r\nContent-Type: text/plain\r\n\r\nplain\r\n\
+                       --c\r\nContent-Type: text/html\r\n\r\n<img src=cid:logo@x>\r\n--c--";
+    assert!(eligible(related("<body@x>", &logo, alternative).as_bytes()).is_empty());
+}
+
+#[test]
 fn explicit_related_html_root_excludes_its_logo_from_extraction() {
     let logo = format!(
         "Content-Type: image/png\r\nContent-ID: <logo@x>\r\n\r\n{}",
