@@ -41,9 +41,8 @@ pub enum MailError {
     Unsupported(&'static str),
     /// The email is larger than the limit; the session is unusable, as its bytes were not read.
     TooLarge { size: u64 },
-    /// While doing `during`, the server reported an email size out of range; the session
-    /// stays usable.
-    InvalidSize { during: &'static str },
+    /// The server listed the email with a size out of range; the session stays usable.
+    InvalidSize,
     /// The server sent an empty body for an email listed as nonempty; the session stays usable.
     EmptyBody,
     /// The service is shutting down.
@@ -70,7 +69,7 @@ impl MailError {
     pub fn ends_session(&self) -> bool {
         !matches!(
             self,
-            Self::Refused { .. } | Self::InvalidSize { .. } | Self::EmptyBody
+            Self::Refused { .. } | Self::InvalidSize | Self::EmptyBody
         )
     }
 }
@@ -100,11 +99,8 @@ impl fmt::Display for MailError {
                 )
             }
             Self::TooLarge { size } => write!(f, "the email has {size} bytes"),
-            Self::InvalidSize { during } => {
-                write!(
-                    f,
-                    "cannot {during}: the server reported an invalid email size"
-                )
+            Self::InvalidSize => {
+                f.write_str("cannot accept the email: the server listed an invalid size")
             }
             Self::EmptyBody => f.write_str(
                 "cannot fetch the email: the server sent an empty body for an email listed as \
@@ -281,9 +277,7 @@ impl<'a> AcceptMail<'a> {
             // No mailbox reports such a size (IMAP's number64 ends at i64::MAX): it is invalid
             // data, which leaves the email in INBOX, not an email too large.
             None if i64::try_from(listed.size).is_err() => {
-                return Err(AcceptFailed::Mail(MailError::InvalidSize {
-                    during: "list INBOX",
-                }));
+                return Err(AcceptFailed::Mail(MailError::InvalidSize));
             }
             None if listed.size > self.limit => self.refuse(delivery, listed.size)?,
             None => match inbox.fetch(delivery, self.limit) {
@@ -710,8 +704,9 @@ mod tests {
         let invalid = accept(&store, &mut inbox, 6, 9_223_372_036_854_775_808).unwrap_err();
         assert_eq!(
             invalid.to_string(),
-            "cannot list INBOX: the server reported an invalid email size"
+            "cannot accept the email: the server listed an invalid size"
         );
+        assert!(!invalid.ends_session(), "{invalid:?}");
         assert!(store.outcomes.borrow().is_empty());
         assert_eq!(inbox.calls, [Call::Fetch(delivery(5))]);
         // The same session then accepts an empty email listed as empty.
