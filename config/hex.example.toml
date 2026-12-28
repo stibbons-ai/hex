@@ -16,5 +16,5 @@ socket = "/Users/you/.local/state/hex/hex.sock"
 #
 # [model]
 # provider = "anthropic"             # the only provider; never falls back to another
-# name = "claude-sonnet-4-5"         # the model id, used as given
+# name = "claude-sonnet-5-6"         # the model id, used as given; must be active for your key
 # max_tokens = 1024                  # optional, 1 to 4096, default 1024

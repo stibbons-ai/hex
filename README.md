@@ -149,8 +149,11 @@ tool use, message retry or deduplication yet ([#97](https://github.com/stibbons-
 2. Install it to the workspace (this gives the bot token, `xoxb-…`) and create an app-level
    token with the `connections:write` scope (`xapp-…`). Send the app one direct message to
    find its DM's ID (`D…`).
-3. Fill in `[slack]` and `[model]` from [config/hex.example.toml](config/hex.example.toml), and
-   start the service with its credentials in the environment, never in the settings file:
+3. Fill in `[slack]` and `[model]` from [config/hex.example.toml](config/hex.example.toml). Set
+   `[model] name` to an active model ID available to your API key (see Anthropic's
+   [model deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations));
+   a retired ID is rejected by the API and every message gets an apology instead of an answer.
+   Start the service with its credentials in the environment, never in the settings file:
 
    ```sh
    export HEX_SLACK_APP_TOKEN=xapp-…  HEX_SLACK_BOT_TOKEN=xoxb-…  HEX_ANTHROPIC_API_KEY=sk-ant-…
