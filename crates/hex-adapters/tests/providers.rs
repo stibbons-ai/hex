@@ -229,6 +229,11 @@ fn slack_responses_map_to_typed_errors_without_response_text() {
             format!(r#"{{"ok":false,"error":"{LEAK}"}}"#),
             ChannelError::Refused("unknown".into()),
         ),
+        (
+            200,
+            r#"{"ok":false,"error":"private_message_canary"}"#.to_owned(),
+            ChannelError::Refused("unknown".into()),
+        ),
         (429, LEAK.to_owned(), ChannelError::RateLimited),
         (503, LEAK.to_owned(), ChannelError::Status(503)),
         (200, LEAK.to_owned(), ChannelError::InvalidResponse),
@@ -236,6 +241,7 @@ fn slack_responses_map_to_typed_errors_without_response_text() {
         let got = post(status, &body).unwrap_err();
         assert_eq!(got, want);
         assert!(!format!("{got} {got:?}").contains(LEAK));
+        assert!(!format!("{got} {got:?}").contains("canary"));
     }
     assert_eq!(post_at(closed()), Err(ChannelError::Transport));
 }

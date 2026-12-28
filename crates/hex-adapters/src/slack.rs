@@ -295,16 +295,36 @@ fn call(
     if response.ok {
         return Ok(response);
     }
-    // Slack error codes are short snake_case identifiers; anything else is not echoed.
-    let code = response
+    // Only local copies of codes Slack documents reach diagnostics, never response text.
+    let label = response
         .error
-        .filter(|code| {
-            (1..=64).contains(&code.len())
-                && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-        })
-        .unwrap_or_else(|| "unknown".into());
-    Err(ChannelError::Refused(code))
+        .and_then(|code| SLACK_ERRORS.iter().find(|known| **known == code))
+        .map_or("unknown", |known| *known);
+    Err(ChannelError::Refused(label.into()))
 }
+
+/// Slack Web API error codes worth naming in diagnostics; any other is logged as `unknown`.
+const SLACK_ERRORS: &[&str] = &[
+    "invalid_auth",
+    "not_authed",
+    "account_inactive",
+    "token_revoked",
+    "token_expired",
+    "missing_scope",
+    "not_allowed_token_type",
+    "invalid_arguments",
+    "channel_not_found",
+    "not_in_channel",
+    "is_archived",
+    "msg_too_long",
+    "no_text",
+    "method_not_supported_for_channel_type",
+    "ratelimited",
+    "internal_error",
+    "fatal_error",
+    "service_unavailable",
+    "request_timeout",
+];
 
 /// Why a Socket Mode connection ended.
 #[derive(Debug)]

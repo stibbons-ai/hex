@@ -589,7 +589,10 @@ fn a_busy_model_never_holds_acknowledgements_and_overflow_is_dropped() {
 #[test]
 fn shutdown_interrupts_the_reconnect_backoff() {
     let peer = HttpPeer::start(1);
-    peer.script_opens(vec![json!({"ok": false, "error": "invalid_auth"}); 10]);
+    // A code Slack does not define is logged as unknown, never echoed.
+    let mut opens = vec![json!({"ok": false, "error": "private_message_canary"})];
+    opens.extend(vec![json!({"ok": false, "error": "invalid_auth"}); 9]);
+    peer.script_opens(opens);
     let home = Home::new();
     let service = home.spawn(&home.configure(peer.port, |c| c), &TOKENS);
     // After the third refusal the service waits 4 s before the next attempt.
@@ -607,12 +610,19 @@ fn shutdown_interrupts_the_reconnect_backoff() {
     assert_eq!(peer.seen("/api/apps.connections.open").len(), 3);
     let log = home.stderr();
     assert_clean(&log);
+    assert!(!log.contains("canary"), "{log}");
+    assert_eq!(
+        log.matches("connection failed: apps.connections.open: channel refused the call: unknown")
+            .count(),
+        1,
+        "{log}"
+    );
     assert_eq!(
         log.matches(
             "connection failed: apps.connections.open: channel refused the call: invalid_auth"
         )
         .count(),
-        3,
+        2,
         "{log}"
     );
     assert!(log.ends_with("hex-server: stopped\n"), "{log}");
