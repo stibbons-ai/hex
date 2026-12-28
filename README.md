@@ -153,6 +153,10 @@ tool use, message retry or deduplication yet ([#97](https://github.com/stibbons-
    `[model] name` to an active model ID available to your API key (see Anthropic's
    [model deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations));
    a retired ID is rejected by the API and every message gets an apology instead of an answer.
+   Models that think before answering, such as `claude-sonnet-5-6`, spend the same
+   `max_tokens` budget on thinking and answer text; a budget used up before the answer ends
+   gets the apology. The example sets the maximum, 4096; omitted, it defaults to 1024. Even
+   4096 may not be enough for every message.
    Start the service with its credentials in the environment, never in the settings file:
 
    ```sh
