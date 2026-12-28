@@ -111,8 +111,9 @@ replaced at most once; a repeat returns its existing successor, even after resta
 repeats stay unavailable, check the service log for restart guidance. Inspect the returned
 Run ID before another retry: if that attempt failed, it has its own Run ID to retry.
 Recovery replies contain only safe Run and operation context, never raw dependency messages.
-The production `hex-server` runs no operations yet, so these commands say there is nothing
-to recover.
+These commands are for the verification service. The production `hex-server` does not
+expose mail failures through `failed`, `inspect`, or `retry`; check the service log for
+a refusal's Run ID.
 
 Exit codes: `0` stopped by signal (`hex-server`) or success (`hex-cli`), `1` failure or refusal,
 `2` usage.
@@ -140,21 +141,25 @@ extension; without `MOVE` nothing is moved and the service keeps reporting why.
   `<state>/intake.sqlite` before the email is moved to `hex/accepted`, logged as `accepted:
   Intake intake_… pending (run run_…)`: the Intake ID names the work, the Run ID its first
   attempt. An email is never marked read and its flags are kept: it is fetched with
-  `BODY.PEEK[]` and moved with IMAP `MOVE`, never copied and deleted. The bytes kept are the
-  fetched body, complete, even when the server listed another `RFC822.SIZE` for it, as
-  Exchange does.
-- **Failed**: an email larger than `max_message_bytes` (25 MiB by default) can never be
-  accepted. Its failure is recorded with its Run ID, logged as `INBOX <uidvalidity>/<uid>
-  refused, failed run run_…`, and the email is moved to `hex/failed`. Its size is taken from
-  the server's listing, or from its body once the server announces that as larger; the body
-  is then not downloaded, and the email is moved after reconnecting. An oversized answer that
-  is not certainly that email's body only ends the connection.
-- **Left in INBOX**: anything else that goes wrong (connection, timeout, a full disk, a refused
-  move, an empty body for an email listed as nonempty, or a listed or announced size beyond
-  IMAP's largest, 2^63 - 1 bytes) leaves
-  the email where it is, logged as `stays in INBOX, eligible again after …`,
-  to be tried again on the first INBOX scan after a growing delay (1 minute, doubling up to
-  an hour) or after a restart, other mail at once. With IDLE
+  `BODY.PEEK[]` and moved with IMAP `MOVE`, never copied and deleted. A complete, nonempty
+  fetched body within the limit is kept byte for byte even if it is shorter or longer than
+  listed ([#87](https://github.com/stibbons-ai/hex/issues/87#issuecomment-8144158668)).
+- **Failed**: a listing above `max_message_bytes` (25 MiB by default), but within IMAP's
+  size range, is refused without fetching the body, even if the listing overstates its size.
+  If a fetch announces that the requested body exceeds the limit, hex records the refusal
+  without downloading the body and moves the email after reconnecting. In both cases the
+  failure is recorded before the move to `hex/failed` and logged as `INBOX <uidvalidity>/<uid>
+  refused, failed run run_…`. An oversized reply that is not certainly that email's body
+  only ends the connection.
+- **Left in INBOX**: a failed delivery attempt (for example a timeout, a full disk, a refused
+  move, or an empty body listed as nonempty) is logged as `stays in INBOX, eligible again
+  after …`. For a delivery without a recorded outcome, a listed size from 2^63 to 2^64 - 1
+  bytes is logged as an invalid size and no fetch is attempted. A fetch announcing a body
+  above IMAP's largest size, 2^63 - 1 bytes, ends the session as a protocol error, not a
+  size refusal. Size entries the adapter cannot parse (for example missing, negative, or at
+  least 2^64) are skipped without a per-delivery log.
+  A logged delivery failure is eligible again on the first scan after a growing delay
+  (1 minute, doubling up to an hour) or after a restart; other mail can still proceed. With IDLE
   and a quiet INBOX, scans come only every 5 minutes, so a retry may wait that long past its
   delay. A connection that fails is reopened after 1 second, doubling up to 5 minutes, and
   back to 1 second once a session lists INBOX again.
@@ -168,8 +173,8 @@ extension; without `MOVE` nothing is moved and the service keeps reporting why.
   must average 16 KiB/s: each 16 KiB received extends its deadline by a
   second, up to `timeout_secs` plus `max_message_bytes` at 16 KiB/s (about
   27 minutes for 25 MiB with the defaults). A slower link cannot accept the largest emails.
-- A crash or restart loses nothing: an email whose bytes were committed but which was not yet
-  moved is moved on the next start without a second Intake. That holds while the email keeps
+- After a service crash, an email whose bytes were committed but which was not yet moved
+  is moved on the next start without a second Intake. That holds while the email keeps
   its UIDVALIDITY and UID on the server and the `[mailbox]` `user`, `host` and `port` stay
   exactly as written: a delivery is recorded under them literally, so changing any of them,
   even the letter case of `host`, makes the email a new delivery with a second Intake. The
@@ -183,8 +188,10 @@ extension; without `MOVE` nothing is moved and the service keeps reporting why.
   password. Only one service may use a state directory at a time.
 - Trust: the password file is checked as opened (a regular file of yours, mode 600, not a
   symlink). `state` must be yours with mode 700, and every directory above it yours or root's
-  and writable by no one else, unless sticky like /tmp, so no other account can redirect the
-  store. Nothing protects against other processes of your own account.
+  and writable by no one else, unless sticky like `/tmp`, so no other account can redirect
+  the store. A group-writable parent, such as a directory created under `umask 002`, can
+  prevent startup even when `state` itself is private. Nothing protects against other
+  processes of your own account.
 
 ## Development
 
@@ -247,9 +254,12 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
   placement and flags of read, unread and oversized mail, delivery by IDLE and by polling, a
   server without `MOVE`, a refused move, an untrusted certificate, a trusted certificate for
   another name, a stalled email beside
-  another and a slow one, an email trickled within one TLS record, mail announced during a
-  move or before IDLE starts, an email larger than listed, an oversized literal of another
-  email, literals too large only together, a line without end, other emails' bodies beside
+  another and a slow one, an email trickled within one TLS record, and mail announced during a
+  move or before IDLE starts. It checks exact bytes and MOVE for complete bodies shorter and
+  longer than listed, and no recorded outcome or MOVE for an empty body listed as nonempty
+  or a cut transfer before restart. It also checks refusal for a fetched body over the limit,
+  an out-of-range body announcement that instead ends the session, an oversized literal of
+  another email, literals too large only together, a line without end, other emails' bodies beside
   the fetched one, a reply of too many lines, refused or `BAD` credentials with growing
   reconnect delays, `LOGINDISABLED`, shutdown during a long poll, unusable password and CA
   files at startup, a missing or changed UIDVALIDITY, and a
