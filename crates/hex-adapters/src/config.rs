@@ -397,6 +397,10 @@ name = "claude-test"
                 invalid("model.max_tokens", "must be an integer from 1 to 4096"),
             ),
             (
+                format!("{ASSISTANT}max_tokens = 4097\n"),
+                invalid("model.max_tokens", "must be an integer from 1 to 4096"),
+            ),
+            (
                 format!("{ASSISTANT}api_key = \"{secret}\"\n"),
                 ConfigError::UnknownSetting("[model]"),
             ),

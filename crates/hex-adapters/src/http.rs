@@ -557,6 +557,45 @@ mod tests {
     }
 
     #[test]
+    fn json_calls_end_by_their_deadline_on_a_stalled_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (sent, partial) = mpsc::channel();
+        thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(&tcp);
+            let (mut line, mut length) = (String::new(), 0);
+            while reader.read_line(&mut line).unwrap() > 2 {
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                    length = n.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            // Valid headers and a declared length, then only part of the body.
+            tcp.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{\"ok\":")
+                .unwrap();
+            tcp.flush().unwrap();
+            let _ = sent.send(());
+            // Bounded even if the client never gives up.
+            thread::sleep(Duration::from_secs(5));
+        });
+        let deadline = Duration::from_millis(500);
+        let started = Instant::now();
+        let called = post_json(
+            &agent(None, deadline),
+            &format!("http://127.0.0.1:{port}/api/x"),
+            &[],
+            &serde_json::json!({"q": 1}),
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(partial.try_recv(), Ok(()), "partial response not sent");
+        assert_eq!(called, Err(CallError::Timeout));
+        assert!(elapsed < 2 * deadline, "{elapsed:?}");
+    }
+
+    #[test]
     fn json_calls_refuse_an_untrusted_or_misnamed_certificate() {
         for (host, trusted, expected) in invalid_certificates() {
             let (port, fixture, completed) = reporting_tls_peer(answer_json);
