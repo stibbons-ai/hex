@@ -8,7 +8,7 @@ mod operations;
 
 pub use extraction::{
     CandidatePart, Document, DocumentStore, DocumentStoreError, ExtractDocuments, ExtractError,
-    Extraction, IntakeWork, ReadEmail, StoredDocument, UnreadableEmail,
+    Extraction, IntakeWork, PendingIntakeRow, ReadEmail, StoredDocument, UnreadableEmail,
 };
 pub use hex_domain::ServiceStatus;
 pub use mail::{

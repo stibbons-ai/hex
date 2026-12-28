@@ -1,14 +1,14 @@
 //! Delivery outcomes in a SQLite file: each accepted delivery's exact raw email with its
-//! pending Intake, each refused delivery's failure, and an append-only event table.
+//! Intake, each refused delivery's failure, and an append-only event table.
 //!
-//! An outcome and its event commit in one transaction, so stored bytes without their pending
+//! An outcome and its event commit in one transaction, so stored bytes without their
 //! Intake, or the reverse, never exist. A source and delivery have at most one outcome. Like
 //! the operation ledger, one process at a time holds the file's exclusive lock.
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use hex_application::{IntakeStore, IntakeWork, LedgerError, Recorded};
+use hex_application::{IntakeStore, IntakeWork, LedgerError, PendingIntakeRow, Recorded};
 use hex_domain::{
     AcceptanceFailed, Category, EventId, IntakeAccepted, IntakeFailure, IntakeId, IntakeState,
     MailDelivery, MailSource, OccurredAt, Refusal, RunId, Uid, UidValidity,
@@ -445,22 +445,25 @@ impl SqliteIntakeStore {
 }
 
 impl IntakeWork for SqliteIntakeStore {
-    fn pending(&self) -> Result<Vec<Result<IntakeId, LedgerError>>, LedgerError> {
+    fn next_pending(&self, after: i64) -> Result<Option<PendingIntakeRow>, LedgerError> {
         let during = "list pending Intakes";
         let connection = self.connection();
         let mut statement = connection
-            .prepare("SELECT id FROM intakes WHERE state = 'pending' ORDER BY rowid")
+            .prepare(
+                "SELECT rowid, id FROM intakes
+                 WHERE state = 'pending' AND rowid > ?1 ORDER BY rowid LIMIT 1",
+            )
             .map_err(storage(during))?;
-        let mut rows = statement.query([]).map_err(storage(during))?;
-        let mut pending = Vec::new();
-        while let Some(row) = rows.next().map_err(storage(during))? {
-            pending.push(
-                row.get_ref(0)
-                    .map_err(storage(during))
-                    .and_then(|value| id(value, IntakeId::from_bytes, "intake id")),
-            );
-        }
-        Ok(pending)
+        let mut rows = statement.query([after]).map_err(storage(during))?;
+        let Some(row) = rows.next().map_err(storage(during))? else {
+            return Ok(None);
+        };
+        let position = row.get(0).map_err(storage(during))?;
+        let intake = row
+            .get_ref(1)
+            .map_err(storage(during))
+            .and_then(|value| id(value, IntakeId::from_bytes, "intake id"));
+        Ok(Some((position, intake)))
     }
 
     fn load_pending(&self, intake: IntakeId) -> Result<Option<(RunId, Vec<u8>)>, LedgerError> {

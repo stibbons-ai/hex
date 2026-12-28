@@ -40,7 +40,10 @@ impl Intake {
 }
 
 impl IntakeWork for Intake {
-    fn pending(&self) -> Result<Vec<Result<IntakeId, LedgerError>>, LedgerError> {
+    fn next_pending(
+        &self,
+        _: i64,
+    ) -> Result<Option<hex_application::PendingIntakeRow>, LedgerError> {
         unreachable!()
     }
 

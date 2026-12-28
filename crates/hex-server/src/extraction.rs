@@ -37,36 +37,41 @@ pub(crate) fn run(
         }
         if let Some(store) = &documents {
             let extract = ExtractDocuments::new(intakes, &reader, store, &SystemClock);
-            match intakes.pending() {
-                Ok(pending) => {
-                    for row in pending {
-                        if stop.is_stopped() {
-                            return;
-                        }
-                        let id = match row {
-                            Ok(id) => id,
-                            Err(error) => {
-                                diagnose!("hex-server: cannot read pending Intake: {error}");
-                                continue;
-                            }
-                        };
-                        match extract.extract(id) {
-                            Ok(None) => {}
-                            Ok(Some(Extraction::Extracted(ids))) => diagnose!(
-                                "hex-server: Intake {id} extracted {} Document(s): {}",
-                                ids.len(),
-                                DocumentIds(&ids)
-                            ),
-                            Ok(Some(Extraction::Failed { run, cause })) => {
-                                diagnose!("hex-server: Intake {id} failed (run {run}): {cause}")
-                            }
-                            Err(error) => {
-                                diagnose!("hex-server: Intake {id} stays pending: {error}")
-                            }
-                        }
+            let mut after = 0;
+            while !stop.is_stopped() {
+                let (position, row) = match intakes.next_pending(after) {
+                    Ok(Some(row)) => row,
+                    Ok(None) => break,
+                    Err(error) => {
+                        diagnose!("hex-server: cannot scan pending Intakes: {error}");
+                        break;
+                    }
+                };
+                if stop.is_stopped() {
+                    return;
+                }
+                after = position;
+                let id = match row {
+                    Ok(id) => id,
+                    Err(error) => {
+                        diagnose!("hex-server: cannot read pending Intake: {error}");
+                        continue;
+                    }
+                };
+                match extract.extract(id) {
+                    Ok(None) => {}
+                    Ok(Some(Extraction::Extracted(ids))) => diagnose!(
+                        "hex-server: Intake {id} extracted {} Document(s): {}",
+                        ids.len(),
+                        DocumentIds(&ids)
+                    ),
+                    Ok(Some(Extraction::Failed { run, cause })) => {
+                        diagnose!("hex-server: Intake {id} failed (run {run}): {cause}")
+                    }
+                    Err(error) => {
+                        diagnose!("hex-server: Intake {id} stays pending: {error}")
                     }
                 }
-                Err(error) => diagnose!("hex-server: cannot scan pending Intakes: {error}"),
             }
         }
         if !stop.is_stopped() && woken.recv_timeout(retry) == Err(RecvTimeoutError::Disconnected) {
@@ -131,12 +136,15 @@ impl IntakeStore for WakeOnAcceptance<'_> {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::ffi::CString;
     use std::fs;
+    use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::mpsc::{channel, sync_channel};
     use std::thread;
 
-    use hex_domain::{IntakeFailure, IntakeId, RunId};
+    use hex_application::{DocumentStore, PendingIntakeRow};
+    use hex_domain::{IntakeFailure, IntakeId, PartPosition, RunId};
 
     use super::*;
 
@@ -151,12 +159,12 @@ mod tests {
 
     impl<P, L, R> IntakeWork for Work<P, L, R>
     where
-        P: Fn() -> Result<Vec<Result<IntakeId, LedgerError>>, LedgerError>,
+        P: Fn(i64) -> Result<Option<PendingIntakeRow>, LedgerError>,
         L: Fn(IntakeId) -> Result<Option<(RunId, Vec<u8>)>, LedgerError>,
         R: Fn(IntakeId, RunId),
     {
-        fn pending(&self) -> Result<Vec<Result<IntakeId, LedgerError>>, LedgerError> {
-            (self.scan)()
+        fn next_pending(&self, after: i64) -> Result<Option<PendingIntakeRow>, LedgerError> {
+            (self.scan)(after)
         }
 
         fn load_pending(&self, id: IntakeId) -> Result<Option<(RunId, Vec<u8>)>, LedgerError> {
@@ -198,15 +206,16 @@ mod tests {
                 let scan = Cell::new(0);
                 let failures = Cell::new(0);
                 let work = Work {
-                    scan: || {
-                        let pass = scan.get();
-                        scan.set(pass + 1);
-                        let corrupt = || Err(LedgerError::Corrupt("intake id"));
-                        match pass {
-                            0 => Err(LedgerError::InUse),
-                            1 => Ok(vec![corrupt(), Ok(bad)]),
-                            2 => Ok(vec![corrupt(), Ok(bad), Ok(healthy)]),
-                            _ => Ok(Vec::new()),
+                    scan: |after| {
+                        if after == 0 {
+                            scan.set(scan.get() + 1);
+                        }
+                        match (scan.get(), after) {
+                            (1, 0) => Err(LedgerError::InUse),
+                            (2 | 3, 0) => Ok(Some((1, Err(LedgerError::Corrupt("intake id"))))),
+                            (2 | 3, 1) => Ok(Some((2, Ok(bad)))),
+                            (3, 2) => Ok(Some((3, Ok(healthy)))),
+                            _ => Ok(None),
                         }
                     },
                     load: |id| {
@@ -228,10 +237,76 @@ mod tests {
     }
 
     #[test]
+    fn timed_retry_reopens_an_unavailable_document_store_without_a_wake() {
+        let dir = state();
+        let fifo = dir.path().join(hex_adapters::documents::FILE);
+        let path = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: path is a NUL-terminated string valid for the call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let (observed, attempted) = channel();
+        let read_end = fifo.clone();
+        thread::spawn(move || {
+            // The read-open pairs with the worker's write-open; EOF means it closed the FIFO.
+            let result = fs::File::open(read_end).and_then(|mut file| file.read(&mut [0]));
+            let _ = observed.send(result);
+        });
+        let intake = IntakeId::generate();
+        let attempt = RunId::generate();
+        let (wake, woken) = sync_channel(1);
+        let (done, completed) = channel();
+        let result = thread::scope(|scope| {
+            let path = dir.path();
+            scope.spawn(move || {
+                let pending = Cell::new(true);
+                let work = Work {
+                    scan: |after| Ok((pending.get() && after == 0).then_some((1, Ok(intake)))),
+                    load: |_| Ok(Some((attempt, PDF.to_vec()))),
+                    finish: |id, run| {
+                        pending.set(false);
+                        done.send((id, run)).unwrap();
+                    },
+                };
+                run(path, &work, woken, &Stop::new(), Duration::from_millis(5));
+            });
+            assert_eq!(attempted.recv_timeout(BOUND).unwrap().unwrap(), 0);
+            fs::remove_file(fifo).unwrap();
+            let result = completed.recv_timeout(BOUND);
+            drop(wake);
+            result
+        });
+        assert_eq!(result.unwrap(), (intake, attempt));
+        let store = SqliteDocumentStore::open(dir.path()).unwrap();
+        let id = DocumentId::derive(intake, PartPosition::new(0));
+        assert_eq!(
+            store.get(id).unwrap().unwrap().document.bytes,
+            b"%PDF-test".as_slice()
+        );
+    }
+
+    #[test]
+    fn stop_during_a_scan_step_starts_no_extraction_or_further_step() {
+        let dir = state();
+        let stop = Stop::new();
+        let stepped = Cell::new(false);
+        let work = Work {
+            scan: |after| {
+                assert_eq!(after, 0);
+                assert!(!stepped.replace(true));
+                stop.trigger();
+                Ok(Some((1, Ok(IntakeId::generate()))))
+            },
+            load: |_| panic!("started an Intake after Stop"),
+            finish: |_, _| unreachable!(),
+        };
+        let (_wake, woken) = sync_channel(1);
+        run(dir.path(), &work, woken, &stop, BOUND);
+        assert!(stepped.get());
+    }
+
+    #[test]
     fn stop_during_one_intake_does_not_start_the_next() {
         let dir = state();
         let first = IntakeId::generate();
-        let second = IntakeId::generate();
         let attempt = RunId::generate();
         let (wake, woken) = sync_channel(1);
         let (done, completed) = channel();
@@ -241,7 +316,10 @@ mod tests {
                 let stop = Stop::new();
                 let recorded = Cell::new(None);
                 let work = Work {
-                    scan: || Ok(vec![Ok(first), Ok(second)]),
+                    scan: |after| {
+                        assert_eq!(after, 0, "started a second step after Stop");
+                        Ok(Some((1, Ok(first))))
+                    },
                     load: |id| {
                         assert_eq!(id, first, "started a second Intake after Stop");
                         stop.trigger();

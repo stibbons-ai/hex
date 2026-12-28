@@ -73,9 +73,12 @@ pub trait DocumentStore {
     fn get(&self, id: DocumentId) -> Result<Option<StoredDocument>, LedgerError>;
 }
 
+/// A scan position and the corresponding Intake ID, which may be corrupt.
+pub type PendingIntakeRow = (i64, Result<IntakeId, LedgerError>);
+
 pub trait IntakeWork {
-    /// A failed scan is distinct from a corrupt row, which does not hide other Intakes.
-    fn pending(&self) -> Result<Vec<Result<IntakeId, LedgerError>>, LedgerError>;
+    /// Start at 0, then pass back each opaque position, even for a corrupt row.
+    fn next_pending(&self, after: i64) -> Result<Option<PendingIntakeRow>, LedgerError>;
     /// The current run and raw email, only while this Intake is pending.
     fn load_pending(&self, id: IntakeId) -> Result<Option<(RunId, Vec<u8>)>, LedgerError>;
     /// Both recording methods require the Intake to still be pending under `run`.

@@ -935,15 +935,13 @@ fn extraction_survives_restart_without_blocking_mail_and_wakes_on_new_acceptance
     first.kill();
     let (intake, source) = home.store(&peer);
     let before = intake.intakes(&source).unwrap();
-    assert_eq!(
-        intake
-            .pending()
-            .unwrap()
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap(),
-        before.iter().map(|mail| mail.id).collect::<Vec<_>>()
-    );
+    let mut after = 0;
+    for mail in &before {
+        let (position, row) = intake.next_pending(after).unwrap().unwrap();
+        assert_eq!(row.unwrap(), mail.id);
+        after = position;
+    }
+    assert!(intake.next_pending(after).unwrap().is_none());
     assert!(before.iter().all(|mail| mail.state == IntakeState::Pending));
     drop(intake);
     fs::remove_dir(&document_file).unwrap();
@@ -1027,7 +1025,7 @@ fn extraction_survives_restart_without_blocking_mail_and_wakes_on_new_acceptance
                 .is_none()
         );
     }
-    assert!(intake.pending().unwrap().is_empty());
+    assert!(intake.next_pending(0).unwrap().is_none());
     let state = peer.state();
     assert_eq!(state.folder(ACCEPTED)[2].flags, ["\\Seen"]);
     assert!(state.folder(FAILED).is_empty());

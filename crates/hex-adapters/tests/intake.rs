@@ -285,7 +285,9 @@ fn v1_mail_and_history_survive_migration_and_only_the_current_pending_run_can_re
     }
     {
         let store = SqliteIntakeStore::open(dir.path()).unwrap();
-        assert!(matches!(store.pending().unwrap().as_slice(), [Ok(id)] if *id == mail.intake));
+        let (position, row) = store.next_pending(0).unwrap().unwrap();
+        assert_eq!(row.unwrap(), mail.intake);
+        assert!(store.next_pending(position).unwrap().is_none());
         assert_eq!(
             store.load_pending(mail.intake).unwrap(),
             Some((mail.run, raw.to_vec()))
@@ -320,7 +322,7 @@ fn v1_mail_and_history_survive_migration_and_only_the_current_pending_run_can_re
             store.record_extracted(mail.intake, mail.run),
             Err(LedgerError::NotPending)
         ));
-        assert!(store.pending().unwrap().is_empty());
+        assert!(store.next_pending(0).unwrap().is_none());
         assert_eq!(store.load_pending(mail.intake).unwrap(), None);
     }
     let store = SqliteIntakeStore::open(dir.path()).unwrap();
@@ -369,11 +371,12 @@ fn v1_mail_and_history_survive_migration_and_only_the_current_pending_run_can_re
 }
 
 #[test]
-fn a_corrupt_pending_id_does_not_hide_the_next_intake() {
+fn scanning_pending_intakes_advances_past_corruption_in_acceptance_order() {
     let dir = private_dir();
     let path = dir.path().join(FILE);
     let source = MailSource::new("hex", "imap.example.com", 993);
-    let healthy = accepted(delivery(1, 2));
+    let healthy = accepted(delivery(1, 3));
+    let later = accepted(delivery(1, 2));
     drop(SqliteIntakeStore::open(dir.path()).unwrap());
     rusqlite::Connection::open(&path)
         .unwrap()
@@ -385,18 +388,17 @@ fn a_corrupt_pending_id_does_not_hide_the_next_intake() {
         .unwrap();
     let store = SqliteIntakeStore::open(dir.path()).unwrap();
     store.accept(&source, &healthy, b"raw").unwrap();
-    let pending = store.pending().unwrap();
-    assert!(
-        matches!(
-            pending.as_slice(),
-            [Err(LedgerError::Corrupt("intake id")), Ok(id)] if *id == healthy.intake
-        ),
-        "{pending:?}"
-    );
-    assert_eq!(
-        pending[0].as_ref().unwrap_err().to_string(),
-        "stored intake id is invalid"
-    );
+    let (position, corrupt) = store.next_pending(0).unwrap().unwrap();
+    let error = corrupt.unwrap_err();
+    assert!(matches!(error, LedgerError::Corrupt("intake id")));
+    assert_eq!(error.to_string(), "stored intake id is invalid");
+
+    store.accept(&source, &later, b"raw").unwrap();
+    let (position, row) = store.next_pending(position).unwrap().unwrap();
+    assert_eq!(row.unwrap(), healthy.intake);
+    let (position, row) = store.next_pending(position).unwrap().unwrap();
+    assert_eq!(row.unwrap(), later.intake);
+    assert!(store.next_pending(position).unwrap().is_none());
 }
 
 #[test]
