@@ -1,11 +1,13 @@
 //! Adapters: configuration, the local control socket, OS signals, the clock, SQLite state,
-//! Slack and the language model.
+//! the IMAP mailbox, Slack and the language model.
 
 pub mod anthropic;
 pub mod clock;
 pub mod config;
 pub mod control;
 pub mod http;
+pub mod imap;
+pub mod intake;
 pub mod ledger;
 pub mod secret;
 pub mod signal;

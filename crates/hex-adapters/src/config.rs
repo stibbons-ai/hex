@@ -7,7 +7,11 @@
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use hex_domain::Category;
+use rustls::pki_types::ServerName;
 
 use crate::anthropic::{MAX_OUTPUT_TOKENS, ModelName, ModelSettings};
 use crate::control::{ControlSocket, SocketPathError};
@@ -30,6 +34,10 @@ pub struct Settings {
     pub socket: ControlSocket,
     /// The Slack assistant; `None` when neither `[slack]` nor `[model]` is set.
     pub assistant: Option<AssistantSettings>,
+    /// The private state directory; required with a mailbox.
+    pub state: Option<PathBuf>,
+    /// The mailbox whose INBOX hex accepts mail from, if configured.
+    pub mailbox: Option<MailboxSettings>,
 }
 
 /// The assistant: always both its channel and its model.
@@ -37,6 +45,31 @@ pub struct Settings {
 pub struct AssistantSettings {
     pub slack: SlackSettings,
     pub model: ModelSettings,
+}
+
+/// The `[mailbox]` table: an IMAP account reached over implicit TLS.
+#[derive(Debug)]
+pub struct MailboxSettings {
+    pub host: String,
+    pub server_name: ServerName<'static>,
+    pub port: u16,
+    pub user: String,
+    /// A private file holding the password.
+    pub password_file: PathBuf,
+    /// PEM certificates to trust instead of the system's, e.g. for a self-hosted server.
+    pub ca_file: Option<PathBuf>,
+    /// The Category of every Intake from this mailbox.
+    pub category: Category,
+    /// Folders accepted and refused mail is moved to.
+    pub accepted: String,
+    pub failed: String,
+    /// The largest email accepted, in bytes.
+    pub max_bytes: u64,
+    /// Longest silence of each connection step and command, and its time before it must
+    /// keep a minimum transfer rate.
+    pub timeout: Duration,
+    /// Rescan interval when the server lacks IDLE.
+    pub poll: Duration,
 }
 
 /// Why the settings were rejected.
@@ -111,8 +144,24 @@ pub fn parse(text: &str) -> Result<Settings, ConfigError> {
     let socket = required(&mut table, "socket")?;
     let slack = subtable(&mut table, "slack")?;
     let model = subtable(&mut table, "model")?;
+    let state = string(&mut table, "state")?
+        .map(|state| absolute(state, "state"))
+        .transpose()?;
+    let mailbox = match subtable(&mut table, "mailbox")? {
+        None => None,
+        Some(mut mailbox) => {
+            let parsed = parse_mailbox(&mut mailbox)?;
+            if !mailbox.is_empty() {
+                return Err(ConfigError::UnknownSetting("[mailbox]"));
+            }
+            Some(parsed)
+        }
+    };
     if !table.is_empty() {
         return Err(ConfigError::UnknownSetting("the top level"));
+    }
+    if mailbox.is_some() && state.is_none() {
+        return Err(ConfigError::Missing("state"));
     }
     let socket = ControlSocket::parse(&socket).map_err(ConfigError::Socket)?;
     let assistant = match (slack, model) {
@@ -124,7 +173,12 @@ pub fn parse(text: &str) -> Result<Settings, ConfigError> {
             model: parse_model(model)?,
         }),
     };
-    Ok(Settings { socket, assistant })
+    Ok(Settings {
+        socket,
+        assistant,
+        state,
+        mailbox,
+    })
 }
 
 fn parse_slack(mut table: toml::Table) -> Result<SlackSettings, ConfigError> {
@@ -237,6 +291,150 @@ fn url(table: &mut toml::Table, setting: &'static str, default: &str) -> Result<
     Url::http(raw.as_deref().unwrap_or(default)).map_err(|e| ConfigError::Invalid {
         setting,
         reason: e.reason(),
+    })
+}
+
+/// An integer setting in `min..=max`, else `default`.
+fn integer(
+    table: &mut toml::Table,
+    (key, setting): (&str, &'static str),
+    (min, max, default): (u64, u64, u64),
+    reason: &'static str,
+) -> Result<u64, ConfigError> {
+    match table.remove(key) {
+        None => Ok(default),
+        Some(toml::Value::Integer(n)) => u64::try_from(n)
+            .ok()
+            .filter(|n| (min..=max).contains(n))
+            .ok_or(ConfigError::Invalid { setting, reason }),
+        Some(_) => Err(ConfigError::Invalid {
+            setting,
+            reason: "must be an integer",
+        }),
+    }
+}
+
+fn absolute(path: String, setting: &'static str) -> Result<PathBuf, ConfigError> {
+    if Path::new(&path).is_absolute() && !path.contains('\0') {
+        Ok(path.into())
+    } else {
+        Err(ConfigError::Invalid {
+            setting,
+            reason: "must be an absolute path",
+        })
+    }
+}
+
+/// Printable ASCII of 1 to `max` bytes: what an IMAP quoted string carries safely.
+fn printable(
+    value: String,
+    setting: &'static str,
+    max: usize,
+    reason: &'static str,
+) -> Result<String, ConfigError> {
+    if (1..=max).contains(&value.len()) && value.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        Ok(value)
+    } else {
+        Err(ConfigError::Invalid { setting, reason })
+    }
+}
+
+fn parse_mailbox(table: &mut toml::Table) -> Result<MailboxSettings, ConfigError> {
+    let host = string(table, "host")?.ok_or(ConfigError::Missing("mailbox.host"))?;
+    let server_name = ServerName::try_from(host.as_str())
+        .map(|name| name.to_owned())
+        .map_err(|_| ConfigError::Invalid {
+            setting: "mailbox.host",
+            reason: "must be a DNS name or IP address",
+        })?;
+    let port = integer(
+        table,
+        ("port", "mailbox.port"),
+        (1, 65535, 993),
+        "must be a TCP port (1 to 65535)",
+    )?;
+    let user = printable(
+        string(table, "user")?.ok_or(ConfigError::Missing("mailbox.user"))?,
+        "mailbox.user",
+        256,
+        "must be 1 to 256 bytes of printable ASCII",
+    )?;
+    let password_file = absolute(
+        string(table, "password_file")?.ok_or(ConfigError::Missing("mailbox.password_file"))?,
+        "mailbox.password_file",
+    )?;
+    let ca_file = string(table, "ca_file")?
+        .map(|path| absolute(path, "mailbox.ca_file"))
+        .transpose()?;
+    let category = Category::parse(
+        &string(table, "category")?.ok_or(ConfigError::Missing("mailbox.category"))?,
+    )
+    .map_err(|_| ConfigError::Invalid {
+        setting: "mailbox.category",
+        reason: "must be `ER`, the only Category",
+    })?;
+    let folder = |table: &mut toml::Table, setting: &'static str, name, default: &str| {
+        let folder = printable(
+            string(table, name)?.unwrap_or_else(|| default.to_owned()),
+            setting,
+            255,
+            "must be 1 to 255 bytes of printable ASCII",
+        )?;
+        // IMAP mailbox names are modified UTF-7, where `&` starts an encoding (RFC 3501
+        // §5.1.3); hex sends names as given, so a literal `&` would name another folder.
+        if folder.contains('&') {
+            return Err(ConfigError::Invalid {
+                setting,
+                reason: "must not contain `&`",
+            });
+        }
+        if folder.eq_ignore_ascii_case("INBOX") {
+            return Err(ConfigError::Invalid {
+                setting,
+                reason: "must not be INBOX",
+            });
+        }
+        Ok(folder)
+    };
+    let accepted = folder(table, "mailbox.accepted", "accepted", "hex/accepted")?;
+    let failed = folder(table, "mailbox.failed", "failed", "hex/failed")?;
+    if accepted == failed {
+        return Err(ConfigError::Invalid {
+            setting: "mailbox.failed",
+            reason: "must differ from `mailbox.accepted`",
+        });
+    }
+    let max_bytes = integer(
+        table,
+        ("max_message_bytes", "mailbox.max_message_bytes"),
+        (1, 256 * 1024 * 1024, 25 * 1024 * 1024),
+        "must be 1 to 268435456 bytes",
+    )?;
+    let timeout = integer(
+        table,
+        ("timeout_secs", "mailbox.timeout_secs"),
+        (1, 600, 30),
+        "must be 1 to 600 seconds",
+    )?;
+    let poll = integer(
+        table,
+        ("poll_secs", "mailbox.poll_secs"),
+        (1, 3600, 60),
+        "must be 1 to 3600 seconds",
+    )?;
+    Ok(MailboxSettings {
+        host,
+        server_name,
+        port: u16::try_from(port).expect("validated range"),
+        user,
+        password_file,
+        ca_file,
+        category,
+        accepted,
+        failed,
+        max_bytes,
+        timeout: Duration::from_secs(timeout),
+        poll: Duration::from_secs(poll),
     })
 }
 
@@ -424,5 +622,144 @@ name = "claude-test"
             assert_eq!(got, want, "{text}");
             assert!(!got.to_string().contains(secret), "{got}");
         }
+    }
+
+    const MAILBOX: &str = "socket = \"/s/hex.sock\"\nstate = \"/s\"\n[mailbox]\n\
+        host = \"imap.example.com\"\nuser = \"hex@example.com\"\n\
+        password_file = \"/s/password\"\ncategory = \"ER\"\n";
+
+    #[test]
+    fn a_mailbox_has_safe_defaults_and_maps_to_its_category() {
+        assert!(parse("socket = \"/s/hex.sock\"").unwrap().mailbox.is_none());
+        let settings = parse(MAILBOX).unwrap();
+        assert_eq!(settings.state.as_deref(), Some(Path::new("/s")));
+        let mailbox = settings.mailbox.unwrap();
+        assert_eq!(mailbox.category, Category::Er);
+        assert_eq!(
+            (mailbox.host.as_str(), mailbox.port),
+            ("imap.example.com", 993)
+        );
+        assert_eq!(
+            (mailbox.accepted.as_str(), mailbox.failed.as_str()),
+            ("hex/accepted", "hex/failed")
+        );
+        assert_eq!(mailbox.max_bytes, 25 * 1024 * 1024);
+        assert_eq!(mailbox.timeout, Duration::from_secs(30));
+        assert_eq!(mailbox.poll, Duration::from_secs(60));
+        assert_eq!(mailbox.ca_file, None);
+    }
+
+    #[test]
+    fn each_mailbox_cause_names_its_setting_and_no_value() {
+        let secret = "SENTINEL-77ab";
+        let invalid = |setting, reason| ConfigError::Invalid { setting, reason };
+        for (extra, want) in [
+            (format!("category = \"{secret}\""), None),
+            (
+                format!("{secret} = 1"),
+                Some(ConfigError::UnknownSetting("[mailbox]")),
+            ),
+            (
+                format!("port = \"{secret}\""),
+                Some(invalid("mailbox.port", "must be an integer")),
+            ),
+            (
+                "port = 0".into(),
+                Some(invalid("mailbox.port", "must be a TCP port (1 to 65535)")),
+            ),
+            (
+                format!("ca_file = \"{secret}\""),
+                Some(invalid("mailbox.ca_file", "must be an absolute path")),
+            ),
+            (
+                "accepted = \"inbox\"".into(),
+                Some(invalid("mailbox.accepted", "must not be INBOX")),
+            ),
+            (
+                format!("accepted = \"R&D/{secret}\""),
+                Some(invalid("mailbox.accepted", "must not contain `&`")),
+            ),
+            (
+                format!("failed = \"{secret}&-\""),
+                Some(invalid("mailbox.failed", "must not contain `&`")),
+            ),
+            (
+                "failed = \"hex/accepted\"".into(),
+                Some(invalid(
+                    "mailbox.failed",
+                    "must differ from `mailbox.accepted`",
+                )),
+            ),
+            (
+                format!("failed = \"{secret}\\u00e9\""),
+                Some(invalid(
+                    "mailbox.failed",
+                    "must be 1 to 255 bytes of printable ASCII",
+                )),
+            ),
+            (
+                "max_message_bytes = 0".into(),
+                Some(invalid(
+                    "mailbox.max_message_bytes",
+                    "must be 1 to 268435456 bytes",
+                )),
+            ),
+            (
+                "timeout_secs = 0".into(),
+                Some(invalid("mailbox.timeout_secs", "must be 1 to 600 seconds")),
+            ),
+            (
+                "poll_secs = 3601".into(),
+                Some(invalid("mailbox.poll_secs", "must be 1 to 3600 seconds")),
+            ),
+        ] {
+            // A later key of the same name is a TOML error, so the base category is replaced.
+            let text = if want.is_none() {
+                MAILBOX.replace("category = \"ER\"", &extra)
+            } else {
+                format!("{MAILBOX}{extra}\n")
+            };
+            let want = want.unwrap_or(invalid(
+                "mailbox.category",
+                "must be `ER`, the only Category",
+            ));
+            let got = err(&text);
+            assert_eq!(got, want, "{text}");
+            assert!(!got.to_string().contains(secret), "{got}");
+        }
+        for (text, want) in [
+            (
+                MAILBOX.replace("state = \"/s\"\n", ""),
+                ConfigError::Missing("state"),
+            ),
+            (
+                MAILBOX.replace("host = \"imap.example.com\"", "host = \"a b\""),
+                invalid("mailbox.host", "must be a DNS name or IP address"),
+            ),
+            (
+                MAILBOX.replace("user = \"hex@example.com\"\n", ""),
+                ConfigError::Missing("mailbox.user"),
+            ),
+            (
+                MAILBOX.replace("\"/s/password\"", "\"password\""),
+                invalid("mailbox.password_file", "must be an absolute path"),
+            ),
+            (
+                "socket = \"/s/hex.sock\"\nmailbox = 1".into(),
+                invalid("mailbox", "must be a table"),
+            ),
+        ] {
+            assert_eq!(err(&text), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn one_settings_file_can_enable_mail_and_the_assistant() {
+        let assistant_tables = ASSISTANT.split_once('\n').unwrap().1;
+        let settings = parse(&format!("{MAILBOX}{assistant_tables}")).unwrap();
+        let mailbox = settings.mailbox.unwrap();
+        assert_eq!(mailbox.host, "imap.example.com");
+        let assistant = settings.assistant.unwrap();
+        assert_eq!(assistant.slack.main_channel.as_str(), "D1");
     }
 }

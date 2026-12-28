@@ -168,6 +168,13 @@ uuid_id!(
     version = 7
 );
 uuid_id!(
+    /// One Intake's logical work, stable across its attempts.
+    // shortcut: generated per delivery; #88 derives it from the email's identity instead.
+    IntakeId,
+    prefix = "intake",
+    version = 7
+);
+uuid_id!(
     /// One immutable recorded event.
     EventId,
     prefix = "evt",
@@ -175,7 +182,12 @@ uuid_id!(
 );
 
 /// Every identity prefix; each must be unique.
-pub const PREFIXES: [&str; 3] = [OperationId::PREFIX, RunId::PREFIX, EventId::PREFIX];
+pub const PREFIXES: [&str; 4] = [
+    OperationId::PREFIX,
+    RunId::PREFIX,
+    EventId::PREFIX,
+    IntakeId::PREFIX,
+];
 
 /// UUIDv5 namespace of operations. Fixed forever: changing it renames every operation.
 const OPERATION_NAMESPACE: Uuid = Uuid::from_u128(0x845ba1e2_0dcb_4854_884e_b782d160560c);
@@ -191,6 +203,13 @@ impl OperationId {
 
 impl RunId {
     /// A new attempt identity.
+    pub fn generate() -> Self {
+        Self(Uuid::now_v7())
+    }
+}
+
+impl IntakeId {
+    /// A new Intake identity.
     pub fn generate() -> Self {
         Self(Uuid::now_v7())
     }

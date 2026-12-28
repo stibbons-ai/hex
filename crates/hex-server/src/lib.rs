@@ -1,5 +1,7 @@
 //! hex service: the composition root. Selects the concrete services, then serves the local
-//! control socket, and the Slack assistant when configured, until SIGINT or SIGTERM.
+//! control socket and any configured mail intake and Slack assistant until SIGINT or SIGTERM.
+
+mod mail;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -8,18 +10,21 @@ use std::thread;
 use std::time::Duration;
 
 use hex_adapters::anthropic::Anthropic;
+use hex_adapters::clock::SystemClock;
 use hex_adapters::config::{self, AssistantSettings, Settings};
 use hex_adapters::control::Endpoint;
 use hex_adapters::diagnose;
 use hex_adapters::http::Tls;
+use hex_adapters::imap::{ImapMailbox, Stop};
+use hex_adapters::intake::SqliteIntakeStore;
 use hex_adapters::secret::Secret;
 use hex_adapters::signal::ShutdownSignal;
 use hex_adapters::slack::{SlackSettings, SlackWeb, SocketMode};
 use hex_application::{
-    AnswerChat, Answered, ChatRequest, Clock, DispatchAborted, DispatchPending, Dispatched,
-    FailedPage, LedgerError, OperationLedger, Perform, PerformFailed, RecoverRuns, Recovery,
-    RegisterOperation, ReportStatus, Retry, RunView, StartFailed, StartOperation, Started,
-    Unrecorded,
+    AcceptMail, AnswerChat, Answered, ChatRequest, Clock, DispatchAborted, DispatchPending,
+    Dispatched, FailedPage, LedgerError, OperationLedger, Perform, PerformFailed, RecoverRuns,
+    Recovery, RegisterOperation, ReportStatus, Retry, RunView, StartFailed, StartOperation,
+    Started, Unrecorded,
 };
 use hex_domain::{OperationId, OperationName, RunId};
 
@@ -151,6 +156,22 @@ fn serve(
     // Before binding, so a signal as soon as the socket exists still shuts down cleanly.
     let shutdown = ShutdownSignal::install()
         .map_err(|e| diagnose!("hex-server: cannot install signal handlers: {e}"))?;
+    // Set up before binding, so a mailbox that cannot work stops startup.
+    let stop = Stop::new();
+    let mail = match &settings.mailbox {
+        Some(mailbox) => {
+            let state = settings
+                .state
+                .as_ref()
+                .expect("settings require state with a mailbox");
+            let store = SqliteIntakeStore::open(state)
+                .map_err(|e| diagnose!("hex-server: state {}: {e}", state.display()))?;
+            let imap = ImapMailbox::new(mailbox, &stop)
+                .map_err(|e| diagnose!("hex-server: mailbox: {e}"))?;
+            Some((store, imap, mailbox))
+        }
+        None => None,
+    };
     let endpoint = Endpoint::bind(&settings.socket)
         .map_err(|e| diagnose!("hex-server: control socket {socket}: {e}"))?;
     let status = ReportStatus::start();
@@ -162,45 +183,53 @@ fn serve(
             scope.spawn(move || assistant.receive(queue, shutdown));
             scope.spawn(move || assistant.answer(requests, shutdown));
         }
-        let served = serve_control(&endpoint, &status, operations, &shutdown);
-        // Also when the control socket failed: the assistant's threads stop on this signal.
+        if let Some((store, imap, settings)) = &mail {
+            diagnose!("hex-server: accepting mail from INBOX");
+            scope.spawn(|| {
+                let source = imap.source();
+                let accept = AcceptMail::new(
+                    store,
+                    &SystemClock,
+                    &source,
+                    settings.category,
+                    settings.max_bytes,
+                );
+                mail::watch(imap, &accept, &stop);
+            });
+        }
+        let served = match operations {
+            None => endpoint.serve(&status, None, None, &shutdown),
+            Some(operations) => {
+                // One pending wake-up suffices: each pass reads every pending run.
+                let (wake, woken) = mpsc::sync_channel(1);
+                scope.spawn(move || {
+                    let dispatch = DispatchPending::new(
+                        operations.ledger,
+                        operations.perform,
+                        operations.clock,
+                    );
+                    // Recovery is the first pass; it ends once the last wake handle is gone.
+                    loop {
+                        report(dispatch.dispatch());
+                        if woken.recv().is_err() {
+                            break;
+                        }
+                    }
+                });
+                let waking = Waking {
+                    operations: &operations,
+                    wake,
+                };
+                endpoint.serve(&status, Some(&waking), Some(&waking), &shutdown)
+            }
+        };
+        // Stop both workers even if serving the control socket failed.
+        stop.trigger();
         shutdown.raise();
         served
     });
     drop(endpoint);
     served.map_err(|e| diagnose!("hex-server: control socket {socket} failed: {e}"))
-}
-
-/// Serves the control socket until shutdown, with the operations worker when composed.
-fn serve_control(
-    endpoint: &Endpoint,
-    status: &ReportStatus,
-    operations: Option<Operations<'_>>,
-    shutdown: &ShutdownSignal,
-) -> std::io::Result<()> {
-    match operations {
-        None => endpoint.serve(status, None, None, shutdown),
-        Some(operations) => thread::scope(|scope| {
-            // One pending wake-up suffices: each pass reads every pending run.
-            let (wake, woken) = mpsc::sync_channel(1);
-            scope.spawn(move || {
-                let dispatch =
-                    DispatchPending::new(operations.ledger, operations.perform, operations.clock);
-                // Recovery is the first pass; it ends once the last wake handle is gone.
-                loop {
-                    report(dispatch.dispatch());
-                    if woken.recv().is_err() {
-                        break;
-                    }
-                }
-            });
-            let waking = Waking {
-                operations: &operations,
-                wake,
-            };
-            endpoint.serve(status, Some(&waking), Some(&waking), shutdown)
-        }),
-    }
 }
 
 /// Logs every failure of a dispatch pass once.
