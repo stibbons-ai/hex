@@ -2335,6 +2335,17 @@ fn select_data_ending_in_a_literal_hides_no_new_uidvalidity() {
 }
 
 #[test]
+fn a_select_exists_literal_hides_no_new_uidvalidity() {
+    reused_uid_after_select(
+        Some(format!(
+            "* OK [UIDVALIDITY {VALIDITY}] valid\r\n* 1 EXISTS {{1}}\r\n\
+             * OK [UIDVALIDITY {RECREATED_VALIDITY}] recreated\r\n"
+        )),
+        true,
+    );
+}
+
+#[test]
 fn select_rejects_a_literal_on_exists_before_scanning() {
     reused_uid_after_select(
         Some(format!(
@@ -2391,6 +2402,13 @@ fn select_uidvalidity_with_a_leading_zero_ends_the_session() {
 fn changed_uidvalidity_behind_the_size_reply_prevents_a_move_on_the_old_outcome() {
     reused_uid_after_sizes(format!(
         "* OK [UIDVALIDITY {RECREATED_VALIDITY}] recreated\r\n"
+    ));
+}
+
+#[test]
+fn an_exists_literal_behind_the_size_reply_hides_no_new_uidvalidity() {
+    reused_uid_after_sizes(format!(
+        "* 1 EXISTS {{1}}\r\n* OK [UIDVALIDITY {RECREATED_VALIDITY}] recreated\r\n"
     ));
 }
 
