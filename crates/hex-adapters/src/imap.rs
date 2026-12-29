@@ -1823,6 +1823,8 @@ mod tests {
                     "* 1 FETCH (FLAGS ()BODY[] {1}",
                     "* 1 FETCH (BODY[]{1}",
                     "* 1 FETCH (UID 1  BODY[] {1}",
+                    "* 1 FETCH (UID  4 BODY[] {1}",
+                    "* 1 FETCH (UID 4  FLAGS () BODY[] {1}",
                     "* 1 FETCH (FLAGS () {1}",
                     "* 1 FETCH (UID {1}",
                     "* 1 FETCH (X {1}",
