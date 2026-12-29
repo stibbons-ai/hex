@@ -326,7 +326,7 @@ expired bytes. Existing accepted mail is left pending when the Intake store is u
 
 ## Development
 
-Design and testing rules for humans and agents. [#76](https://github.com/stibbons-ai/hex/issues/76) is the authority for V1. The Rust workspace (root `Cargo.toml`, edition 2024, one `Cargo.lock`) holds hex-sync and the V1 crates `hex-domain`, `hex-application`, `hex-adapters`, `hex-server` (composition root and service binary) and `hex-cli`; `crates/hex-server/tests/boundaries.rs` enforces their dependency direction. [`spikes/`](spikes/composition/README.md) holds non-production experiments, including the standalone Rust 2024 binary [`spikes/rig-loop`](spikes/rig-loop/README.md) for [#82](https://github.com/stibbons-ai/hex/issues/82). Before designing, read the list in [docs/agents/domain.md](docs/agents/domain.md#before-designing-read-these).
+Design and testing rules for humans and agents. [#76](https://github.com/stibbons-ai/hex/issues/76) is the authority for V1. The Rust workspace (root `Cargo.toml`, edition 2024, one `Cargo.lock`) holds hex-sync, the V1 crates `hex-domain`, `hex-application`, `hex-adapters`, `hex-server` (service composition root and binary) and `hex-cli`, and `hex-eval` (manual Document detection measurement, not shipped with the service). `crates/hex-server/tests/boundaries.rs` enforces their dependency direction. [`spikes/`](spikes/composition/README.md) holds non-production experiments, including the standalone Rust 2024 binary [`spikes/rig-loop`](spikes/rig-loop/README.md) for [#82](https://github.com/stibbons-ai/hex/issues/82). Before designing, read the list in [docs/agents/domain.md](docs/agents/domain.md#before-designing-read-these).
 
 ### Design
 
@@ -423,7 +423,7 @@ hex is MIT ([LICENSE](LICENSE)); dependency licences are in [THIRD_PARTY_NOTICES
 
 ## More
 
-- [eval/README.md](eval/README.md): the public synthetic eval fixtures (data only, no runnable eval).
+- [Eval](eval/README.md): measure Document detection manually with public synthetic or private Intakes.
 - [spikes/async-boundary](spikes/async-boundary/README.md): the #80 spike on isolating async I/O
   from synchronous Rust (experiment and findings, not part of V1).
 - [spikes/81-intake-recovery](spikes/81-intake-recovery/FINDINGS.md): spike #81, recovering a partial Intake fan-out with Durare and Restate (an experiment, not part of V1).

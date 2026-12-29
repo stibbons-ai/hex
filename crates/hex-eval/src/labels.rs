@@ -1,0 +1,142 @@
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use serde::{Deserialize, Deserializer, de};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Labels {
+    intakes: Vec<ExpectedIntake>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedIntake {
+    pub file: String,
+    #[serde(default, rename = "description")]
+    _description: String,
+    pub documents: Vec<ExpectedDocument>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ExpectedDocument {
+    pub file_name: String,
+    #[serde(rename = "documentDate", deserialize_with = "document_date")]
+    _document_date: (),
+}
+
+fn document_date<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    let Some(date) = Option::<String>::deserialize(deserializer)? else {
+        return Ok(());
+    };
+    if is_calendar_date(&date) {
+        Ok(())
+    } else {
+        Err(de::Error::custom(
+            "expected a real calendar date YYYY-MM-DD or null",
+        ))
+    }
+}
+
+fn is_calendar_date(date: &str) -> bool {
+    let Ok(bytes) = <&[u8; 10]>::try_from(date.as_bytes()) else {
+        return false;
+    };
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[..4]
+            .iter()
+            .chain(&bytes[5..7])
+            .chain(&bytes[8..])
+            .all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let year: u32 = date[..4].parse().expect("four ASCII digits");
+    let month: u32 = date[5..7].parse().expect("two ASCII digits");
+    let day: u32 = date[8..].parse().expect("two ASCII digits");
+    let days = match month {
+        2 if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) => {
+            29
+        }
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return false,
+    };
+    year != 0 && (1..=days).contains(&day)
+}
+
+fn is_eml(name: &OsStr) -> bool {
+    name.as_encoded_bytes()
+        .last_chunk::<4>()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(b".eml"))
+}
+
+pub fn load(folder: &Path) -> Result<Vec<ExpectedIntake>, String> {
+    let path = folder.join("expected.json");
+    load_set(folder, &path).map_err(|why| format!("{path:?}: {why}"))
+}
+
+fn load_set(folder: &Path, path: &Path) -> Result<Vec<ExpectedIntake>, String> {
+    let io_message = |error: io::Error| error.to_string();
+    if !path.symlink_metadata().map_err(io_message)?.is_file() {
+        return Err("not a regular file".into());
+    }
+    let bytes = fs::read(path).map_err(io_message)?;
+    let Labels { intakes } = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    let mut files = HashSet::new();
+    for intake in &intakes {
+        let file = &intake.file;
+        if file.len() <= 4 || !is_eml(file.as_ref()) || file.contains(['/', '\\', '\0']) {
+            return Err(format!("expected a plain .eml file name, got {file:?}"));
+        }
+        if !files.insert(OsStr::new(file)) {
+            return Err(format!("duplicate file {file:?}"));
+        }
+        let mut names = HashSet::new();
+        for document in &intake.documents {
+            let name = &document.file_name;
+            if name.is_empty() {
+                return Err(format!("{file:?}: empty fileName"));
+            }
+            if !names.insert(name) {
+                return Err(format!("{file:?}: duplicate fileName {name:?}"));
+            }
+        }
+    }
+    let mut unlabelled = None;
+    for entry in fs::read_dir(folder).map_err(io_message)? {
+        let entry = entry.map_err(io_message)?;
+        let name = entry.file_name();
+        if !is_eml(&name) {
+            continue;
+        }
+        if !files.remove(name.as_os_str()) {
+            unlabelled.get_or_insert(name);
+        } else if !entry
+            .file_type()
+            .map_err(|error| format!("{name:?}: {error}"))?
+            .is_file()
+        {
+            return Err(format!("{name:?}: not a regular file"));
+        }
+    }
+    if let Some(file) = intakes
+        .iter()
+        .find(|intake| files.contains(OsStr::new(&intake.file)))
+    {
+        return Err(format!(
+            "{:?}: no .eml with that exact file name",
+            file.file
+        ));
+    }
+    if let Some(name) = unlabelled {
+        return Err(format!("{name:?}: .eml has no label"));
+    }
+    Ok(intakes)
+}
