@@ -305,6 +305,7 @@ fn rejects_invalid_labels_without_writing_reports() {
     );
 
     let invalid = "invalid labels";
+    let invalid_file = "Intake 1: file is not a plain .eml file name";
     let intake = "/intakes/0";
     let doc = "/intakes/0/documents/0";
     for (parent, key, value, diagnostic) in [
@@ -341,27 +342,22 @@ fn rejects_invalid_labels_without_writing_reports() {
         (
             intake,
             "file",
-            Some(json!("../one.eml")),
-            "plain .eml file name",
+            Some(json!("private/customer-name.pdf")),
+            invalid_file,
         ),
+        (intake, "file", Some(json!("../one.eml")), invalid_file),
+        (intake, "file", Some(json!("sub\\one.eml")), invalid_file),
+        (intake, "file", Some(json!("one.txt")), invalid_file),
+        (intake, "file", Some(json!(".eml")), invalid_file),
+        (intake, "file", Some(json!("one\0.eml")), invalid_file),
         (
-            intake,
-            "file",
-            Some(json!("sub\\one.eml")),
-            "plain .eml file name",
-        ),
-        (
-            intake,
-            "file",
-            Some(json!("one.txt")),
-            "plain .eml file name",
-        ),
-        (intake, "file", Some(json!(".eml")), "plain .eml file name"),
-        (
-            intake,
-            "file",
-            Some(json!("one\0.eml")),
-            r#"expected a plain .eml file name, got "one\0.eml""#,
+            "",
+            "intakes",
+            Some(json!([
+                control["intakes"][0],
+                {"file": "private/customer-name.pdf", "documents": []}
+            ])),
+            "Intake 2: file is not a plain .eml file name",
         ),
         (intake, "file", Some(json!("missing.eml")), "missing.eml"),
         ("", "intakes", Some(json!([])), "one.eml"),
@@ -400,13 +396,24 @@ fn rejects_invalid_labels_without_writing_reports() {
             "extra-intake",
             "extra-document",
             "[31mname",
+            "customer-name.pdf",
+            "../one.eml",
+            r"sub\\one.eml",
+            r"sub\one.eml",
+            "one.txt",
+            r"one\0.eml",
         ] {
             assert!(!stderr.contains(secret), "{stderr:?}");
         }
-        assert!(
-            stderr.contains("expected.json") && stderr.contains(diagnostic),
-            "{parent}/{key}: {stderr}"
-        );
+        if diagnostic.starts_with("Intake ") {
+            let path = f.path().join("expected.json");
+            assert_eq!(stderr, format!("hex-eval: {path:?}: {diagnostic}\n"));
+        } else {
+            assert!(
+                stderr.contains("expected.json") && stderr.contains(diagnostic),
+                "{parent}/{key}: {stderr}"
+            );
+        }
         if diagnostic == invalid {
             assert!(stderr.contains("line 1 column "), "{stderr}");
         }

@@ -101,10 +101,13 @@ fn load_set(folder: &Path, path: &Path) -> Result<Vec<ExpectedIntake>, String> {
         )
     })?;
     let mut files = HashSet::new();
-    for intake in &intakes {
+    for (index, intake) in intakes.iter().enumerate() {
         let file = &intake.file;
         if file.len() <= 4 || !is_eml(file.as_ref()) || file.contains(['/', '\\', '\0']) {
-            return Err(format!("expected a plain .eml file name, got {file:?}"));
+            return Err(format!(
+                "Intake {}: file is not a plain .eml file name",
+                index + 1
+            ));
         }
         if !files.insert(OsStr::new(file)) {
             return Err(format!("duplicate file {file:?}"));
