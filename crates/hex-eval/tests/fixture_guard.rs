@@ -1,14 +1,17 @@
 use std::path::Path;
-use std::process::Command;
+
+mod git_env;
 
 fn git(args: &[&str], code: i32) -> Vec<u8> {
-    let output = Command::new("git")
-        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-        .args(args)
-        .output()
-        .unwrap();
+    let cwd = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let output = git_env::command(&cwd).args(args).output().unwrap();
     assert_eq!(output.status.code(), Some(code), "{output:?}");
     output.stdout
+}
+
+#[test]
+fn fixture_guard_git_commands_ignore_repository_environment() {
+    git_env::assert_git_isolated("ignores_fixtures_and_results_except_the_flat_synthetic_set");
 }
 
 #[test]

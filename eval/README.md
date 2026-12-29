@@ -14,7 +14,8 @@ measurement (even with errors in detection), `1` for refusal or an invalid set, 
 Stdout shows only counts, ratios and the relative results path. `eval-results/<run>/report.md`
 and `report.json` contain the per-Intake outcomes, true positive counts, missed labels and
 unlabelled detections. `eval-results/` is relative to the current directory and is ignored by
-Git, including outside this repository. Do not commit or quote private reports: they contain
+Git, including outside this repository. If `eval-results/` is nonempty and has no `.gitignore`,
+move its files or run elsewhere. Do not commit or quote private reports: they contain
 Intake and Document names.
 
 - Precision = true positives / all detected Documents.

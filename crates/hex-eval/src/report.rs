@@ -177,6 +177,19 @@ fn new_run(root: &Path, millis: u64) -> io::Result<PathBuf> {
                     "not a real directory protected from other writers",
                 ));
             }
+            let mut unguarded = false;
+            for entry in fs::read_dir(root)? {
+                if entry?.file_name() == ".gitignore" {
+                    unguarded = false;
+                    break;
+                }
+                unguarded = true;
+            }
+            if unguarded {
+                return Err(io::Error::other(
+                    "directory is nonempty and has no .gitignore; move the files or run elsewhere",
+                ));
+            }
         }
         Err(error) => return Err(error),
     }
@@ -240,13 +253,13 @@ mod tests {
     #[test]
     fn keeps_an_existing_run_when_the_timestamp_collides() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        let first = new_run(root, 123).unwrap();
+        let root = temp.path().join("eval-results");
+        let first = new_run(&root, 123).unwrap();
         assert_eq!(first, root.join("123"));
         let report = first.join("report.json");
         fs::write(&report, "original report").unwrap();
 
-        let second = new_run(root, 123).unwrap();
+        let second = new_run(&root, 123).unwrap();
         assert_eq!(second, root.join("123-1"));
         assert_eq!(fs::read_to_string(report).unwrap(), "original report");
         assert_eq!(fs::read_dir(first).unwrap().count(), 1);

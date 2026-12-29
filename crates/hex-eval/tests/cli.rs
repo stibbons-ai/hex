@@ -5,6 +5,8 @@ use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 
+mod git_env;
+
 const MAIL: &str = "From: sender@example.test\r\nSubject: scripted Intake\r\n";
 const PLAIN: &str = "From: sender@example.test\r\n\r\nNo attachments.\r\n";
 
@@ -24,11 +26,7 @@ fn shell_eval(cwd: &Path, script: &str) -> Command {
 }
 
 fn git(cwd: &Path, args: &[&str], code: i32) -> String {
-    let output = Command::new("git")
-        .current_dir(cwd)
-        .args(args)
-        .output()
-        .unwrap();
+    let output = git_env::command(cwd).args(args).output().unwrap();
     assert_eq!(output.status.code(), Some(code), "{output:?}");
     String::from_utf8(output.stdout).unwrap()
 }
@@ -92,6 +90,13 @@ fn reports(cwd: &Path, output: Output) -> (String, PathBuf, Value, String) {
 }
 
 #[test]
+fn cli_git_commands_ignore_repository_environment() {
+    git_env::assert_git_isolated(
+        "scores_private_intakes_with_the_real_detector_and_keeps_names_out_of_stdout_and_git",
+    );
+}
+
+#[test]
 fn scores_private_intakes_with_the_real_detector_and_keeps_names_out_of_stdout_and_git() {
     let fixtures = tempfile::Builder::new()
         .prefix("secret-folder-")
@@ -102,8 +107,9 @@ fn scores_private_intakes_with_the_real_detector_and_keeps_names_out_of_stdout_a
     let f = fixtures.path();
     let backtick_names = [1, 79, 80].map(|count| format!("{} **example**.pdf", "`".repeat(count)));
     let linked_name = "`[extra](https://example.test) www.example.test`.pdf";
+    let mixed = "secret-`**mixed**`.eml";
     fs::write(
-        f.join("secret-mixed.eml"),
+        f.join(mixed),
         multipart(&[
             ("application/pdf", Some("kept.pdf")),
             ("image/png", Some("tiny.png")),
@@ -124,7 +130,7 @@ fn scores_private_intakes_with_the_real_detector_and_keeps_names_out_of_stdout_a
     labels(
         f,
         json!({"intakes": [
-            {"file": "secret-mixed.eml", "documents": [
+            {"file": mixed, "documents": [
                 {"fileName": "kept.pdf", "documentDate": "2024-02-29"}, document("tiny.png")
             ]},
             {"file": "secret-unnamed.eml", "documents": [document("part-0")]},
@@ -147,7 +153,7 @@ fn scores_private_intakes_with_the_real_detector_and_keeps_names_out_of_stdout_a
             "true_positives": 2, "false_positives": 4, "false_negatives": 2,
             "precision": 1.0 / 3.0, "recall": 0.5
         }, "intakes": [
-            {"file": "secret-mixed.eml", "outcome": "extracted", "true_positives": 1, "misses": ["tiny.png"], "false_positives": [linked_name, backtick_names[0], backtick_names[1], backtick_names[2]]},
+            {"file": mixed, "outcome": "extracted", "true_positives": 1, "misses": ["tiny.png"], "false_positives": [linked_name, backtick_names[0], backtick_names[1], backtick_names[2]]},
             {"file": "secret-unnamed.eml", "outcome": "extracted", "true_positives": 1, "misses": [], "false_positives": []},
             {"file": "secret-broken.eml", "outcome": "unreadable email", "true_positives": 0, "misses": ["missing\u{1b}\u{202e}.pdf"], "false_positives": []},
             {"file": "secret-zero.eml", "outcome": "no Documents", "true_positives": 0, "misses": [], "false_positives": []}
@@ -155,7 +161,10 @@ fn scores_private_intakes_with_the_real_detector_and_keeps_names_out_of_stdout_a
     );
     assert!(markdown.contains("Do not commit or quote"));
     assert!(markdown.contains("Precision: 0.333333, recall: 0.500000"));
-    assert!(markdown.contains("secret-mixed.eml"));
+    assert_eq!(
+        markdown.lines().find(|line| line.starts_with("## ")),
+        Some(r"## ` secret-\u{60}**mixed**\u{60}.eml `")
+    );
     assert!(markdown.contains("tiny.png"));
     let mut false_positives = markdown
         .lines()
@@ -242,6 +251,40 @@ fn report_guards_work_under_a_restrictive_umask() {
 }
 
 #[test]
+fn refuses_nonempty_unguarded_results_without_hiding_existing_files() {
+    let fixtures = tempfile::tempdir().unwrap();
+    labels(fixtures.path(), json!({"intakes": []}));
+    let repo = tempfile::tempdir().unwrap();
+    let cwd = repo.path();
+    git(cwd, &["init", "-q"], 0);
+    let root = cwd.join("eval-results");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    let unrelated = root.join("unrelated.txt");
+    fs::write(&unrelated, b"existing bytes\n").unwrap();
+
+    let stderr = failure_stderr(eval(cwd).arg(fixtures.path()).output().unwrap());
+    assert!(stderr.starts_with("hex-eval: eval-results: "), "{stderr:?}");
+    assert!(
+        stderr.contains("move the files or run elsewhere"),
+        "{stderr:?}"
+    );
+    assert!(!stderr.contains("unrelated.txt"), "{stderr:?}");
+    assert!(!root.join(".gitignore").exists());
+    assert_eq!(fs::read(unrelated).unwrap(), b"existing bytes\n");
+    assert_eq!(mode(&root), 0o755);
+    let entries: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, ["unrelated.txt"]);
+    assert_eq!(
+        git(cwd, &["status", "--short", "--untracked-files=all"], 0),
+        "?? eval-results/unrelated.txt\n"
+    );
+}
+
+#[test]
 fn undefined_precision_and_recall_are_not_perfect_scores() {
     let f = tempfile::tempdir().unwrap();
     fs::write(f.path().join("plain.eml"), PLAIN).unwrap();
@@ -262,9 +305,20 @@ fn undefined_precision_and_recall_are_not_perfect_scores() {
 }
 
 #[test]
-fn scores_absent_labels_and_later_nameless_parts() {
+fn scores_absent_labels_and_missing_or_empty_part_names() {
     let tiny = multipart(&[("image/png", Some("tiny.png"))]);
     let nameless = multipart(&[("text/plain", None), ("application/pdf", None)]);
+    let empty_name = multipart(&[("text/plain", None), ("application/pdf", Some(""))]);
+    let matched = |raw| {
+        (
+            raw,
+            json!([document("part-2")]),
+            "TP: 1, FP: 0, FN: 0",
+            "Precision: 1.000000, recall: 1.000000",
+            json!({"true_positives": 1, "false_positives": 0, "false_negatives": 0, "precision": 1.0, "recall": 1.0}),
+            json!({"file": "one.eml", "outcome": "extracted", "true_positives": 1, "misses": [], "false_positives": []}),
+        )
+    };
     for (raw, documents, counts, ratios, summary, row) in [
         (
             tiny.as_str(),
@@ -282,14 +336,8 @@ fn scores_absent_labels_and_later_nameless_parts() {
             json!({"true_positives": 0, "false_positives": 1, "false_negatives": 0, "precision": 0.0, "recall": null}),
             json!({"file": "one.eml", "outcome": "extracted", "true_positives": 0, "misses": [], "false_positives": ["part-2"]}),
         ),
-        (
-            nameless.as_str(),
-            json!([document("part-2")]),
-            "TP: 1, FP: 0, FN: 0",
-            "Precision: 1.000000, recall: 1.000000",
-            json!({"true_positives": 1, "false_positives": 0, "false_negatives": 0, "precision": 1.0, "recall": 1.0}),
-            json!({"file": "one.eml", "outcome": "extracted", "true_positives": 1, "misses": [], "false_positives": []}),
-        ),
+        matched(nameless.as_str()),
+        matched(empty_name.as_str()),
     ] {
         let f = tempfile::tempdir().unwrap();
         fs::write(f.path().join("one.eml"), raw).unwrap();
@@ -441,6 +489,49 @@ fn late_report_write_failure_does_not_print_a_success_summary() {
 }
 
 #[test]
+fn markdown_write_failure_keeps_complete_json_and_prints_no_success_summary() {
+    let folder = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    private_io_fixture(folder.path());
+    let label = format!("private-label-{}.pdf", "`".repeat(1000));
+    labels(
+        folder.path(),
+        json!({"intakes": [{"file": "one.eml", "documents": [document(&label)]}]}),
+    );
+
+    let output = shell_eval(
+        cwd.path(),
+        r#"trap '' XFSZ && ulimit -f 4 && exec "$0" "$@""#,
+    )
+    .arg(folder.path())
+    .output()
+    .unwrap();
+    let stderr = failure_stderr(output);
+    assert!(stderr.starts_with("hex-eval: eval-results: "), "{stderr:?}");
+    assert!(stderr.contains("File too large"), "{stderr:?}");
+    assert!(!stderr.contains("private-attachment.pdf"), "{stderr:?}");
+    assert!(!stderr.contains("private-label-"), "{stderr:?}");
+
+    let root = cwd.path().join("eval-results");
+    let run = fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .find(|entry| entry.file_type().unwrap().is_dir())
+        .unwrap();
+    let raw = fs::read(run.path().join("report.json")).unwrap();
+    let report: Value = serde_json::from_slice(&raw).unwrap();
+    assert!(run.path().join("report.md").is_file());
+    let (_, _, complete, markdown) = reports(
+        cwd.path(),
+        eval(cwd.path()).arg(folder.path()).output().unwrap(),
+    );
+    assert_eq!(report, complete);
+    // Shells use either 512- or 1024-byte blocks for ulimit -f.
+    assert!(raw.len() < 4 * 512);
+    assert!(markdown.len() > 4 * 1024);
+}
+
+#[test]
 fn rejects_invalid_labels_without_writing_reports() {
     let f = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
@@ -450,7 +541,7 @@ fn rejects_invalid_labels_without_writing_reports() {
         "description": "valid",
         "documents": [
             {"fileName": "private-attachment.pdf", "documentDate": "2024-02-29"},
-            document("other.pdf")
+            {"fileName": "other.pdf", "documentDate": "2000-02-29"}
         ]
     }]});
     labels(f.path(), control.clone());
@@ -526,6 +617,8 @@ fn rejects_invalid_labels_without_writing_reports() {
             "1900-02-29",
             "2026-04-31",
             "2024/02/29",
+            "2024-02/29",
+            "2024-01-32",
             "2024-02-2x",
             "0000-02-29",
             "2024-00-29",
