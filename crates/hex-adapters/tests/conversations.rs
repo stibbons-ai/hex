@@ -1,7 +1,11 @@
 //! Conversation history, isolation, duplicate handling and the on-disk boundary.
 
+use std::ffi::CString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use hex_adapters::conversations::SqliteConversationStore;
 use hex_application::{
@@ -168,6 +172,94 @@ fn another_schema_version_is_refused_unchanged() {
         })
     ));
     assert_eq!(fs::read(path).unwrap(), before);
+}
+
+fn assert_incomplete_schema_is_refused(sql: &str) {
+    let dir = private_dir();
+    let path = dir.path().join(FILE);
+    let db = Connection::open(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    db.execute_batch(sql).unwrap();
+    db.pragma_update(None, "user_version", 1).unwrap();
+    drop(db);
+
+    let before = fs::read(&path).unwrap();
+    let refused = SqliteConversationStore::open(dir.path());
+    assert_eq!(fs::read(path).unwrap(), before);
+    assert!(matches!(refused, Err(LedgerError::Corrupt(_))));
+}
+
+#[test]
+fn a_foreign_version_one_database_is_refused_unchanged() {
+    assert_incomplete_schema_is_refused("CREATE TABLE unrelated (id INTEGER)");
+}
+
+#[test]
+fn a_version_one_database_missing_a_message_column_is_refused_unchanged() {
+    assert_incomplete_schema_is_refused(
+        "CREATE TABLE conversations (id BLOB, adapter TEXT, workspace TEXT, channel TEXT, root TEXT);
+         CREATE TABLE messages (position INTEGER, id BLOB, conversation BLOB, question TEXT);",
+    );
+}
+
+#[test]
+fn a_fifo_at_the_state_file_is_refused_without_blocking() {
+    let dir = private_dir();
+    let path = dir.path().join(FILE);
+    let name = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: name is a live NUL-terminated path in the test's private directory.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (send, receive) = mpsc::channel();
+    let state = dir.path().to_path_buf();
+    thread::spawn(move || {
+        send.send(SqliteConversationStore::open(&state)).unwrap();
+    });
+    let result = receive
+        .recv_timeout(Duration::from_secs(2))
+        .expect("opening a FIFO must not block");
+    assert!(matches!(result, Err(LedgerError::Storage { .. })));
+}
+
+#[test]
+fn only_a_taken_unanswered_message_accepts_an_answer() {
+    let dir = private_dir();
+    let root = request("1.1", "1.1", "question");
+    let next = request("1.1", "1.2", "next");
+    let store = SqliteConversationStore::open(dir.path()).unwrap();
+    let first = MessageText::parse("first answer").unwrap();
+    let other = MessageText::parse("not recorded").unwrap();
+
+    let not_taken = store.record_answer(next.id(), &other);
+    store.take(&root).unwrap().unwrap();
+    store.record_answer(root.id(), &first).unwrap();
+    let already_answered = store.record_answer(root.id(), &other);
+
+    assert!(matches!(not_taken, Err(LedgerError::Corrupt(_))));
+    assert!(matches!(already_answered, Err(LedgerError::Corrupt(_))));
+    drop(store);
+    let store = SqliteConversationStore::open(dir.path()).unwrap();
+    assert_eq!(
+        visible(&store.take(&next).unwrap().unwrap()),
+        [
+            (Role::User, "question"),
+            (Role::Assistant, "first answer"),
+            (Role::User, "next"),
+        ]
+    );
+}
+
+#[test]
+fn only_one_store_can_hold_the_state_until_it_closes() {
+    let dir = private_dir();
+    let store = SqliteConversationStore::open(dir.path()).unwrap();
+    assert!(matches!(
+        SqliteConversationStore::open(dir.path()),
+        Err(LedgerError::InUse)
+    ));
+    drop(store);
+    SqliteConversationStore::open(dir.path()).unwrap();
 }
 
 #[test]

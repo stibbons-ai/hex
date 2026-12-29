@@ -10,8 +10,8 @@ use hex_application::{
     ChatMessage, ChatRequest, ConversationStore, LedgerError, Role, StorageCause,
 };
 use hex_domain::{ConversationId, MessageId, MessageText};
-use rusqlite::Connection;
 use rusqlite::types::ValueRef;
+use rusqlite::{Connection, Error as SqlError, ErrorCode};
 
 use crate::control::euid;
 use crate::ledger::{id, open_exclusive, storage, text};
@@ -55,8 +55,22 @@ impl SqliteConversationStore {
         if !metadata.is_file() || metadata.uid() != owner || metadata.mode() & 0o777 != 0o600 {
             return Err(private(StorageCause::PermissionDenied));
         }
+        let connection = open_exclusive(&path, SCHEMA, SCHEMA_VERSION, None)?;
+        for sql in [
+            "SELECT id, adapter, workspace, channel, root FROM conversations",
+            "SELECT position, id, conversation, question, answer FROM messages",
+        ] {
+            connection.prepare(sql).map_err(|error| match error {
+                SqlError::SqliteFailure(code, _) | SqlError::SqlInputError { error: code, .. }
+                    if code.code == ErrorCode::Unknown =>
+                {
+                    LedgerError::Corrupt("conversation schema")
+                }
+                other => storage("check the conversation schema")(other),
+            })?;
+        }
         Ok(Self {
-            connection: Mutex::new(open_exclusive(&path, SCHEMA, SCHEMA_VERSION, None)?),
+            connection: Mutex::new(connection),
         })
     }
 }

@@ -37,7 +37,8 @@ pub(crate) fn private_file(dir: &Path, file: &str, owner: u32) -> Result<PathBuf
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        // Do not wait for a reader if the path is a FIFO.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&path)
         .map_err(|_| private(StorageCause::CannotOpen))?;
     Ok(path)

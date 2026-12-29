@@ -624,6 +624,7 @@ mod tests {
     #[test]
     fn only_plain_direct_messages_from_the_allowed_user_are_admitted() {
         let root = admit(&settings(), &payload(dm(serde_json::json!({})))).unwrap();
+        assert_eq!(root.conversation.adapter.as_str(), "slack");
         assert_eq!(root.conversation.root.as_str(), "1.000200");
         assert_eq!(root.text.as_str(), "hi");
         let reply = admit(
