@@ -189,11 +189,25 @@ fn the_store_needs_a_real_directory_and_follows_no_symlink() {
     std::os::unix::fs::symlink(&target, state.join(FILE)).unwrap();
     assert_eq!(
         open(&state),
-        "cannot use the state directory (it must be yours, mode 700): cannot open"
+        "cannot use the state file (it must be yours, mode 600): cannot open"
     );
     assert_eq!(fs::read(&target).unwrap(), b"");
     assert_eq!(fs::read_dir(&state).unwrap().count(), 1);
     assert_eq!(fs::read_dir(&real).unwrap().count(), 1);
+}
+
+#[test]
+fn an_unwritable_state_file_is_reported_as_a_file_problem() {
+    let dir = private_dir();
+    let path = dir.path().join(FILE);
+    fs::write(&path, b"").unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o400)).unwrap();
+
+    let err = SqliteIntakeStore::open(dir.path()).err().unwrap();
+    assert_eq!(
+        err.to_string(),
+        "cannot use the state file (it must be yours, mode 600): cannot open"
+    );
 }
 
 #[test]
@@ -487,6 +501,29 @@ fn corrupt_run_and_state_are_reported_without_row_values() {
             assert_corrupt(store.load_pending(mail.intake).unwrap_err());
         }
     }
+}
+
+#[test]
+fn a_nonempty_version_zero_file_is_refused_unchanged_even_with_an_upgrade() {
+    let dir = private_dir();
+    let path = dir.path().join(FILE);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE preserved (value TEXT)")
+        .unwrap();
+    let before = fs::read(&path).unwrap();
+
+    assert!(matches!(
+        SqliteIntakeStore::open(dir.path()),
+        Err(LedgerError::UnsupportedSchema {
+            found: 0,
+            expected: 2
+        })
+    ));
+    assert!(
+        fs::read(&path).unwrap() == before,
+        "Intake file was changed"
+    );
 }
 
 #[test]

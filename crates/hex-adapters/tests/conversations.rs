@@ -174,6 +174,47 @@ fn another_schema_version_is_refused_unchanged() {
     assert_eq!(fs::read(path).unwrap(), before);
 }
 
+#[test]
+fn a_nonempty_version_zero_database_is_refused_unchanged() {
+    let dir = private_dir();
+    let path = dir.path().join(FILE);
+    let db = Connection::open(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    db.execute_batch("CREATE TABLE unrelated (id INTEGER); INSERT INTO unrelated VALUES (1);")
+        .unwrap();
+    drop(db);
+
+    let before = fs::read(&path).unwrap();
+    let result = SqliteConversationStore::open(dir.path());
+    assert!(matches!(
+        result,
+        Err(LedgerError::UnsupportedSchema {
+            found: 0,
+            expected: 1
+        })
+    ));
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
+#[test]
+fn a_preexisting_empty_state_file_accepts_a_question() {
+    let dir = private_dir();
+    let path = dir.path().join(FILE);
+    fs::write(&path, b"").unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let store = SqliteConversationStore::open(dir.path()).unwrap();
+    assert_eq!(
+        visible(
+            &store
+                .take(&request("1.1", "1.1", "first"))
+                .unwrap()
+                .unwrap()
+        ),
+        [(Role::User, "first")]
+    );
+}
+
 fn assert_incomplete_schema_is_refused(sql: &str) {
     let dir = private_dir();
     let path = dir.path().join(FILE);
@@ -199,6 +240,15 @@ fn a_version_one_database_missing_a_message_column_is_refused_unchanged() {
     assert_incomplete_schema_is_refused(
         "CREATE TABLE conversations (id BLOB, adapter TEXT, workspace TEXT, channel TEXT, root TEXT);
          CREATE TABLE messages (position INTEGER, id BLOB, conversation BLOB, question TEXT);",
+    );
+}
+
+#[test]
+fn a_version_one_database_without_a_unique_conversation_id_is_refused_unchanged() {
+    assert_incomplete_schema_is_refused(
+        "CREATE TABLE conversations (id BLOB, adapter TEXT, workspace TEXT, channel TEXT, root TEXT);
+         CREATE TABLE messages (position INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE,
+             conversation BLOB NOT NULL REFERENCES conversations (id), question TEXT NOT NULL, answer TEXT);",
     );
 }
 

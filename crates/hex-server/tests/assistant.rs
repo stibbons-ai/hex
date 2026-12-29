@@ -929,7 +929,9 @@ fn history_and_deduplication_survive_sigkill_and_stay_scoped_to_workspace_and_ch
         Some("199.000100"),
     );
     slack.dm(USER, "QUESTION-2 after restart", "200.000200", Some(root));
-    let posts = peer.wait_for("/api/chat.postMessage", 2);
+    peer.wait_for("/api/chat.postMessage", 2);
+    slack.dm(USER, "QUESTION-3 after restart", "200.000300", Some(root));
+    let posts = peer.wait_for("/api/chat.postMessage", 3);
     service.kill();
     assert_eq!(posts[1].body["thread_ts"], root);
     assert!(
@@ -939,7 +941,7 @@ fn history_and_deduplication_survive_sigkill_and_stay_scoped_to_workspace_and_ch
             .starts_with("ANSWER-2 ")
     );
     let asked = peer.seen("/v1/messages");
-    assert_eq!(asked.len(), 2);
+    assert_eq!(asked.len(), 3);
     assert_eq!(
         asked[1].body["messages"],
         json!([
@@ -948,7 +950,17 @@ fn history_and_deduplication_survive_sigkill_and_stay_scoped_to_workspace_and_ch
             {"role": "user", "content": "QUESTION-2 after restart"},
         ])
     );
-    assert_eq!(peer.seen("/api/assistant.threads.setStatus").len(), 2);
+    assert_eq!(
+        asked[2].body["messages"],
+        json!([
+            {"role": "user", "content": "QUESTION-1 original"},
+            {"role": "assistant", "content": "ANSWER-1 from the model: <!here> & co"},
+            {"role": "user", "content": "QUESTION-2 after restart"},
+            {"role": "assistant", "content": "ANSWER-2 from the model: <!here> & co"},
+            {"role": "user", "content": "QUESTION-3 after restart"},
+        ])
+    );
+    assert_eq!(peer.seen("/api/assistant.threads.setStatus").len(), 3);
     let log = home.stderr();
     assert_clean(&log);
     let duplicate = "hex-server: assistant: duplicate message ignored";
@@ -963,7 +975,7 @@ fn history_and_deduplication_survive_sigkill_and_stay_scoped_to_workspace_and_ch
     );
     eprintln!("{duplicate}");
 
-    for (count, team) in [(3, TEAM), (4, "T0OTHER")] {
+    for (count, team) in [(4, TEAM), (5, "T0OTHER")] {
         let channel = "D0OTHER";
         let config = home.configure(peer.port, |c| c.replace(DM, channel).replace(TEAM, team));
         let service = home.spawn(&config, &TOKENS);

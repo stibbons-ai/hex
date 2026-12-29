@@ -149,9 +149,7 @@ impl IntakeStore for WakeOnAcceptance<'_> {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::ffi::CString;
     use std::fs;
-    use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::mpsc::{channel, sync_channel};
     use std::thread;
@@ -396,17 +394,10 @@ mod tests {
     #[test]
     fn timed_retry_reopens_an_unavailable_document_store_without_a_wake() {
         let dir = state();
-        let fifo = dir.path().join(hex_adapters::documents::FILE);
-        let path = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
-        // SAFETY: path is a NUL-terminated string valid for the call.
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-        let (observed, attempted) = channel();
-        let read_end = fifo.clone();
-        thread::spawn(move || {
-            // The read-open pairs with the worker's write-open; EOF means it closed the FIFO.
-            let result = fs::File::open(read_end).and_then(|mut file| file.read(&mut [0]));
-            let _ = observed.send(result);
-        });
+        let unavailable = dir.path().join(hex_adapters::documents::FILE);
+        fs::create_dir(&unavailable).unwrap();
+        let retry = Duration::from_millis(5);
+        let (started, running) = channel();
         let intake = IntakeId::generate();
         let attempt = RunId::generate();
         let (wake, woken) = sync_channel(1);
@@ -424,10 +415,15 @@ mod tests {
                         done.send((id, run)).unwrap();
                     },
                 };
-                run(path, &work, woken, &Stop::new(), Duration::from_millis(5));
+                started.send(()).unwrap();
+                run(path, &work, woken, &Stop::new(), retry);
             });
-            assert_eq!(attempted.recv_timeout(BOUND).unwrap().unwrap(), 0);
-            fs::remove_file(fifo).unwrap();
+            running.recv_timeout(BOUND).unwrap();
+            assert_eq!(
+                completed.recv_timeout(retry * 10),
+                Err(RecvTimeoutError::Timeout)
+            );
+            fs::remove_dir(unavailable).unwrap();
             let result = completed.recv_timeout(BOUND);
             drop(wake);
             result

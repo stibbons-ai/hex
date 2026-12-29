@@ -40,7 +40,10 @@ pub(crate) fn private_file(dir: &Path, file: &str, owner: u32) -> Result<PathBuf
         // Do not wait for a reader if the path is a FIFO.
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&path)
-        .map_err(|_| private(StorageCause::CannotOpen))?;
+        .map_err(|_| LedgerError::Storage {
+            during: "use the state file (it must be yours, mode 600)",
+            cause: StorageCause::CannotOpen,
+        })?;
     Ok(path)
 }
 

@@ -127,8 +127,8 @@ Exit codes: `0` stopped by signal (`hex-server`) or success (`hex-cli`), `1` fai
 With `[slack]` and `[model]` set, the service handles direct messages from one allowed Slack
 user and attempts one final, non-streamed reply in the originating thread. It connects out to
 Slack over Socket Mode, so nothing listens on the network. Each DM root and its replies
-form a separate Conversation, with history that survives restarts. Redeliveries and edits
-are ignored. Tool use and message recovery are not available yet
+form a separate Conversation, with history that survives restarts. Edits are ignored, as are
+redeliveries of recorded questions. Tool use and message recovery are not available yet
 ([#98](https://github.com/stibbons-ai/hex/issues/98)).
 
 1. Create a Slack app in the one workspace hex serves ([Using Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode)),
