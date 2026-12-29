@@ -2,9 +2,9 @@
 //!
 //! Each type has an explicit, unique prefix that does not follow its Rust name, and a fixed
 //! UUID version. Text and serde use `<prefix>_<canonical UUID>` (lowercase, hyphenated) and
-//! reject anything else; storage uses the 16 UUID bytes, never the text. Logical work gets a
-//! deterministic UUIDv5 from a fixed namespace and canonical domain data; each attempt, event
-//! and other new identity gets a fresh UUIDv7.
+//! reject anything else; storage uses the 16 UUID bytes, never the text. Logical work,
+//! Conversations and messages get deterministic UUIDv5 identities from fixed namespaces
+//! and canonical domain data; generated identities such as attempts and events use UUIDv7.
 //!
 //! Mixing types is a compile error:
 //!

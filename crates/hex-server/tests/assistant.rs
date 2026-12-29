@@ -7,7 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -42,6 +42,7 @@ enum Typing {
 enum Model {
     #[default]
     Answers,
+    LongAnswer,
     Down,
     /// Holds each request until the test sets another mode, at most 30 s.
     Stalled,
@@ -188,9 +189,12 @@ fn serve_http(stream: TcpStream, state: &(Mutex<PeerState>, Condvar), ws_port: u
             },
             "/api/chat.postMessage" => (200, json!({"ok": true, "ts": "2.000001"}), false),
             "/v1/messages" => match state.model {
-                Model::Answers => {
+                Model::Answers | Model::LongAnswer => {
                     state.answers += 1;
-                    let text = format!("ANSWER-{} from the model: <!here> & co", state.answers);
+                    let mut text = format!("ANSWER-{} from the model: <!here> & co", state.answers);
+                    if matches!(state.model, Model::LongAnswer) {
+                        text.push_str(&"x".repeat(8192));
+                    }
                     (
                         200,
                         json!({"content": [{"type": "text", "text": text}], "stop_reason": "end_turn"}),
@@ -1047,16 +1051,17 @@ fn a_question_interrupted_in_the_model_is_kept_but_not_reprocessed() {
 fn a_storage_failure_posts_only_the_apology_and_logs_a_safe_cause() {
     let ws = WsPeer::start();
     let peer = HttpPeer::start(ws.port);
+    peer.set(Typing::Unsupported, Model::LongAnswer);
     let home = Home::new();
     let config = home.configure(peer.port, |c| c);
     drop(hex_adapters::conversations::SqliteConversationStore::open(&home.state()).unwrap());
-    let db = rusqlite::Connection::open(home.state().join("conversations.sqlite")).unwrap();
-    db.execute_batch(&format!(
-        "CREATE TRIGGER unavailable BEFORE UPDATE OF answer ON messages
-         BEGIN SELECT RAISE(ABORT, '{CANARY} private database error'); END;"
-    ))
-    .unwrap();
-    drop(db);
+    // Offset 36 is SQLite's freelist page count. Only the long answer needs an overflow page.
+    File::options()
+        .write(true)
+        .open(home.state().join("conversations.sqlite"))
+        .unwrap()
+        .write_all_at(&u32::MAX.to_be_bytes(), 36)
+        .unwrap();
     let service = home.spawn(&config, &TOKENS);
     let mut slack = ws.next();
     slack.dm(
@@ -1066,19 +1071,23 @@ fn a_storage_failure_posts_only_the_apology_and_logs_a_safe_cause() {
         None,
     );
     let posts = peer.wait_for("/api/chat.postMessage", 1);
-    assert_eq!(posts[0].body["text"], FAILURE_REPLY);
+    assert!(
+        posts[0].body["text"] == FAILURE_REPLY,
+        "expected the apology, not the unrecorded model answer"
+    );
     // SAFETY: plain kill(2) on our own child's pid. Join so the diagnostic is flushed.
     assert_eq!(unsafe { libc::kill(service.pid(), libc::SIGTERM) }, 0);
     assert_eq!(service.exit_code(), Some(0));
+    assert_eq!(peer.seen("/v1/messages").len(), 1);
     assert_eq!(peer.seen("/api/chat.postMessage").len(), 1);
     let log = home.stderr();
     assert_clean(&log);
-    let diagnostic = log
+    let failures: Vec<_> = log
         .lines()
-        .find(|line| {
-            line.contains("conversation storage failed")
-                && line.contains("refused by a schema rule")
-        })
-        .unwrap_or_else(|| panic!("{log}"));
-    eprintln!("{diagnostic}");
+        .filter(|line| line.contains("conversation storage failed"))
+        .collect();
+    assert_eq!(
+        failures,
+        ["hex-server: assistant: conversation storage failed: cannot record an answer: damaged"]
+    );
 }

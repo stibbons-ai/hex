@@ -10,8 +10,8 @@ use hex_application::{
     ChatMessage, ChatRequest, ConversationStore, LedgerError, Role, StorageCause,
 };
 use hex_domain::{ConversationId, MessageId, MessageText};
+use rusqlite::Connection;
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, Error as SqlError, ErrorCode};
 
 use crate::control::euid;
 use crate::ledger::{id, open_exclusive, storage, text};
@@ -19,6 +19,7 @@ use crate::private_state::private_file;
 
 const FILE: &str = "conversations.sqlite";
 const SCHEMA_VERSION: i64 = 1;
+// Startup compares SQLite's stored SQL verbatim: even whitespace changes need a new version and upgrade.
 const SCHEMA: &str = "
 CREATE TABLE conversations (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
@@ -66,26 +67,24 @@ impl SqliteConversationStore {
             return Err(private(StorageCause::PermissionDenied));
         }
         let connection = open_exclusive(&path, SCHEMA, SCHEMA_VERSION, None)?;
-        for sql in [
-            CHECK_DUPLICATE,
-            INSERT_CONVERSATION,
-            INSERT_QUESTION,
-            UPDATE_ANSWER,
-            SELECT_HISTORY,
-        ] {
-            connection.prepare(sql).map_err(|error| match error {
-                SqlError::SqliteFailure(code, _) | SqlError::SqlInputError { error: code, .. }
-                    if code.code == ErrorCode::Unknown =>
-                {
-                    LedgerError::Corrupt("conversation schema")
-                }
-                other => storage("check the conversation schema")(other),
-            })?;
+        let during = "check the conversation schema";
+        let expected = Connection::open_in_memory().map_err(storage(during))?;
+        expected.execute_batch(SCHEMA).map_err(storage(during))?;
+        if schema_sql(&connection).map_err(storage(during))?
+            != schema_sql(&expected).map_err(storage(during))?
+        {
+            return Err(LedgerError::Corrupt("conversation schema"));
         }
         Ok(Self {
             connection: Mutex::new(connection),
         })
     }
+}
+
+fn schema_sql(connection: &Connection) -> rusqlite::Result<Vec<Option<String>>> {
+    let mut statement = connection
+        .prepare("SELECT sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY name")?;
+    statement.query_map([], |row| row.get(0))?.collect()
 }
 
 impl ConversationStore for SqliteConversationStore {

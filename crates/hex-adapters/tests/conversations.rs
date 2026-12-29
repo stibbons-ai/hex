@@ -1,8 +1,8 @@
 //! Conversation history, isolation, duplicate handling and the on-disk boundary.
 
 use std::ffi::CString;
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -215,47 +215,117 @@ fn a_preexisting_empty_state_file_accepts_a_question() {
     );
 }
 
-fn assert_incomplete_schema_is_refused(sql: &str) {
-    let dir = private_dir();
+fn assert_foreign_schema_is_refused(dir: &TempDir, sql: &str) {
     let path = dir.path().join(FILE);
     let db = Connection::open(&path).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     db.execute_batch(sql).unwrap();
-    db.pragma_update(None, "user_version", 1).unwrap();
     drop(db);
 
     let before = fs::read(&path).unwrap();
     let refused = SqliteConversationStore::open(dir.path());
+    assert!(
+        matches!(refused, Err(LedgerError::Corrupt("conversation schema"))),
+        "expected conversation schema error, got {:?}",
+        refused.err()
+    );
     assert_eq!(fs::read(path).unwrap(), before);
-    assert!(matches!(
-        refused,
-        Err(LedgerError::Corrupt("conversation schema"))
-    ));
 }
 
 #[test]
 fn a_foreign_version_one_database_is_refused_unchanged() {
-    assert_incomplete_schema_is_refused("CREATE TABLE unrelated (id INTEGER)");
-}
-
-#[test]
-fn a_version_one_database_missing_message_position_is_refused_unchanged() {
-    assert_incomplete_schema_is_refused(
-        "CREATE TABLE conversations (id BLOB PRIMARY KEY, adapter TEXT NOT NULL,
-             workspace TEXT NOT NULL, channel TEXT NOT NULL, root TEXT NOT NULL);
-         CREATE TABLE messages (id BLOB NOT NULL UNIQUE,
-             conversation BLOB NOT NULL REFERENCES conversations (id), question TEXT NOT NULL, answer TEXT);",
+    assert_foreign_schema_is_refused(
+        &private_dir(),
+        "CREATE TABLE unrelated (id INTEGER); PRAGMA user_version = 1;",
     );
 }
 
 #[test]
-fn a_version_one_database_without_a_unique_conversation_id_is_refused_unchanged() {
-    // A foreign key would also make the question insert fail to prepare.
-    assert_incomplete_schema_is_refused(
-        "CREATE TABLE conversations (id BLOB, adapter TEXT, workspace TEXT, channel TEXT, root TEXT);
-         CREATE TABLE messages (position INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE,
-             conversation BLOB NOT NULL, question TEXT NOT NULL, answer TEXT);",
+fn a_version_one_database_with_a_question_skipping_trigger_is_refused_unchanged() {
+    let dir = private_dir();
+    drop(SqliteConversationStore::open(dir.path()).unwrap());
+    assert_foreign_schema_is_refused(
+        &dir,
+        "CREATE TRIGGER skipped BEFORE INSERT ON messages BEGIN SELECT RAISE(IGNORE); END;",
     );
+}
+
+#[test]
+fn a_version_one_database_without_a_unique_message_id_is_refused_unchanged() {
+    let dir = private_dir();
+    drop(SqliteConversationStore::open(dir.path()).unwrap());
+    assert_foreign_schema_is_refused(
+        &dir,
+        "DROP TABLE messages;
+         CREATE TABLE messages (
+             position INTEGER PRIMARY KEY,
+             id BLOB NOT NULL CHECK (length(id) = 16),
+             conversation BLOB NOT NULL REFERENCES conversations (id),
+             question TEXT NOT NULL,
+             answer TEXT
+         ) STRICT;
+         CREATE INDEX messages_by_conversation ON messages (conversation);",
+    );
+}
+
+fn assert_refusal_preserves_uncheckpointed_wal(version: i64) {
+    let source = private_dir();
+    let db = Connection::open(source.path().join(FILE)).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         CREATE TABLE unrelated (id INTEGER);
+         INSERT INTO unrelated VALUES (1);",
+    )
+    .unwrap();
+    db.pragma_update(None, "user_version", version).unwrap();
+
+    // Copy before the last writer closes so committed changes are still in the WAL.
+    let dir = private_dir();
+    let path = dir.path().join(FILE);
+    let wal_name = format!("{FILE}-wal");
+    let wal = dir.path().join(&wal_name);
+    let before = fs::read(source.path().join(FILE)).unwrap();
+    let wal_before = fs::read(source.path().join(wal_name)).unwrap();
+    fs::write(&path, &before).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&wal, &wal_before).unwrap();
+    drop(db);
+
+    let refused = SqliteConversationStore::open(dir.path());
+    assert!(
+        matches!(
+            (version, &refused),
+            (1, Err(LedgerError::Corrupt("conversation schema")))
+                | (
+                    42,
+                    Err(LedgerError::UnsupportedSchema {
+                        found: 42,
+                        expected: 1
+                    })
+                )
+        ),
+        "unexpected refusal: {:?}",
+        refused.err()
+    );
+    assert!(wal.exists(), "refusal removed the WAL");
+    assert!(
+        fs::read(wal).unwrap() == wal_before,
+        "refusal changed the WAL"
+    );
+    assert!(
+        fs::read(path).unwrap() == before,
+        "refusal changed the database"
+    );
+}
+
+#[test]
+fn another_version_is_refused_without_checkpointing_its_wal() {
+    assert_refusal_preserves_uncheckpointed_wal(42);
+}
+
+#[test]
+fn a_foreign_version_one_database_is_refused_without_checkpointing_its_wal() {
+    assert_refusal_preserves_uncheckpointed_wal(1);
 }
 
 #[test]
@@ -265,17 +335,33 @@ fn a_fifo_at_the_state_file_is_refused_without_blocking() {
     let name = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
     // SAFETY: name is a live NUL-terminated path in the test's private directory.
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
 
-    let (send, receive) = mpsc::channel();
-    let state = dir.path().to_path_buf();
-    thread::spawn(move || {
-        send.send(SqliteConversationStore::open(&state)).unwrap();
-    });
-    let result = receive
-        .recv_timeout(Duration::from_secs(2))
-        .expect("opening a FIFO must not block");
-    assert!(matches!(result, Err(LedgerError::Storage { .. })));
+    let open = || {
+        let (send, receive) = mpsc::channel();
+        let state = dir.path().to_path_buf();
+        thread::spawn(move || {
+            let _ = send.send(SqliteConversationStore::open(&state));
+        });
+        receive
+            .recv_timeout(Duration::from_secs(2))
+            .expect("opening a FIFO must not block")
+    };
+    assert!(matches!(open(), Err(LedgerError::Storage { .. })));
+
+    // A reader allows the nonblocking write open to succeed; the file-type check must refuse it.
+    let _reader = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&path)
+        .unwrap();
+    assert!(matches!(
+        open(),
+        Err(LedgerError::Storage {
+            during: "use the conversation state file (it must be yours, mode 600)",
+            cause: StorageCause::PermissionDenied,
+        })
+    ));
 }
 
 #[test]
