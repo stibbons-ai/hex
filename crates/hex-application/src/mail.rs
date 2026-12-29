@@ -133,7 +133,7 @@ pub trait InboxSession {
 /// A delivery's recorded outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Recorded {
-    /// Its raw email is stored and its Intake `intake` pending, attempted first by `run`.
+    /// Acceptance stored the raw email and created `intake` with its first `run`.
     Accepted {
         intake: IntakeId,
         run: RunId,

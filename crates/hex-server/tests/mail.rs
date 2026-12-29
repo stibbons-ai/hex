@@ -17,13 +17,21 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
+use hex_adapters::documents::{self, SqliteDocumentStore};
 use hex_adapters::intake::SqliteIntakeStore;
-use hex_domain::{Category, MailSource, Refusal};
+use hex_application::{Document, DocumentStore, IntakeWork};
+use hex_domain::{
+    Category, DocumentId, DocumentType, IntakeFailure, IntakeState, MailSource, OccurredAt,
+    PartPosition, Refusal,
+};
 use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use tempfile::TempDir;
+
+#[path = "support/slack.rs"]
+mod slack;
 
 const SERVER: &str = env!("CARGO_BIN_EXE_hex-server");
 const USER: &str = "hex@example.test";
@@ -776,6 +784,98 @@ fn message(uid: u32, flags: Vec<&'static str>, raw: Vec<u8>) -> Message {
     Message { uid, flags, raw }
 }
 
+fn wait_for_log(path: &Path, done: impl Fn(&str) -> bool) {
+    let deadline = Instant::now() + BOUND;
+    loop {
+        let log = fs::read_to_string(path).unwrap();
+        if done(&log) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for log: {log}"
+        );
+        sleep(Duration::from_millis(10));
+    }
+}
+
+fn combined_service(fd_limit: Option<libc::rlim_t>) -> (Home, Running) {
+    // Drop the first Slack connection, then refuse all retries.
+    let slack = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = slack.local_addr().unwrap().port();
+    thread::spawn(move || drop(slack.accept().unwrap()));
+    let raw = b"Content-Type: application/pdf\r\n\r\n%PDF-combined";
+    let peer = Peer::start(
+        "IMAP4rev1 MOVE IDLE",
+        vec![message(1, vec![], raw.to_vec())],
+    );
+    let home = Home::new(
+        &peer,
+        &format!("poll_secs = 3600\n{}", slack::settings(port)),
+    );
+    let log_path = home.path("combined.log");
+    let mut command = home.command();
+    command
+        .envs(slack::TOKENS)
+        .stderr(fs::File::create(&log_path).unwrap());
+    if let Some(limit) = fd_limit {
+        // SAFETY: setrlimit is async-signal-safe between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                let limit = libc::rlimit {
+                    rlim_cur: limit,
+                    rlim_max: limit,
+                };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    let server = Running(Some(command.spawn().unwrap()));
+    peer.wait_for("mail accepted and watcher idling", |state| {
+        state.folder(ACCEPTED).len() == 1 && state.idling == 1
+    });
+    wait_for_log(&log_path, |log| {
+        log.contains("connection failed:") && log.contains("extracted 1 Document(s)")
+    });
+    (home, server)
+}
+
+#[test]
+fn combined_service_stops_on_sigterm() {
+    let (home, server) = combined_service(None);
+    assert!(home.status().starts_with("status running"));
+    server.stop();
+    assert!(!home.path("run/hex.sock").exists());
+    assert!(!home.path("run/hex.sock.bound").exists());
+}
+
+#[test]
+fn combined_service_stops_on_control_accept_failure() {
+    // Hold requests open until the service runs out of descriptors in accept().
+    let (home, mut server) = combined_service(Some(18));
+    assert!(home.status().starts_with("status running"));
+    let socket = home.path("run/hex.sock");
+    let mut clients = Vec::new();
+    for _ in 0..=hex_adapters::control::MAX_CONNECTIONS {
+        match std::os::unix::net::UnixStream::connect(&socket) {
+            Ok(client) => clients.push(client),
+            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => break,
+            Err(error) => panic!("cannot open control connection: {error}"),
+        }
+    }
+    let out = wait(server.0.take().unwrap());
+    let log = fs::read_to_string(home.path("combined.log")).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{log}");
+    let expected = io::Error::from_raw_os_error(libc::EMFILE);
+    assert!(log.contains(&format!("failed: {expected}")), "{log}");
+    assert!(!socket.exists());
+    assert!(!home.path("run/hex.sock.bound").exists());
+}
+
 #[test]
 fn read_and_unread_mail_is_accepted_moved_with_its_flags_and_new_mail_arrives_by_idle() {
     let unread = email("unread", 10);
@@ -865,6 +965,156 @@ fn read_and_unread_mail_is_accepted_moved_with_its_flags_and_new_mail_arrives_by
         log.contains(&format!("refused, failed run {}", failures[0].run)),
         "{log}"
     );
+}
+
+#[test]
+fn extraction_survives_restart_without_blocking_mail_and_wakes_on_new_acceptance() {
+    const NAME: &str = "SENTINEL-filename-6342.pdf";
+    const PDF: &[u8] = b"%PDF-1.7\0SENTINEL-document-6342";
+    let mut good =
+        b"From: supplier@example.test\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+         --b\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:logo@x\">\r\n\
+         --b\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\n\
+         Content-Disposition: attachment\r\n\r\n"
+            .to_vec();
+    good.extend([b'x'; 10 * 1024]);
+    good.extend(format!(
+        "\r\n--b\r\nContent-Type: application/pdf\r\nContent-Disposition: inline; filename={NAME}\r\n\r\n"
+    ).bytes());
+    good.extend(PDF);
+    good.extend(b"\r\n--b--\r\n");
+    let peer = Peer::start(
+        "IMAP4rev1 MOVE IDLE",
+        vec![
+            message(1, vec![], email("no-documents", 5)),
+            message(2, vec![], b"not an email header".to_vec()),
+            message(3, vec!["\\Seen"], good.clone()),
+        ],
+    );
+    let home = Home::new(&peer, "poll_secs = 3600\n");
+    let state_dir = home.path("state");
+    let document_file = state_dir.join(documents::FILE);
+    fs::create_dir(&document_file).unwrap();
+    let first_log_path = home.path("extraction-first.log");
+    let log_path = home.path("extraction-restarted.log");
+    let spawn = |path: &std::path::Path| {
+        Running(Some(
+            home.command()
+                .stderr(fs::File::create(path).unwrap())
+                .spawn()
+                .unwrap(),
+        ))
+    };
+    let first = spawn(&first_log_path);
+    assert!(home.status().starts_with("status running"));
+    peer.wait_for("all mail moved despite unavailable Document storage", |s| {
+        s.folder(ACCEPTED).len() == 3 && s.idling == 1
+    });
+    wait_for_log(&first_log_path, |log| {
+        log.contains("cannot open Document store")
+    });
+    first.kill();
+    let (intake, source) = home.store(&peer);
+    let before = intake.intakes(&source).unwrap();
+    let mut after = 0;
+    for mail in &before {
+        let (position, row) = intake.next_pending(after).unwrap().unwrap();
+        assert_eq!(row.unwrap(), mail.id);
+        after = position;
+    }
+    assert!(intake.next_pending(after).unwrap().is_none());
+    assert!(before.iter().all(|mail| mail.state == IntakeState::Pending));
+    drop(intake);
+    fs::remove_dir(&document_file).unwrap();
+
+    // Reproduce a crash after a Document was written but before the Intake was recorded.
+    let id = DocumentId::derive(before[2].id, PartPosition::new(3));
+    let first_storage = OccurredAt::from_unix_millis(1);
+    let store = SqliteDocumentStore::open(&state_dir).unwrap();
+    store
+        .put(
+            id,
+            &Document {
+                kind: DocumentType::Pdf,
+                name: Some(NAME.into()),
+                bytes: PDF.into(),
+            },
+            first_storage,
+        )
+        .unwrap();
+    drop(store);
+
+    let restarted = spawn(&log_path);
+    assert!(home.status().starts_with("status running"));
+    let recovered = format!("Intake {} extracted 1 Document(s): {id}", before[2].id);
+    wait_for_log(&log_path, |log| log.contains(&recovered));
+    peer.wait_for("IDLE after restart", |s| s.idling == 1);
+    peer.state().hold_moves = true;
+    let fresh = peer.deliver(good.clone(), vec![]);
+    peer.wait_for("the new delivery's held MOVE", |s| s.held_moves == [fresh]);
+    // The acceptance wake must reach extraction without waiting for MOVE.
+    wait_for_log(&log_path, |log| {
+        log.matches("extracted 1 Document(s):").count() == 2
+    });
+    assert_eq!(peer.state().inbox(), [message(fresh, vec![], good.clone())]);
+    restarted.stop();
+
+    let first_log = fs::read_to_string(&first_log_path).unwrap();
+    let log = fs::read_to_string(&log_path).unwrap();
+    eprint!("{first_log}{log}");
+    let real_state = fs::canonicalize(&state_dir).unwrap();
+    for (phase, log) in [("failed open", &first_log), ("restart", &log)] {
+        for private in [
+            NAME,
+            "SENTINEL-document-6342",
+            "supplier@example.test",
+            SECRET,
+            PASSWORD,
+            state_dir.to_str().unwrap(),
+            real_state.to_str().unwrap(),
+        ] {
+            assert!(
+                !log.contains(private),
+                "{phase} leaked a private value: {log}"
+            );
+        }
+    }
+    let (intake, source) = home.store(&peer);
+    let after = intake.intakes(&source).unwrap();
+    assert_eq!(after.len(), 4);
+    assert_eq!(after[3].delivery.uid.get(), fresh);
+    for (mail, cause) in [
+        (&after[0], IntakeFailure::NoDocuments),
+        (&after[1], IntakeFailure::UnreadableEmail),
+    ] {
+        assert_eq!(mail.state, IntakeState::Failed(cause));
+        let failure = format!("Intake {} failed (run {}): {cause}", mail.id, mail.run);
+        assert_eq!(log.matches(&failure).count(), 1, "{log}");
+    }
+    let store = SqliteDocumentStore::open(&state_dir).unwrap();
+    for mail in &after[2..] {
+        assert_eq!(mail.state, IntakeState::Extracted);
+        assert_eq!(mail.raw, good);
+        let document_id = DocumentId::derive(mail.id, PartPosition::new(3));
+        let stored = store.get(document_id).unwrap().unwrap();
+        assert_eq!(stored.document.kind, DocumentType::Pdf);
+        assert_eq!(stored.document.name.as_deref(), Some(NAME));
+        assert_eq!(stored.document.bytes.as_ref(), PDF);
+        if document_id == id {
+            assert_eq!(stored.stored_at, first_storage);
+        }
+        assert!(
+            store
+                .get(DocumentId::derive(mail.id, PartPosition::new(2)))
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(intake.next_pending(0).unwrap().is_none());
+    let state = peer.state();
+    assert_eq!(state.folder(ACCEPTED)[2].flags, ["\\Seen"]);
+    assert!(state.folder(FAILED).is_empty());
+    assert!(state.violations.is_empty(), "{:?}", state.violations);
 }
 
 #[test]
@@ -1929,12 +2179,20 @@ fn startup_refuses_a_shared_password_file_or_state_directory() {
     );
     assert!(!log.contains(PASSWORD));
 
+    let assert_path_redacted = |log: &str, name: &str| {
+        let configured = home.path(name);
+        let canonical = configured.canonicalize().unwrap();
+        for path in [configured, canonical] {
+            assert!(!log.contains(path.to_str().unwrap()), "{log}");
+        }
+    };
     fs::set_permissions(home.path("password"), fs::Permissions::from_mode(0o600)).unwrap();
     fs::set_permissions(home.path("state"), fs::Permissions::from_mode(0o755)).unwrap();
     let out = wait(home.spawn().0.take().unwrap());
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let log = String::from_utf8(out.stderr).unwrap();
     assert!(log.contains("it must be yours, mode 700"), "{log}");
+    assert_path_redacted(&log, "state");
     assert_eq!(peer.state().logins, 0);
     fs::set_permissions(home.path("state"), fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -1947,6 +2205,10 @@ fn startup_refuses_a_shared_password_file_or_state_directory() {
         let log = String::from_utf8(out.stderr).unwrap();
         assert!(log.contains(expected), "{log}");
         assert!(!log.contains(PASSWORD));
+        if swap == "state" {
+            assert_path_redacted(&log, swap);
+            assert_path_redacted(&log, target);
+        }
         fs::remove_file(home.path(swap)).unwrap();
         fs::rename(home.path(target), home.path(swap)).unwrap();
     };

@@ -24,6 +24,7 @@ use std::str::FromStr;
 
 use uuid::{Uuid, Variant};
 
+use crate::document::PartPosition;
 use crate::operation::OperationName;
 
 /// Why text or stored bytes are not a valid identity of the expected type.
@@ -181,12 +182,20 @@ uuid_id!(
     version = 7
 );
 
+uuid_id!(
+    /// One Document, identified by its Intake and original MIME part position.
+    DocumentId,
+    prefix = "doc",
+    version = 5
+);
+
 /// Every identity prefix; each must be unique.
-pub const PREFIXES: [&str; 4] = [
+pub const PREFIXES: [&str; 5] = [
     OperationId::PREFIX,
     RunId::PREFIX,
     EventId::PREFIX,
     IntakeId::PREFIX,
+    DocumentId::PREFIX,
 ];
 
 /// UUIDv5 namespace of operations. Fixed forever: changing it renames every operation.
@@ -198,6 +207,19 @@ impl OperationId {
     /// to length-prefix each.
     pub fn derive(name: &OperationName) -> Self {
         Self(Uuid::new_v5(&OPERATION_NAMESPACE, name.as_str().as_bytes()))
+    }
+}
+
+/// Fixed forever: changing this namespace renames every Document.
+const DOCUMENT_NAMESPACE: Uuid = Uuid::from_u128(0xc77138e3_3c24_45ff_86a7_16ea57635f34);
+
+impl DocumentId {
+    /// UUIDv5 over the Intake's UUID bytes followed by a big-endian u32 position.
+    pub fn derive(intake: IntakeId, position: PartPosition) -> Self {
+        let mut name = [0; 20];
+        name[..16].copy_from_slice(&intake.to_bytes());
+        name[16..].copy_from_slice(&position.get().to_be_bytes());
+        Self(Uuid::new_v5(&DOCUMENT_NAMESPACE, &name))
     }
 }
 

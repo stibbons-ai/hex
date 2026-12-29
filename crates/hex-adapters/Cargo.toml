@@ -11,6 +11,7 @@ publish.workspace = true
 hex-application = { path = "../hex-application" }
 hex-domain = { path = "../hex-domain" }
 libc = "0.2.191"
+mail-parser = "1.0.6"
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "ring", "std", "tls12"] }
 rustls-native-certs = "0.8.5"

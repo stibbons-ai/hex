@@ -558,6 +558,28 @@ fn one_process_at_a_time_and_unknown_schemas_are_refused() {
     assert_eq!(operations, 1);
 }
 
+#[test]
+fn a_v1_verification_ledger_is_refused_unchanged() {
+    let state = State::new();
+    start(&state.open(), "alpha");
+    state
+        .raw()
+        .execute_batch("PRAGMA user_version = 1")
+        .unwrap();
+    let before = fs::read(&state.path).unwrap();
+    assert!(matches!(
+        SqliteLedger::open(&state.path),
+        Err(LedgerError::UnsupportedSchema {
+            found: 1,
+            expected: 2
+        })
+    ));
+    assert!(
+        fs::read(&state.path).unwrap() == before,
+        "v1 verification file was changed"
+    );
+}
+
 /// Stands in for raw store text that must never reach an error.
 const MARKER: &str = "raw-store-text-5f1c";
 
