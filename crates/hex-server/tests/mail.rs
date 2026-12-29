@@ -72,6 +72,10 @@ struct Message {
 /// What the peer does and has seen.
 #[derive(Default)]
 struct State {
+    /// Connections greeted.
+    greeted: usize,
+    /// Replaces the usual greeting.
+    greeting: Option<&'static str>,
     folders: HashMap<String, Vec<Message>>,
     next_uid: u32,
     /// Every command line received, LOGIN redacted.
@@ -88,6 +92,8 @@ struct State {
     idling: usize,
     /// This many IDLEs end the connection unanswered.
     drop_idles: usize,
+    /// Sent once, right after the next IDLE's continuation.
+    idle_noise: Option<&'static str>,
     /// IDLE is answered with `NO`.
     refuse_idle: bool,
     /// The body fetch of this UID is never answered.
@@ -330,7 +336,12 @@ impl Session {
     }
 
     fn run(mut self) {
-        let greeted = self.send(b"* OK [CAPABILITY IMAP4rev1] controlled peer ready\r\n");
+        self.changed(|state| state.greeted += 1);
+        let greeting = self
+            .lock()
+            .greeting
+            .unwrap_or("* OK [CAPABILITY IMAP4rev1] controlled peer ready\r\n");
+        let greeted = self.send(greeting.as_bytes());
         let end = match greeted.and_then(|()| self.serve()) {
             Ok(()) => End::Closed,
             Err(end) => end,
@@ -615,10 +626,17 @@ impl Session {
         }
         let mut known = self.lock().inbox().len();
         self.send(b"+ idling\r\n")?;
+        let noise = self.lock().idle_noise.take();
+        if let Some(noise) = noise {
+            self.send(noise.as_bytes())?;
+        }
         self.changed(|state| state.idling += 1);
         let ended = loop {
             match self.line(Duration::from_millis(20)) {
-                Ok(Some(line)) if line == "DONE" => break Ok(()),
+                Ok(Some(line)) if line == "DONE" => {
+                    self.changed(|state| state.commands.push(line));
+                    break Ok(());
+                }
                 Ok(Some(line)) => {
                     self.changed(|state| state.violations.push(format!("in IDLE: {line}")));
                 }
@@ -1521,6 +1539,44 @@ fn an_email_larger_than_listed_is_refused_then_moved_to_failed_on_reconnecting()
 }
 
 #[test]
+fn a_lost_move_reply_still_names_the_failed_run() {
+    let oversized = email("oversized-move", 3000);
+    let peer = Peer::start(
+        "IMAP4rev1 MOVE IDLE",
+        vec![message(1, vec![], oversized.clone())],
+    );
+    peer.state().drop_move = Some(DropMove::After);
+    let home = Home::new(&peer, "max_message_bytes = 2048\n");
+    let server = home.spawn();
+    peer.wait_for("the refused email moved and the service reconnected", |s| {
+        s.folder(FAILED).len() == 1 && s.logins == 2 && s.idling == 1
+    });
+    let log = server.stop();
+    {
+        let state = peer.state();
+        assert_eq!(state.folder(FAILED)[0].raw, oversized);
+        let moves: Vec<_> = state
+            .commands
+            .iter()
+            .filter(|c| c.starts_with("UID MOVE"))
+            .collect();
+        assert_eq!(moves, [&format!("UID MOVE 1 \"{FAILED}\"")]);
+    }
+    let (store, source) = home.store(&peer);
+    assert!(store.intakes(&source).unwrap().is_empty());
+    let failures = store.failures(&source).unwrap();
+    assert_eq!(failures.len(), 1);
+    assert!(
+        log.contains(&format!(
+            "INBOX {VALIDITY}/1: failed run {} is recorded, but MOVE outcome is uncertain:",
+            failures[0].run
+        )),
+        "{log}"
+    );
+    assert!(!log.contains("stays in INBOX"), "{log}");
+}
+
+#[test]
 fn an_email_of_exactly_the_limit_is_accepted_and_one_byte_more_refused() {
     let exact = email("exact", 100);
     let over = email("above", 101);
@@ -1974,6 +2030,24 @@ fn a_server_disabling_login_never_receives_the_password() {
 }
 
 #[test]
+fn an_invalid_uidvalidity_in_the_greeting_ends_the_session_before_login() {
+    let raw = email("greeting", 5);
+    let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(1, vec![], raw.clone())]);
+    peer.state().greeting = Some("* OK [UIDVALIDITYX 1] hello\r\n");
+    let home = Home::new(&peer, "");
+    let server = home.spawn();
+    peer.wait_for("a second connection", |s| s.greeted >= 2);
+    let log = server.stop();
+    assert!(
+        log.contains("mailbox: cannot connect: unexpected server response; reconnecting"),
+        "{log}"
+    );
+    let state = peer.state();
+    assert!(state.commands.is_empty(), "{:?}", state.commands);
+    assert_eq!(state.inbox(), [message(1, vec![], raw)]);
+}
+
+#[test]
 fn a_login_answered_bad_is_an_unexpected_response() {
     let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![]);
     peer.state().login_bad = true;
@@ -2055,6 +2129,38 @@ fn a_new_uidvalidity_mid_session_voids_the_fetched_email_before_any_move() {
 #[test]
 fn an_invalid_uidvalidity_mid_session_voids_the_fetched_email_before_any_move() {
     uidvalidity_during_fetch("* OK [UIDVALIDITY bogus] INBOX recreated\r\n");
+}
+
+#[test]
+fn a_new_uidvalidity_during_idle_ends_the_session() {
+    uidvalidity_during_idle("* OK [UIDVALIDITY 2] x\r\n");
+}
+
+#[test]
+fn an_invalid_uidvalidity_during_idle_ends_the_session() {
+    uidvalidity_during_idle("* OK [UIDVALIDITY bogus] x\r\n");
+}
+
+fn uidvalidity_during_idle(reply: &'static str) {
+    let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![]);
+    peer.state().idle_noise = Some(reply);
+    let home = Home::new(&peer, "");
+    let server = home.spawn();
+    peer.wait_for("a reconnect", |s| s.logins == 2);
+    let log = server.stop();
+    assert!(
+        log.contains("mailbox: cannot wait for new mail: unexpected server response; reconnecting"),
+        "{log}"
+    );
+    let state = peer.state();
+    // No DONE: the next command logs in anew.
+    let idle = state.commands.iter().position(|c| c == "IDLE").unwrap();
+    assert_eq!(
+        state.commands[idle + 1],
+        "CAPABILITY",
+        "{:?}",
+        state.commands
+    );
 }
 
 fn uidvalidity_during_fetch(reply: &'static str) {
@@ -2168,6 +2274,60 @@ fn select_uidvalidity_with_backslash_after_code_name_ends_the_session() {
     reused_uid_after_select(
         Some(format!(
             "* OK [uidvalidity {VALIDITY}]\r\n* OK [UIDVALIDITY\\ {RECREATED_VALIDITY}]\r\n"
+        )),
+        true,
+    );
+}
+
+#[test]
+fn select_status_text_ending_like_a_literal_hides_no_new_uidvalidity() {
+    reused_uid_after_select(
+        Some(format!(
+            "* OK [UIDVALIDITY {VALIDITY}] valid\r\n* OK progress {{1}}\r\n\
+             * OK [UIDVALIDITY {RECREATED_VALIDITY}] recreated\r\n"
+        )),
+        true,
+    );
+}
+
+#[test]
+fn select_uidvalidity_text_ending_like_a_literal_hides_no_new_uidvalidity() {
+    reused_uid_after_select(
+        Some(format!(
+            "* OK [UIDVALIDITY {VALIDITY}] valid {{0}}\r\n\
+             * OK [UIDVALIDITY {RECREATED_VALIDITY}] recreated\r\n"
+        )),
+        true,
+    );
+}
+
+#[test]
+fn a_bare_line_feed_in_a_select_line_hides_no_new_uidvalidity() {
+    reused_uid_after_select(
+        Some(format!(
+            "* OK [UIDVALIDITY {VALIDITY}] valid\r\n\
+             * OK progress\n* OK [UIDVALIDITY {RECREATED_VALIDITY}] x\r\n"
+        )),
+        true,
+    );
+}
+
+#[test]
+fn a_bare_carriage_return_in_a_select_line_hides_no_new_uidvalidity() {
+    reused_uid_after_select(
+        Some(format!(
+            "* OK [UIDVALIDITY {VALIDITY}] valid\r\n\
+             * OK progress\r* OK [UIDVALIDITY {RECREATED_VALIDITY}] x\r\n"
+        )),
+        true,
+    );
+}
+
+#[test]
+fn select_uidvalidity_with_a_leading_zero_ends_the_session() {
+    reused_uid_after_select(
+        Some(format!(
+            "* OK [UIDVALIDITY {VALIDITY}] valid\r\n* OK [UIDVALIDITY 0{VALIDITY}] invalid\r\n"
         )),
         true,
     );

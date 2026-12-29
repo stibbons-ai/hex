@@ -266,7 +266,9 @@ impl<'a> ImapMailbox<'a> {
             in_literal: false,
         };
         let greeting = conn.response("connect", MAX_LITERAL, None, MAX_REPLY)?;
-        if !greeting.line.starts_with(b"* OK") {
+        if !greeting.line.starts_with(b"* OK")
+            || matches!(uid_validity(&greeting.line), Some(Err(())))
+        {
             return Err(connection("connect", ConnectionCause::Protocol));
         }
         let mut session = ImapSession {
@@ -377,7 +379,11 @@ fn uid_validity(line: &[u8]) -> Option<Result<UidValidity, ()>> {
         let end = value.iter().position(|&b| b == b']')?;
         let digits = &value[..end];
         let text = &value[end + 1..];
-        if !digits.iter().all(u8::is_ascii_digit) || (!text.is_empty() && !text.starts_with(b" ")) {
+        // An nz-number: no leading zero.
+        if digits.starts_with(b"0")
+            || !digits.iter().all(u8::is_ascii_digit)
+            || (!text.is_empty() && !text.starts_with(b" "))
+        {
             return None;
         }
         UidValidity::new(std::str::from_utf8(digits).ok()?.parse().ok()?)
@@ -548,7 +554,8 @@ impl Conn<'_> {
         }
     }
 
-    /// One line without its CRLF.
+    /// One line without its CRLF. A bare CR or LF, which no line may hold, could hide a
+    /// response from [`ImapSession::notice`], so it ends the connection.
     fn line(&mut self, during: &'static str) -> Result<Vec<u8>, MailError> {
         let mut searched = 0;
         loop {
@@ -556,6 +563,10 @@ impl Conn<'_> {
                 let end = searched + end;
                 let line = self.buf[..end].to_vec();
                 self.buf.drain(..end + 2);
+                if line.iter().any(|b| matches!(b, b'\r' | b'\n')) {
+                    self.broken = true;
+                    return Err(connection(during, ConnectionCause::Protocol));
+                }
                 return Ok(line);
             }
             if self.buf.len() > MAX_LINE {
@@ -580,12 +591,16 @@ impl Conn<'_> {
         room: u64,
     ) -> Result<Line, MailError> {
         let mut line = self.line(during)?;
+        let has_literals = carries_literals(&line);
         let mut literals = Vec::new();
         let mut held = RECORD + line.len() as u64;
         loop {
             if held > room {
                 self.broken = true;
                 return Err(connection(during, ConnectionCause::Protocol));
+            }
+            if !has_literals {
+                break;
             }
             let Ok(size) = literal_size(&line) else {
                 self.broken = true;
@@ -663,6 +678,22 @@ impl Line {
                     && *value == Value::Literal(self.literals.len() - 1)
             })
     }
+}
+
+/// Whether a response whose first line is `line` may announce literals: only untagged data.
+/// Status text may end in `{n}` too, which is no literal (RFC 3501 §9).
+fn carries_literals(line: &[u8]) -> bool {
+    let Some(rest) = line.strip_prefix(b"*") else {
+        return false;
+    };
+    let start = rest.iter().position(|b| !matches!(b, b' ' | b'\t'));
+    let word = &rest[start.unwrap_or(rest.len())..];
+    let end = word.iter().position(|b| !b.is_ascii_alphanumeric());
+    let word = &word[..end.unwrap_or(word.len())];
+    !word.is_empty()
+        && ![&b"OK"[..], b"NO", b"BAD", b"BYE", b"PREAUTH"]
+            .iter()
+            .any(|status| word.eq_ignore_ascii_case(status))
 }
 
 /// The size of a literal announced at the end of `line` (`{n}`), if any; `Err` for a size
@@ -1127,6 +1158,47 @@ mod tests {
     }
 
     #[test]
+    fn only_untagged_data_lines_carry_literals() {
+        for line in [
+            &b"* OK progress {1}"[..],
+            b"* NO progress {1}",
+            b"* BAD progress {1}",
+            b"* BYE progress {1}",
+            b"* PREAUTH progress {1}",
+            b"* ok progress {1}",
+            b"* PreAuth progress {1}",
+            b"*OK progress {1}",
+            b"* \t OK\tprogress {1}",
+            b"* OK[X] {1}",
+            b"* [X] {1}",
+            b"* {1}",
+            b"*",
+            b"h1 OK done {1}",
+            b"h1 FETCH {1}",
+            b"+ idling {1}",
+            b"",
+        ] {
+            assert!(
+                !carries_literals(line),
+                "{:?}",
+                String::from_utf8_lossy(line)
+            );
+        }
+        for line in [
+            &b"* 1 FETCH (BODY[] {1}"[..],
+            b"* LIST () \"/\" {1}",
+            b"* \t list () \"/\" {1}",
+            b"* OKAY {1}",
+        ] {
+            assert!(
+                carries_literals(line),
+                "{:?}",
+                String::from_utf8_lossy(line)
+            );
+        }
+    }
+
+    #[test]
     fn only_a_real_literal_is_a_literal_wherever_others_appear() {
         // A `{…}` atom that is no literal: BODY[] is still the only literal.
         let atom = joined(&[b"* 1 FETCH (UID 7 X {foo} BODY[] {5}", b")"]);
@@ -1547,6 +1619,7 @@ mod tests {
             (b"* OK [UIDVALIDITY]", Some(Err(()))),
             (b"* OK [UIDVALIDITY ]", Some(Err(()))),
             (b"* OK [UIDVALIDITY 0]", Some(Err(()))),
+            (b"* OK [UIDVALIDITY 05]", Some(Err(()))),
             (b"* OK [UIDVALIDITY 4294967296]", Some(Err(()))),
             (b"* OK [UIDVALIDITY +5]", Some(Err(()))),
             (b"* OK [UIDVALIDITY -5]", Some(Err(()))),
