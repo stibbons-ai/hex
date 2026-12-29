@@ -119,6 +119,8 @@ struct State {
     recreate_after_sizes: Option<(Message, String)>,
     /// `RFC822.SIZE` reports 1 byte for the email of this UID.
     underreport: Option<u32>,
+    /// Replaces the untagged FETCH lines in the size listing.
+    size_listing_reply: Option<&'static str>,
     /// Replies name `SEARCH`, `FETCH` and their items and UIDVALIDITY in lower case.
     lowercase: bool,
     /// The body fetch of each UID here sends these bytes instead of the email's.
@@ -424,18 +426,22 @@ impl Session {
                 ["UID", "FETCH", "1:*", "(UID", "RFC822.SIZE)"] if self.selected => {
                     let mut reply = String::new();
                     let mut state = self.lock();
-                    for (i, m) in state.inbox().iter().enumerate() {
-                        reply.push_str(&format!(
-                            "* {} FETCH (UID {} RFC822.SIZE {} FLAGS ({}))\r\n",
-                            i + 1,
-                            m.uid,
-                            if state.underreport == Some(m.uid) {
-                                1
-                            } else {
-                                m.raw.len()
-                            },
-                            m.flags.join(" ")
-                        ));
+                    if let Some(lines) = state.size_listing_reply {
+                        reply.push_str(lines);
+                    } else {
+                        for (i, m) in state.inbox().iter().enumerate() {
+                            reply.push_str(&format!(
+                                "* {} FETCH (UID {} RFC822.SIZE {} FLAGS ({}))\r\n",
+                                i + 1,
+                                m.uid,
+                                if state.underreport == Some(m.uid) {
+                                    1
+                                } else {
+                                    m.raw.len()
+                                },
+                                m.flags.join(" ")
+                            ));
+                        }
                     }
                     if state.lowercase {
                         reply.make_ascii_lowercase();
@@ -1808,6 +1814,63 @@ fn an_email_gone_before_its_fetch_is_skipped_while_the_next_is_accepted() {
     assert_eq!(intakes.len(), 1);
     assert_eq!(intakes[0].delivery.uid.get(), 2);
     assert!(store.failures(&source).unwrap().is_empty());
+}
+
+#[test]
+fn contradictory_size_listings_store_and_move_nothing() {
+    for reply in [
+        "* 1 FETCH (UID 1 UID 2 RFC822.SIZE 100001)\r\n",
+        "* 1 FETCH (UID 2 RFC822.SIZE 100001 UID 1)\r\n",
+        "* 1 FETCH (RFC822.SIZE 5 RFC822.SIZE 100001 UID 1)\r\n",
+    ] {
+        let raw = email("listed", 5);
+        let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(1, vec![], raw.clone())]);
+        peer.state().size_listing_reply = Some(reply);
+        let home = Home::new(&peer, "max_message_bytes = 100000\n");
+        let server = home.spawn();
+        peer.wait_for("a second login", |s| s.logins >= 2);
+        let log = server.stop();
+        assert!(
+            log.contains("cannot list INBOX: unexpected server response"),
+            "{reply:?}: {log}"
+        );
+        {
+            let state = peer.state();
+            assert_eq!(state.inbox(), [message(1, vec![], raw.clone())]);
+            assert!(
+                state
+                    .commands
+                    .iter()
+                    .all(|c| !c.contains("BODY.PEEK") && !c.contains("MOVE")),
+                "{reply:?}: {:?}",
+                state.commands
+            );
+        }
+        {
+            let (store, source) = home.store(&peer);
+            assert!(store.intakes(&source).unwrap().is_empty(), "{reply:?}");
+            assert!(store.failures(&source).unwrap().is_empty(), "{reply:?}");
+        }
+        peer.state().size_listing_reply = None;
+        let server = home.spawn();
+        peer.wait_for("the email after restart", |s| s.folder(ACCEPTED).len() == 1);
+        server.stop();
+        assert_eq!(peer.state().folder(ACCEPTED)[0].raw, raw);
+    }
+}
+
+#[test]
+fn contradictory_uids_in_a_body_fetch_refuse_nothing() {
+    for reply in [
+        &b"* 1 FETCH (UID 1 UID 2 BODY[] {5}\r\n"[..],
+        b"* 1 FETCH (UID 2 UID 1 BODY[] {5}\r\n",
+        b"* 1 FETCH (UID 1 UID 2 BODY[] {100001}\r\n",
+        b"* 1 FETCH (UID 1 BODY[] {5}\r\nother UID 2)\r\n",
+        b"* 1 FETCH (UID 2 BODY[] {5}\r\nother UID 1)\r\n",
+        b"* 1 FETCH (BODY[] {5}\r\nother UID 1 UID 2)\r\n",
+    ] {
+        refuses_nothing(reply.to_vec());
+    }
 }
 
 #[test]
