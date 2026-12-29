@@ -30,6 +30,9 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use tempfile::TempDir;
 
+#[path = "support/slack.rs"]
+mod slack;
+
 const SERVER: &str = env!("CARGO_BIN_EXE_hex-server");
 const USER: &str = "hex@example.test";
 const PASSWORD: &str = "SENTINEL-pass-31c7";
@@ -781,6 +784,98 @@ fn message(uid: u32, flags: Vec<&'static str>, raw: Vec<u8>) -> Message {
     Message { uid, flags, raw }
 }
 
+fn wait_for_log(path: &Path, done: impl Fn(&str) -> bool) {
+    let deadline = Instant::now() + BOUND;
+    loop {
+        let log = fs::read_to_string(path).unwrap();
+        if done(&log) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for log: {log}"
+        );
+        sleep(Duration::from_millis(10));
+    }
+}
+
+fn combined_service(fd_limit: Option<libc::rlim_t>) -> (Home, Running) {
+    // Drop the first Slack connection, then refuse all retries.
+    let slack = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = slack.local_addr().unwrap().port();
+    thread::spawn(move || drop(slack.accept().unwrap()));
+    let raw = b"Content-Type: application/pdf\r\n\r\n%PDF-combined";
+    let peer = Peer::start(
+        "IMAP4rev1 MOVE IDLE",
+        vec![message(1, vec![], raw.to_vec())],
+    );
+    let home = Home::new(
+        &peer,
+        &format!("poll_secs = 3600\n{}", slack::settings(port)),
+    );
+    let log_path = home.path("combined.log");
+    let mut command = home.command();
+    command
+        .envs(slack::TOKENS)
+        .stderr(fs::File::create(&log_path).unwrap());
+    if let Some(limit) = fd_limit {
+        // SAFETY: setrlimit is async-signal-safe between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                let limit = libc::rlimit {
+                    rlim_cur: limit,
+                    rlim_max: limit,
+                };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    let server = Running(Some(command.spawn().unwrap()));
+    peer.wait_for("mail accepted and watcher idling", |state| {
+        state.folder(ACCEPTED).len() == 1 && state.idling == 1
+    });
+    wait_for_log(&log_path, |log| {
+        log.contains("connection failed:") && log.contains("extracted 1 Document(s)")
+    });
+    (home, server)
+}
+
+#[test]
+fn combined_service_stops_on_sigterm() {
+    let (home, server) = combined_service(None);
+    assert!(home.status().starts_with("status running"));
+    server.stop();
+    assert!(!home.path("run/hex.sock").exists());
+    assert!(!home.path("run/hex.sock.bound").exists());
+}
+
+#[test]
+fn combined_service_stops_on_control_accept_failure() {
+    // Hold requests open until the service runs out of descriptors in accept().
+    let (home, mut server) = combined_service(Some(18));
+    assert!(home.status().starts_with("status running"));
+    let socket = home.path("run/hex.sock");
+    let mut clients = Vec::new();
+    for _ in 0..=hex_adapters::control::MAX_CONNECTIONS {
+        match std::os::unix::net::UnixStream::connect(&socket) {
+            Ok(client) => clients.push(client),
+            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => break,
+            Err(error) => panic!("cannot open control connection: {error}"),
+        }
+    }
+    let out = wait(server.0.take().unwrap());
+    let log = fs::read_to_string(home.path("combined.log")).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{log}");
+    let expected = io::Error::from_raw_os_error(libc::EMFILE);
+    assert!(log.contains(&format!("failed: {expected}")), "{log}");
+    assert!(!socket.exists());
+    assert!(!home.path("run/hex.sock.bound").exists());
+}
+
 #[test]
 fn read_and_unread_mail_is_accepted_moved_with_its_flags_and_new_mail_arrives_by_idle() {
     let unread = email("unread", 10);
@@ -910,26 +1005,12 @@ fn extraction_survives_restart_without_blocking_mail_and_wakes_on_new_acceptance
                 .unwrap(),
         ))
     };
-    let wait_for_log = |path: &std::path::Path, done: &dyn Fn(&str) -> bool| {
-        let deadline = Instant::now() + BOUND;
-        loop {
-            let log = fs::read_to_string(path).unwrap();
-            if done(&log) {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for extraction log: {log}"
-            );
-            sleep(Duration::from_millis(10));
-        }
-    };
     let first = spawn(&first_log_path);
     assert!(home.status().starts_with("status running"));
     peer.wait_for("all mail moved despite unavailable Document storage", |s| {
         s.folder(ACCEPTED).len() == 3 && s.idling == 1
     });
-    wait_for_log(&first_log_path, &|log| {
+    wait_for_log(&first_log_path, |log| {
         log.contains("cannot open Document store")
     });
     first.kill();
@@ -966,13 +1047,13 @@ fn extraction_survives_restart_without_blocking_mail_and_wakes_on_new_acceptance
     let restarted = spawn(&log_path);
     assert!(home.status().starts_with("status running"));
     let recovered = format!("Intake {} extracted 1 Document(s): {id}", before[2].id);
-    wait_for_log(&log_path, &|log| log.contains(&recovered));
+    wait_for_log(&log_path, |log| log.contains(&recovered));
     peer.wait_for("IDLE after restart", |s| s.idling == 1);
     peer.state().hold_moves = true;
     let fresh = peer.deliver(good.clone(), vec![]);
     peer.wait_for("the new delivery's held MOVE", |s| s.held_moves == [fresh]);
     // The acceptance wake must reach extraction without waiting for MOVE.
-    wait_for_log(&log_path, &|log| {
+    wait_for_log(&log_path, |log| {
         log.matches("extracted 1 Document(s):").count() == 2
     });
     assert_eq!(peer.state().inbox(), [message(fresh, vec![], good.clone())]);

@@ -5,6 +5,7 @@
 mod extraction;
 mod mail;
 
+use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
@@ -178,22 +179,27 @@ fn serve(
         .map_err(|e| diagnose!("hex-server: control socket {socket}: {e}"))?;
     let status = ReportStatus::start();
     diagnose!("hex-server: serving status on {socket}");
-    let served = thread::scope(|scope| {
+    let served = with_workers(&stop, &shutdown, |scope, wake_extraction| {
         if let Some(assistant) = assistant {
             let (queue, requests) = mpsc::sync_channel(QUEUE);
             let shutdown = &shutdown;
-            scope.spawn(move || assistant.receive(queue, shutdown));
-            scope.spawn(move || assistant.answer(requests, shutdown));
+            start_worker(scope, "Slack receiver", move || {
+                assistant.receive(queue, shutdown)
+            })?;
+            start_worker(scope, "Slack answerer", move || {
+                assistant.answer(requests, shutdown)
+            })?;
         }
-        let mut wake_extraction = None;
         if let Some((store, imap, settings, state)) = &mail {
             let (wake, woken) = mpsc::sync_channel(1);
             let stop = &stop;
-            scope.spawn(move || extraction::run(state, store, woken, stop, extraction::RETRY));
+            start_worker(scope, "Document extraction", move || {
+                extraction::run(state, store, woken, stop, extraction::RETRY);
+            })?;
             let acceptance_wake = wake.clone();
-            wake_extraction = Some(wake);
+            *wake_extraction = Some(wake);
             diagnose!("hex-server: accepting mail from INBOX");
-            scope.spawn(move || {
+            start_worker(scope, "mail watcher", move || {
                 let intake = extraction::WakeOnAcceptance {
                     store,
                     wake: acceptance_wake,
@@ -207,14 +213,14 @@ fn serve(
                     settings.max_bytes,
                 );
                 mail::watch(imap, &accept, stop);
-            });
+            })?;
         }
-        let served = match operations {
+        match operations {
             None => endpoint.serve(&status, None, None, &shutdown),
             Some(operations) => {
                 // One pending wake-up suffices: each pass reads every pending run.
                 let (wake, woken) = mpsc::sync_channel(1);
-                scope.spawn(move || {
+                start_worker(scope, "operations dispatcher", move || {
                     let dispatch = DispatchPending::new(
                         operations.ledger,
                         operations.perform,
@@ -227,24 +233,58 @@ fn serve(
                             break;
                         }
                     }
-                });
+                })?;
                 let waking = Waking {
                     operations: &operations,
                     wake,
                 };
                 endpoint.serve(&status, Some(&waking), Some(&waking), &shutdown)
             }
-        };
-        // Stop the workers even if serving the control socket failed.
+        }
+        .map_err(ServeError::Control)
+    });
+    drop(endpoint);
+    served.map_err(|error| match error {
+        ServeError::Worker(name, e) => diagnose!("hex-server: cannot start {name} worker: {e}"),
+        ServeError::Control(e) => diagnose!("hex-server: control socket {socket} failed: {e}"),
+    })
+}
+
+enum ServeError {
+    Worker(&'static str, io::Error),
+    Control(io::Error),
+}
+
+fn start_worker<'scope>(
+    scope: &'scope thread::Scope<'scope, '_>,
+    name: &'static str,
+    run: impl FnOnce() + Send + 'scope,
+) -> Result<(), ServeError> {
+    thread::Builder::new()
+        .spawn_scoped(scope, run)
+        .map(|_| ())
+        .map_err(|error| ServeError::Worker(name, error))
+}
+
+fn with_workers<'env>(
+    stop: &Stop,
+    shutdown: &ShutdownSignal,
+    start_and_serve: impl for<'scope> FnOnce(
+        &'scope thread::Scope<'scope, 'env>,
+        &mut Option<SyncSender<()>>,
+    ) -> Result<(), ServeError>,
+) -> Result<(), ServeError> {
+    thread::scope(|scope| {
+        let mut wake_extraction = None;
+        let served = start_and_serve(scope, &mut wake_extraction);
+        // Keep this inside the scope, before joining even a partially started service.
         stop.trigger();
         shutdown.raise();
         if let Some(wake) = wake_extraction {
             let _ = wake.try_send(());
         }
         served
-    });
-    drop(endpoint);
-    served.map_err(|e| diagnose!("hex-server: control socket {socket} failed: {e}"))
+    })
 }
 
 /// Logs every failure of a dispatch pass once.
@@ -350,6 +390,27 @@ mod tests {
     use hex_application::PendingRun;
 
     use super::*;
+
+    #[test]
+    fn failed_worker_start_signals_shutdown_before_joining() {
+        let (done, result) = mpsc::channel();
+        thread::spawn(move || {
+            let shutdown = ShutdownSignal::install().unwrap();
+            let stop = Stop::new();
+            let started = with_workers(&stop, &shutdown, |scope, _| {
+                scope.spawn(|| assert!(shutdown.wait(Duration::from_secs(60))));
+                Err(ServeError::Worker(
+                    "next",
+                    io::Error::from_raw_os_error(libc::EAGAIN),
+                ))
+            });
+            done.send(started).unwrap();
+        });
+        assert!(matches!(
+            result.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Err(ServeError::Worker("next", error)) if error.raw_os_error() == Some(libc::EAGAIN)
+        ));
+    }
 
     struct Unused;
 

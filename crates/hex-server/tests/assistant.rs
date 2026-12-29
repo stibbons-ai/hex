@@ -19,14 +19,11 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tungstenite::{Message, WebSocket};
 
+#[path = "support/slack.rs"]
+mod slack;
+use slack::{API_KEY, APP_TOKEN, BOT_TOKEN, DM, MODEL, TEAM, TOKENS, USER};
+
 const SERVER: &str = env!("CARGO_BIN_EXE_hex-server");
-const APP_TOKEN: &str = "xapp-SENTINEL-app-3c1f";
-const BOT_TOKEN: &str = "xoxb-SENTINEL-bot-77d0";
-const API_KEY: &str = "sk-ant-SENTINEL-key-91be";
-const TEAM: &str = "T0TEAM";
-const USER: &str = "U0DANIEL";
-const DM: &str = "D0MAIN";
-const MODEL: &str = "claude-verification";
 /// Marks every message the service must never read, store, log or answer.
 const CANARY: &str = "CANARY-5e2a";
 const FAILURE_REPLY: &str =
@@ -337,21 +334,9 @@ impl Home {
 
     fn configure(&self, http_port: u16, edit: impl Fn(String) -> String) -> PathBuf {
         let config = format!(
-            r#"socket = "{socket}"
-
-[slack]
-team = "{TEAM}"
-allowed_users = ["{USER}"]
-main_channel = "{DM}"
-api_base = "http://127.0.0.1:{http_port}/api"
-
-[model]
-provider = "anthropic"
-name = "{MODEL}"
-max_tokens = 256
-api_base = "http://127.0.0.1:{http_port}"
-"#,
-            socket = self.socket().display()
+            "socket = \"{}\"\n{}",
+            self.socket().display(),
+            slack::settings(http_port)
         );
         let path = self.dir.path().join("hex.toml");
         fs::write(&path, edit(config)).unwrap();
@@ -378,12 +363,6 @@ api_base = "http://127.0.0.1:{http_port}"
         fs::read_to_string(self.log()).unwrap()
     }
 }
-
-const TOKENS: [(&str, &str); 3] = [
-    ("HEX_SLACK_APP_TOKEN", APP_TOKEN),
-    ("HEX_SLACK_BOT_TOKEN", BOT_TOKEN),
-    ("HEX_ANTHROPIC_API_KEY", API_KEY),
-];
 
 /// A started service, killed and reaped if a failing test leaves it running.
 struct Service(Option<Child>);
