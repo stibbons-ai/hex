@@ -1,6 +1,6 @@
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::sync::mpsc::channel;
 use std::thread;
 use std::time::Duration;
@@ -152,9 +152,11 @@ fn purge_scrubs_database_and_journal_and_reclaims_all_pages_while_open() {
     let store = SqliteDocumentStore::open(dir.path()).unwrap();
     let path = dir.path().join(FILE);
     let journal = dir.path().join(format!("{FILE}-journal"));
-    let baseline = fs::metadata(&path).unwrap().len();
     let sentinel = b"sentinel for expired document bytes";
     let at = OccurredAt::from_unix_millis(0);
+    // Creating the schema leaves free pages; the first cleanup reclaims them.
+    assert_eq!(store.purge_through(at).unwrap(), 0);
+    let baseline = fs::metadata(&path).unwrap().len();
     store
         .put(
             document_id(0),
@@ -203,8 +205,9 @@ fn cleanup_reclaims_space_left_by_a_committed_purge_even_if_nothing_more_expires
     let dir = private_dir();
     let path = dir.path().join(FILE);
     let store = SqliteDocumentStore::open(dir.path()).unwrap();
-    let baseline = fs::metadata(&path).unwrap().len();
     let at = OccurredAt::from_unix_millis(12);
+    assert_eq!(store.purge_through(at).unwrap(), 0);
+    let baseline = fs::metadata(&path).unwrap().len();
     store
         .put(
             document_id(0),
@@ -230,12 +233,99 @@ fn cleanup_reclaims_space_left_by_a_committed_purge_even_if_nothing_more_expires
 }
 
 #[test]
-fn a_v1_document_survives_the_upgrade_and_can_expire_without_shrinking() {
+fn a_failed_vacuum_leaves_due_bytes_readable_and_retry_reports_the_purge() {
     let dir = private_dir();
     let path = dir.path().join(FILE);
+    let at = OccurredAt::from_unix_millis(12);
+    let old = document_id(0);
+    let freed = document_id(1);
+    let sentinel = b"private bytes from the due Document";
+    let document = Document {
+        kind: DocumentType::Pdf,
+        name: None,
+        bytes: sentinel.repeat(1024).into(),
+    };
+    let store = SqliteDocumentStore::open(dir.path()).unwrap();
+    store.put(old, &document, at).unwrap();
+    store
+        .put(
+            freed,
+            &Document {
+                bytes: vec![0xA5; 32 * 1024].into(),
+                ..document.clone()
+            },
+            at,
+        )
+        .unwrap();
+    drop(store);
+
     let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute(
+        "UPDATE documents SET bytes = NULL WHERE id = ?1",
+        [freed.to_bytes()],
+    )
+    .unwrap();
+    let size = u64::from(db.pragma_query_one::<u32>(None, "page_size").unwrap());
+    let pages = u64::from(db.pragma_query_one::<u32>(None, "page_count").unwrap());
+    drop(db);
+    // Damage an already-free page's pointer-map entry, not the due Document's overflow chain.
+    let offset = size + 5 * (pages - 3);
+    assert!(offset + 5 <= 2 * size);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let mut entry = [0; 5];
+    file.read_exact_at(&mut entry, offset).unwrap();
+    assert_eq!(entry[0], 2, "expected a free page");
+    file.write_all_at(&[0; 5], offset).unwrap();
+
+    let store = SqliteDocumentStore::open(dir.path()).unwrap();
+    let error = store.purge_through(at).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            LedgerError::Storage {
+                during: "reclaim expired Document space",
+                cause: StorageCause::Damaged,
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(store.get(old).unwrap().unwrap().document == document);
+    drop(store);
+
+    file.write_all_at(&entry, offset).unwrap();
+    let store = SqliteDocumentStore::open(dir.path()).unwrap();
+    assert_eq!(store.purge_through(at).unwrap(), 1);
+    assert!(matches!(store.get(old), Err(DocumentReadError::Expired(_))));
+    assert_scrubbed(dir.path(), sentinel);
+}
+
+fn assert_scrubbed(dir: &std::path::Path, sentinel: &[u8]) {
+    for name in [FILE, &format!("{FILE}-journal")] {
+        match fs::read(dir.join(name)) {
+            Ok(bytes) => assert!(
+                !bytes
+                    .windows(sentinel.len())
+                    .any(|window| window == sentinel),
+                "expired bytes remain in {name}"
+            ),
+            Err(error) if name != FILE && error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("read {name}: {error}"),
+        }
+    }
+}
+
+fn open_v1(dir: &std::path::Path) -> rusqlite::Connection {
+    let path = dir.join(FILE);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
     db.execute_batch(
         "PRAGMA auto_vacuum = NONE;
+         PRAGMA secure_delete = OFF;
+         PRAGMA page_size = 4096;
          CREATE TABLE documents (
              id BLOB PRIMARY KEY CHECK (length(id) = 16),
              mime TEXT NOT NULL CHECK (mime IN ('application/pdf', 'image/jpeg', 'image/png',
@@ -247,30 +337,90 @@ fn a_v1_document_survives_the_upgrade_and_can_expire_without_shrinking() {
          PRAGMA user_version = 1;",
     )
     .unwrap();
-    let id = document_id(0);
+    db
+}
+
+#[test]
+fn v1_documents_survive_the_upgrade_and_expiry_scrubs_stale_cells() {
+    let dir = private_dir();
+    let path = dir.path().join(FILE);
+    let db = open_v1(dir.path());
     let sentinel = b"legacy document bytes";
-    let bytes = sentinel.repeat(1024);
+    let rows = (0..256)
+        .map(|part| {
+            let id = document_id(part);
+            let name = format!("legacy-{part}.pdf");
+            let at = OccurredAt::from_unix_millis(u64::from(part));
+            let mut bytes = vec![0xA5; 512 + (part as usize * 97 % 1280)];
+            bytes[..sentinel.len()].copy_from_slice(sentinel);
+            (id, name, bytes, at)
+        })
+        .collect::<Vec<_>>();
+    for (id, name, bytes, at) in &rows {
+        db.execute(
+            "INSERT INTO documents VALUES (?1, 'application/pdf', ?2, ?3, ?4)",
+            (id.to_bytes(), name, bytes, at.unix_millis() as i64),
+        )
+        .unwrap();
+    }
+    drop(db);
+    let legacy = fs::read(&path).unwrap();
+    assert!(
+        legacy
+            .windows(sentinel.len())
+            .filter(|w| *w == sentinel)
+            .count()
+            > rows.len(),
+        "fixture did not leave stale cells"
+    );
+    let store = SqliteDocumentStore::open(dir.path()).unwrap();
+    for (id, name, bytes, at) in &rows {
+        let stored = store.get(*id).unwrap().unwrap();
+        assert_eq!(stored.document.kind, DocumentType::Pdf);
+        assert_eq!(stored.document.name.as_deref(), Some(name.as_str()));
+        assert_eq!(stored.document.bytes.as_ref(), bytes);
+        assert_eq!(stored.stored_at, *at);
+    }
+    let before = fs::metadata(&path).unwrap().len();
+    assert_eq!(
+        store
+            .purge_through(OccurredAt::from_unix_millis(255))
+            .unwrap(),
+        rows.len()
+    );
+    assert_eq!(fs::metadata(&path).unwrap().len(), before);
+    assert_scrubbed(dir.path(), sentinel);
+}
+
+#[test]
+fn a_constraint_violation_refuses_the_v1_upgrade_without_changing_the_file() {
+    let dir = private_dir();
+    let path = dir.path().join(FILE);
+    let db = open_v1(dir.path());
     db.execute(
-        "INSERT INTO documents VALUES (?1, 'application/pdf', 'legacy.pdf', ?2, 42)",
-        (id.to_bytes(), &bytes),
+        "INSERT INTO documents VALUES (?1, 'application/pdf', 'healthy', X'01', 42)",
+        [document_id(0).to_bytes()],
+    )
+    .unwrap();
+    db.execute_batch("PRAGMA ignore_check_constraints = ON;")
+        .unwrap();
+    db.execute(
+        "INSERT INTO documents VALUES (?1, 'private MIME', 'private name', X'02', 42)",
+        [document_id(1).to_bytes()],
     )
     .unwrap();
     drop(db);
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-    let store = SqliteDocumentStore::open(dir.path()).unwrap();
-    let stored = store.get(id).unwrap().unwrap();
-    assert_eq!(stored.document.kind, DocumentType::Pdf);
-    assert_eq!(stored.document.name.as_deref(), Some("legacy.pdf"));
-    assert_eq!(stored.document.bytes, bytes);
-    assert_eq!(stored.stored_at.unix_millis(), 42);
-    let before = fs::metadata(&path).unwrap().len();
-    assert_eq!(store.purge_through(stored.stored_at).unwrap(), 1);
-    let database = fs::read(path).unwrap();
-    assert_eq!(database.len() as u64, before);
+    let before = fs::read(&path).unwrap();
+    let error = SqliteDocumentStore::open(dir.path())
+        .err()
+        .expect("invalid v1 row was accepted");
+    assert_eq!(
+        error.to_string(),
+        "cannot upgrade the schema: refused by a schema rule"
+    );
     assert!(
-        !database
-            .windows(sentinel.len())
-            .any(|window| window == sentinel)
+        fs::read(path).unwrap() == before,
+        "failed upgrade changed the v1 file"
     );
 }
 
@@ -380,6 +530,24 @@ fn malformed_names_and_negative_times_are_corrupt_and_not_overwritten() {
             fs::read(&path).unwrap() == before,
             "replay changed corrupt Document"
         );
+
+        if field == "Document storage time" {
+            let due = document_id(1);
+            let store = SqliteDocumentStore::open(dir.path()).unwrap();
+            store.put(due, &document, time).unwrap();
+            assert_eq!(store.purge_through(time).unwrap(), 1);
+            assert!(matches!(store.get(due), Err(DocumentReadError::Expired(_))));
+            drop(store);
+            let db = rusqlite::Connection::open(path).unwrap();
+            let bytes: Vec<u8> = db
+                .query_row(
+                    "SELECT bytes FROM documents WHERE id = ?1",
+                    [id.to_bytes()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(bytes, document.bytes.as_ref());
+        }
     }
 }
 

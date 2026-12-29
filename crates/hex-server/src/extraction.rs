@@ -52,6 +52,8 @@ pub(crate) fn run(
                         }
                     }
                     Err(error) => {
+                        // The clock may return to the last successful day before the retry.
+                        last_cleanup_day = None;
                         diagnose!("hex-server: cannot clean up expired Documents: {error}")
                     }
                 }
@@ -547,10 +549,52 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_runs_on_a_later_utc_day_without_reopening_the_store() {
+    fn cleanup_runs_on_a_utc_midnight_crossing_of_one_millisecond() {
         let dir = state();
         let stop = Stop::new();
         let day = Duration::from_secs(86_400);
+        let clock = MovingClock(Cell::new(172_799_999));
+        let id = DocumentId::derive(IntakeId::generate(), PartPosition::new(0));
+        let at = OccurredAt::from_unix_millis(86_400_000);
+        let store = SqliteDocumentStore::open(dir.path()).unwrap();
+        store
+            .put(
+                id,
+                &hex_application::Document {
+                    kind: hex_domain::DocumentType::Pdf,
+                    name: None,
+                    bytes: PDF.into(),
+                },
+                at,
+            )
+            .unwrap();
+        drop(store);
+
+        let (wake, woken) = sync_channel(1);
+        let work = Work {
+            last: || {
+                if clock.0.replace(172_800_000) == 172_799_999 {
+                    wake.try_send(()).unwrap();
+                } else {
+                    stop.trigger();
+                }
+                Err(LedgerError::InUse)
+            },
+            scan: |_| unreachable!(),
+            load: |_| unreachable!(),
+            finish: |_, _| unreachable!(),
+        };
+        run(dir.path(), &work, woken, &stop, BOUND, &clock, day);
+
+        let store = SqliteDocumentStore::open(dir.path()).unwrap();
+        assert!(matches!(store.get(id),
+            Err(hex_application::DocumentReadError::Expired(e)) if e.document == id && e.stored_at == at));
+    }
+
+    #[test]
+    fn a_successful_cleanup_is_not_repeated_on_the_same_utc_day() {
+        let dir = state();
+        let stop = Stop::new();
         let clock = MovingClock(Cell::new(172_800_000));
         let id = DocumentId::derive(IntakeId::generate(), PartPosition::new(0));
         let at = OccurredAt::from_unix_millis(86_400_001);
@@ -571,34 +615,50 @@ mod tests {
         let (wake, woken) = sync_channel(1);
         let work = Work {
             last: || {
-                if clock.0.replace(259_200_000) == 172_800_000 {
+                if clock.0.replace(172_800_001) == 172_800_000 {
                     wake.try_send(()).unwrap();
                 } else {
                     stop.trigger();
                 }
-                Err(LedgerError::InUse)
+                Ok(0)
             },
             scan: |_| unreachable!(),
             load: |_| unreachable!(),
             finish: |_, _| unreachable!(),
         };
-        run(dir.path(), &work, woken, &stop, BOUND, &clock, day);
+        run(
+            dir.path(),
+            &work,
+            woken,
+            &stop,
+            BOUND,
+            &clock,
+            Duration::from_secs(86_400),
+        );
 
         let store = SqliteDocumentStore::open(dir.path()).unwrap();
-        assert!(matches!(store.get(id),
-            Err(hex_application::DocumentReadError::Expired(e)) if e.document == id && e.stored_at == at));
+        assert_eq!(store.get(id).unwrap().unwrap().document.bytes, PDF);
     }
 
     #[test]
     fn failed_cleanup_does_not_stop_extraction_and_retries_the_same_day() {
+        assert_cleanup_retried(false);
+    }
+
+    #[test]
+    fn failed_cleanup_retries_after_the_clock_returns_to_the_last_successful_day() {
+        assert_cleanup_retried(true);
+    }
+
+    fn assert_cleanup_retried(rewind: bool) {
         let dir = state();
         let stop = Stop::new();
-        let clock = MovingClock(Cell::new(172_800_000));
+        let clock = MovingClock(Cell::new(if rewind { 172_800_000 } else { 172_800_001 }));
         let pending = IntakeId::generate();
         let attempt = RunId::generate();
         let fresh = DocumentId::derive(pending, PartPosition::new(0));
         let expired = DocumentId::derive(IntakeId::generate(), PartPosition::new(0));
-        let at = OccurredAt::from_unix_millis(12);
+        let at = OccurredAt::from_unix_millis(86_400_001);
         let store = SqliteDocumentStore::open(dir.path()).unwrap();
         store
             .put(
@@ -624,14 +684,23 @@ mod tests {
         drop(db);
 
         let (wake, woken) = sync_channel(1);
+        let pass = Cell::new(0);
+        let extraction_pass = if rewind { 2 } else { 1 };
         let extracted = Cell::new(false);
         let work = Work {
             last: || {
-                if extracted.get() {
-                    stop.trigger();
-                    Ok(0)
-                } else {
-                    Ok(1)
+                pass.set(pass.get() + 1);
+                match pass.get() {
+                    1 if rewind => {
+                        clock.0.set(259_200_000);
+                        wake.try_send(()).unwrap();
+                        Ok(0)
+                    }
+                    n if n == extraction_pass => Ok(1),
+                    _ => {
+                        stop.trigger();
+                        Ok(0)
+                    }
                 }
             },
             scan: |after| Ok((after == 0).then_some((1, Ok(pending)))),
@@ -639,6 +708,9 @@ mod tests {
             finish: |id, run| {
                 assert_eq!((id, run), (pending, attempt));
                 extracted.set(true);
+                if rewind {
+                    clock.0.set(172_800_001);
+                }
                 wake.try_send(()).unwrap();
             },
         };
@@ -653,6 +725,7 @@ mod tests {
         );
 
         let store = SqliteDocumentStore::open(dir.path()).unwrap();
+        assert!(extracted.get(), "extraction did not finish in its pass");
         assert!(
             matches!(store.get(expired), Err(hex_application::DocumentReadError::Expired(e)) if e.stored_at == at)
         );

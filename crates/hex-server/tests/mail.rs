@@ -1234,6 +1234,87 @@ fn startup_expires_queued_and_failed_documents_without_refetching_mail() {
 }
 
 #[test]
+fn a_failed_cleanup_is_logged_safely_and_does_not_stop_extraction() {
+    const NAME: &str = "private-cleanup-name.pdf";
+    const PDF: &[u8] = b"%PDF-1.7 private-cleanup-content";
+    let raw = [b"Content-Type: application/pdf\r\n\r\n".as_slice(), PDF].concat();
+    let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(1, vec![], raw.clone())]);
+    let home = Home::new(&peer, "");
+    let state_dir = home.path("state");
+    let (intakes, source) = home.store(&peer);
+    let queued = IntakeId::generate();
+    let accepted = IntakeAccepted {
+        id: EventId::generate(),
+        intake: queued,
+        run: RunId::generate(),
+        delivery: MailDelivery {
+            validity: UidValidity::new(VALIDITY).unwrap(),
+            uid: Uid::new(1).unwrap(),
+        },
+        category: Category::Er,
+        at: SystemClock.now(),
+    };
+    intakes.accept(&source, &accepted, &raw).unwrap();
+    drop(intakes);
+    let due = DocumentId::derive(IntakeId::generate(), PartPosition::new(0));
+    let document = Document {
+        kind: DocumentType::Pdf,
+        name: Some(NAME.into()),
+        bytes: PDF.into(),
+    };
+    let documents = SqliteDocumentStore::open(&state_dir).unwrap();
+    documents
+        .put(due, &document, OccurredAt::from_unix_millis(1))
+        .unwrap();
+    drop(documents);
+    rusqlite::Connection::open(state_dir.join(documents::FILE))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_cleanup BEFORE UPDATE ON documents
+             BEGIN SELECT RAISE(ABORT, 'private-trigger-text'); END;",
+        )
+        .unwrap();
+
+    let log_path = home.path("cleanup.log");
+    let server = Running(Some(
+        home.command()
+            .stderr(fs::File::create(&log_path).unwrap())
+            .spawn()
+            .unwrap(),
+    ));
+    let extracted = format!("Intake {queued} extracted 1 Document(s)");
+    wait_for_log(&log_path, |log| log.contains(&extracted));
+    server.stop();
+    let log = fs::read_to_string(log_path).unwrap();
+    eprint!("{log}");
+    assert!(
+        log.contains("cannot clean up expired Documents: cannot expire Document bytes"),
+        "{log}"
+    );
+    let real_state = fs::canonicalize(&state_dir).unwrap();
+    for private in [
+        "private-trigger-text",
+        NAME,
+        "private-cleanup-content",
+        documents::FILE,
+        state_dir.to_str().unwrap(),
+        real_state.to_str().unwrap(),
+    ] {
+        assert!(!log.contains(private), "cleanup leaked private data: {log}");
+    }
+    let documents = SqliteDocumentStore::open(&state_dir).unwrap();
+    assert!(documents.get(due).unwrap().unwrap().document == document);
+    let (intakes, source) = home.store(&peer);
+    assert!(
+        intakes
+            .intakes(&source)
+            .unwrap()
+            .iter()
+            .any(|row| row.id == queued && row.state == IntakeState::Extracted)
+    );
+}
+
+#[test]
 fn without_idle_new_mail_is_found_by_polling() {
     let peer = Peer::start("IMAP4rev1 MOVE", vec![]);
     let home = Home::new(&peer, "poll_secs = 1\n");

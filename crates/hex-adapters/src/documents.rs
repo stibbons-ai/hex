@@ -28,8 +28,21 @@ CREATE TABLE documents (
 PRAGMA user_version = 1;
 ";
 
+// v1 left stale copies of bytes inside live pages, which `secure_delete` scrubs only when the
+// whole page is freed. `SELECT *` would let SQLite copy the table raw, skipping the CHECKs.
 const UPGRADE_V1: &str = "
-ALTER TABLE documents ALTER COLUMN bytes DROP NOT NULL;
+PRAGMA secure_delete = ON;
+CREATE TABLE documents_v2 (
+    id BLOB PRIMARY KEY CHECK (length(id) = 16),
+    mime TEXT NOT NULL CHECK (mime IN ('application/pdf', 'image/jpeg', 'image/png',
+        'image/gif', 'image/webp', 'image/heic', 'image/heif', 'image/tiff', 'image/bmp')),
+    name TEXT,
+    bytes BLOB, -- NULL once expired
+    stored_at INTEGER NOT NULL CHECK (stored_at >= 0)
+) STRICT;
+INSERT INTO documents_v2 SELECT id, mime, name, bytes, stored_at FROM documents;
+DROP TABLE documents;
+ALTER TABLE documents_v2 RENAME TO documents;
 PRAGMA user_version = 2;
 ";
 
@@ -137,18 +150,24 @@ impl DocumentStore for SqliteDocumentStore {
     }
 
     fn purge_through(&self, cutoff: OccurredAt) -> Result<usize, LedgerError> {
-        let purged = self
+        let during = "expire Document bytes";
+        // One transaction: a failed vacuum must not lose the count of purged Documents.
+        let tx = self
             .connection
+            .unchecked_transaction()
+            .map_err(storage(during))?;
+        let purged = tx
             .execute(
-                "UPDATE documents SET bytes = NULL WHERE stored_at <= ?1 AND bytes IS NOT NULL",
+                "UPDATE documents SET bytes = NULL
+                 WHERE stored_at BETWEEN 0 AND ?1 AND bytes IS NOT NULL",
                 [millis(cutoff)?],
             )
-            .map_err(storage("expire Document bytes"))?;
+            .map_err(storage(during))?;
 
         // SQLite returns a row per reclaimed page; execute_batch steps only once.
-        self.connection
-            .pragma_query(None, "incremental_vacuum", |_| Ok(()))
+        tx.pragma_query(None, "incremental_vacuum", |_| Ok(()))
             .map_err(storage("reclaim expired Document space"))?;
+        tx.commit().map_err(storage(during))?;
         Ok(purged)
     }
 }
