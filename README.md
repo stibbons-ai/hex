@@ -3,9 +3,9 @@
 Daniel's personal agentic assistant (see [GLOSSARY.md](GLOSSARY.md) and [docs/adr](docs/adr)).
 What runs today is [hex-sync](crates/hex-sync/README.md): it moves filed Documents from the
 Outbox into the Archive, one way and additively. The V1 service ([#76](https://github.com/stibbons-ai/hex/issues/76))
-answers local status queries ([Run the service](#run-the-service)) and, with a mailbox
-configured, durably accepts mail from its INBOX ([Accept mail](#accept-mail)); nothing processes
-accepted mail yet.
+answers local status queries ([Run the service](#run-the-service)). When configured, it
+durably accepts mail from INBOX ([Accept mail](#accept-mail)) and answers Daniel's Slack
+direct messages with a language model ([Slack assistant](#slack-assistant)).
 
 ## What it does
 
@@ -22,7 +22,8 @@ lowest free `invoice (n).pdf`). Nothing in the Archive is ever deleted or overwr
 - A file is eligible once it was last modified at least `min_age_secs` ago (default 60
   seconds). `*.partial` files and symlinks are skipped.
 
-Processing accepted mail (Documents, Filing, Forwarding), Slack and failure reports are planned in
+Processing accepted mail (Documents, Filing, Forwarding), Conversation history, tools and
+Failure reports are planned in
 [#76](https://github.com/stibbons-ai/hex/issues/76) and not available. Local recovery commands
 are exercised in the verification service; the shipped server has no operations to recover, and
 they do not cover accepted mail.
@@ -72,7 +73,9 @@ gracefully: it stops accepting, waits for in-flight connections and removes its 
 
 - The service validates settings before listening; the file must be no larger than 64 KiB.
   Diagnostics may name a setting or a TOML line number but do not print values or unknown
-  setting names. Without a `[mailbox]` table, `socket` is the only setting needed.
+  setting names. `socket` is the only setting needed for status. Mail intake and the Slack
+  assistant are independently optional; `[mailbox]` requires `state`, and `[slack]` and
+  `[model]` must go together.
 - Only the account running the service can query it: the socket's directory must be a real
   directory owned by that account with no group or other access, the socket is created mode
   0600, and the service rejects connections from any other account. This keeps out other
@@ -117,6 +120,85 @@ a refusal's Run ID.
 
 Exit codes: `0` stopped by signal (`hex-server`) or success (`hex-cli`), `1` failure or refusal,
 `2` usage.
+
+### Slack assistant
+
+With `[slack]` and `[model]` set, the service handles direct messages from one allowed Slack
+user and attempts one final, non-streamed reply in the originating thread. It connects out to
+Slack over Socket Mode, so nothing listens on the network. There is no Conversation history,
+tool use, message retry or deduplication yet ([#97](https://github.com/stibbons-ai/hex/issues/97),
+[#98](https://github.com/stibbons-ai/hex/issues/98)).
+
+1. Create a Slack app in the one workspace hex serves ([Using Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode)),
+   from this manifest:
+
+   ```yaml
+   display_information:
+     name: hex
+   features:
+     bot_user:
+       display_name: hex
+     app_home:
+       messages_tab_enabled: true
+       messages_tab_read_only_enabled: false
+   oauth_config:
+     scopes:
+       bot: [chat:write, im:history]
+   settings:
+     event_subscriptions:
+       bot_events: [message.im]
+     socket_mode_enabled: true
+   ```
+
+2. Install it to the workspace (this gives the bot token, `xoxb-…`) and create an app-level
+   token with the `connections:write` scope (`xapp-…`). Send the app one direct message to
+   find its DM's ID (`D…`).
+3. Fill in `[slack]` and `[model]` from [config/hex.example.toml](config/hex.example.toml). Set
+   `[model] name` to an active model ID available to your API key (see Anthropic's
+   [model deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations));
+   a retired ID is rejected by the API and every message gets an apology instead of an answer.
+   Models that think before answering, such as `claude-sonnet-5-6`, spend the same
+   `max_tokens` budget on thinking and answer text; a budget used up before the answer ends
+   gets the apology. The example sets the maximum, 4096; omitted, it defaults to 1024. Even
+   4096 may not be enough for every message.
+   Start the service with its credentials in the environment, never in the settings file:
+
+   ```sh
+   export HEX_SLACK_APP_TOKEN=xapp-…  HEX_SLACK_BOT_TOKEN=xoxb-…  HEX_ANTHROPIC_API_KEY=sk-ant-…
+   cargo run --locked -p hex-server -- --config config/hex.toml
+   ```
+
+- Fail closed: missing or malformed settings or credentials stop the service at startup.
+  Startup checks credential format, not whether the provider accepts the credentials.
+  `allowed_users` must list exactly one user, and `main_channel` must be a direct message.
+- Slack envelopes with a readable ID are acknowledged before event handling. Only a plain
+  message from that user, in the `main_channel` DM in the configured workspace, can reach
+  the model. Other events (other users, channels, bots, edits and other workspaces) are neither
+  queued nor sent to the model. Denials log the reason, not the content. The model gets `&`,
+  `<` and `>` as typed (Slack's `&amp;`, `&lt;` and `&gt;` decoded); mentions and links stay in
+  Slack's `<…>` form. Text over 40,000 bytes after decoding is also dropped without a reply,
+  even if it fits Slack's character limit.
+- Answers are posted with `&`, `<` and `>` escaped, so Slack shows them literally and an
+  answer cannot use `<…>` markup to mention anyone or broadcast (`<!here>`). Escaping
+  lengthens text; an answer that then exceeds Slack's 40,000-character limit (counted as
+  UTF-16 code units, so an emoji counts two) is cut at a whole character and ends with
+  "[Answer truncated: too long for Slack.]", still in one message.
+- The log never holds message text, answers, tokens, the Socket Mode URL or provider error
+  bodies.
+- While answering, the service asks Slack to show "is thinking…" in the thread
+  (`assistant.threads.setStatus`), at most 3 seconds. Refusal or timeout does not stop the
+  model call or reply attempt. If the model fails, hex attempts to post a fixed apology instead.
+- One model call per message, at most 120 seconds, `max_tokens` output (default 1024); a cut-off
+  answer counts as a failure. Requests are answered one at a time; at most 16 wait, and further
+  ones are dropped (logged). Slack Web API calls are bounded to 10 seconds, and opening a Socket
+  Mode connection (name lookup, TLS and handshake together) too; a silent connection is pinged
+  after 30 seconds and replaced after 60, reconnecting with backoff up to 30 seconds.
+- Messages that arrive while the service is down, and requests still waiting at shutdown,
+  are not answered. A request already being answered can take about 133 seconds to finish
+  (typing, model and post timeouts); a process supervisor may stop it sooner. A reply whose
+  post timed out may still have been posted.
+- Calls use the system's trusted root certificates, no proxy and no redirects. `api_base`
+  overrides exist for local verification peers and accept plain `http` only to loopback.
 
 ### Accept mail
 
@@ -224,6 +306,11 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
   ```
 
   `cargo test --workspace` builds both binaries for the service walkthrough (`crates/hex-server/tests/walkthrough.rs`).
+  It also runs the assistant walkthrough (`crates/hex-server/tests/assistant.rs`): the service
+  against loopback peers playing Socket Mode, the Slack Web API and the model provider. Denied events
+  have no effect and leak nothing, each allowed message gets one answer in its thread, also with
+  a refused or stalled typing indication and a failing model, and the service reconnects when
+  Slack asks.
   It also runs the kill-and-recover walkthrough (`crates/hex-server/tests/recovery.rs`): its test
   binary runs itself as a verification-only service, composed by `hex_server::run` with the SQLite
   operation ledger, and as a verification-only CLI that sends every start over the control socket.

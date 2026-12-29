@@ -3,6 +3,7 @@
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant};
 
 /// Write end of the installed pipe, or -1. The handler may only use async-signal-safe calls.
 static WAKE: AtomicI32 = AtomicI32::new(-1);
@@ -19,7 +20,7 @@ extern "C" fn on_signal(_: libc::c_int) {
 /// Becomes readable once SIGINT or SIGTERM arrives. Install once, before serving.
 pub struct ShutdownSignal {
     read: OwnedFd,
-    _write: OwnedFd,
+    write: OwnedFd,
 }
 
 impl ShutdownSignal {
@@ -54,14 +55,41 @@ impl ShutdownSignal {
                 return Err(io::Error::last_os_error());
             }
         }
-        Ok(Self {
-            read,
-            _write: write,
-        })
+        Ok(Self { read, write })
     }
 
     pub(crate) fn fd(&self) -> RawFd {
         self.read.as_raw_fd()
+    }
+
+    /// Signals shutdown from within the process, as SIGTERM would.
+    pub fn raise(&self) {
+        // A full pipe already holds a pending wake-up, so a failed write loses nothing.
+        // SAFETY: `write` is the open, non-blocking write end.
+        unsafe { libc::write(self.write.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
+    }
+
+    /// Waits up to `timeout` for the signal; `true` once it has arrived. Never consumes it,
+    /// so every waiter sees it.
+    pub fn wait(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut fd = libc::pollfd {
+            fd: self.fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let millis = libc::c_int::try_from(left.as_millis()).unwrap_or(libc::c_int::MAX);
+            // SAFETY: `fd` is one valid pollfd entry.
+            // A negative result is EINTR; other poll failures cannot occur for one valid fd.
+            if unsafe { libc::poll(&mut fd, 1, millis) } > 0 {
+                return true;
+            }
+            if deadline <= Instant::now() {
+                return false;
+            }
+        }
     }
 }
 

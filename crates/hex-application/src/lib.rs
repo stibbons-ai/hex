@@ -2,9 +2,14 @@
 
 use std::time::Instant;
 
+mod assistant;
 mod mail;
 mod operations;
 
+pub use assistant::{
+    AnswerChat, Answered, ChannelError, ChatChannel, ChatRequest, FAILURE_REPLY, LanguageModel,
+    ModelError,
+};
 pub use hex_domain::ServiceStatus;
 pub use mail::{
     AcceptFailed, AcceptMail, ConnectionCause, InboxSession, IntakeStore, Listed, MailError,

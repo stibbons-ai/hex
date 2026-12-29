@@ -2,10 +2,14 @@
 
 use std::time::Duration;
 
+mod chat;
 mod id;
 mod mail;
 mod operation;
 
+pub use chat::{
+    ChatId, Conversation, InvalidChatRef, InvalidMessageText, MAX_TEXT, MessageText, MessageTs,
+};
 pub use id::{EventId, IdError, IntakeId, OperationId, PREFIXES, RunId};
 pub use mail::{
     AcceptanceFailed, Category, IntakeAccepted, MailDelivery, MailSource, Placement, Refusal, Uid,

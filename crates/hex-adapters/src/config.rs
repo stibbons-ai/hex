@@ -1,7 +1,8 @@
 //! The service's TOML settings file, validated before anything is served.
 //!
 //! Errors name the setting and, for syntax errors, the line, never the file's content: a
-//! settings file may hold values that must not reach logs.
+//! settings file may hold values that must not reach logs. Credentials never belong here;
+//! the service reads them from its environment.
 
 use std::fmt;
 use std::fs::File;
@@ -12,19 +13,38 @@ use std::time::Duration;
 use hex_domain::Category;
 use rustls::pki_types::ServerName;
 
+use crate::anthropic::{MAX_OUTPUT_TOKENS, ModelName, ModelSettings};
 use crate::control::{ControlSocket, SocketPathError};
+use crate::http::Url;
+use crate::slack::{SlackSettings, slack_id};
 
 /// Largest settings file accepted, in bytes.
 const MAX_LEN: u64 = 64 * 1024;
+
+/// Default Slack Web API base.
+const SLACK_API: &str = "https://slack.com/api";
+/// Default Anthropic API base.
+const ANTHROPIC_API: &str = "https://api.anthropic.com";
+/// Default output limit of one answer, in tokens.
+const DEFAULT_MAX_TOKENS: u32 = 1024;
 
 /// Validated service settings.
 #[derive(Debug)]
 pub struct Settings {
     pub socket: ControlSocket,
+    /// The Slack assistant; `None` when neither `[slack]` nor `[model]` is set.
+    pub assistant: Option<AssistantSettings>,
     /// The private state directory; required with a mailbox.
     pub state: Option<PathBuf>,
-    /// The mailbox whose INBOX hex accepts mail from; without one, hex only serves status.
+    /// The mailbox whose INBOX hex accepts mail from, if configured.
     pub mailbox: Option<MailboxSettings>,
+}
+
+/// The assistant: always both its channel and its model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssistantSettings {
+    pub slack: SlackSettings,
+    pub model: ModelSettings,
 }
 
 /// The `[mailbox]` table: an IMAP account reached over implicit TLS.
@@ -53,21 +73,22 @@ pub struct MailboxSettings {
 }
 
 /// Why the settings were rejected.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
     Read(io::ErrorKind),
     TooLarge,
     Syntax {
         line: usize,
     },
-    UnknownSetting,
+    /// A key the named table does not define.
+    UnknownSetting(&'static str),
     Missing(&'static str),
     NotAString(&'static str),
     Socket(SocketPathError),
-    /// The setting has the right type but breaks `rule`.
+    /// The setting's value is unusable, for the fixed reason given.
     Invalid {
         setting: &'static str,
-        rule: &'static str,
+        reason: &'static str,
     },
 }
 
@@ -78,13 +99,14 @@ impl fmt::Display for ConfigError {
             Self::Read(kind) => write!(f, "cannot read: {kind}"),
             Self::TooLarge => write!(f, "larger than {MAX_LEN} bytes"),
             Self::Syntax { line } => write!(f, "invalid TOML at line {line}"),
-            Self::UnknownSetting => f.write_str(
-                "unknown setting; see config/hex.example.toml for the settings that exist",
+            Self::UnknownSetting(table) => write!(
+                f,
+                "unknown setting in {table}; see config/hex.example.toml for every setting"
             ),
             Self::Missing(name) => write!(f, "missing setting `{name}`"),
             Self::NotAString(name) => write!(f, "setting `{name}` must be a string"),
             Self::Socket(e) => write!(f, "setting `socket`: {e}"),
-            Self::Invalid { setting, rule } => write!(f, "setting `{setting}` {rule}"),
+            Self::Invalid { setting, reason } => write!(f, "setting `{setting}` {reason}"),
         }
     }
 }
@@ -119,45 +141,157 @@ pub fn parse(text: &str) -> Result<Settings, ConfigError> {
             line: text[..start.min(text.len())].matches('\n').count() + 1,
         }
     })?;
-    let socket = string(&mut table, "socket")?.ok_or(ConfigError::Missing("socket"))?;
+    let socket = required(&mut table, "socket")?;
+    let slack = subtable(&mut table, "slack")?;
+    let model = subtable(&mut table, "model")?;
     let state = string(&mut table, "state")?
         .map(|state| absolute(state, "state"))
         .transpose()?;
-    let mailbox = match table.remove("mailbox") {
+    let mailbox = match subtable(&mut table, "mailbox")? {
         None => None,
-        Some(toml::Value::Table(mut mailbox)) => {
+        Some(mut mailbox) => {
             let parsed = parse_mailbox(&mut mailbox)?;
             if !mailbox.is_empty() {
-                return Err(ConfigError::UnknownSetting);
+                return Err(ConfigError::UnknownSetting("[mailbox]"));
             }
             Some(parsed)
         }
-        Some(_) => {
-            return Err(ConfigError::Invalid {
-                setting: "mailbox",
-                rule: "must be a table",
-            });
-        }
     };
     if !table.is_empty() {
-        return Err(ConfigError::UnknownSetting);
+        return Err(ConfigError::UnknownSetting("the top level"));
     }
     if mailbox.is_some() && state.is_none() {
         return Err(ConfigError::Missing("state"));
     }
+    let socket = ControlSocket::parse(&socket).map_err(ConfigError::Socket)?;
+    let assistant = match (slack, model) {
+        (None, None) => None,
+        (Some(_), None) => return Err(ConfigError::Missing("model")),
+        (None, Some(_)) => return Err(ConfigError::Missing("slack")),
+        (Some(slack), Some(model)) => Some(AssistantSettings {
+            slack: parse_slack(slack)?,
+            model: parse_model(model)?,
+        }),
+    };
     Ok(Settings {
-        socket: ControlSocket::parse(&socket).map_err(ConfigError::Socket)?,
+        socket,
+        assistant,
         state,
         mailbox,
     })
 }
 
-fn string(table: &mut toml::Table, name: &'static str) -> Result<Option<String>, ConfigError> {
-    match table.remove(name) {
-        Some(toml::Value::String(value)) => Ok(Some(value)),
-        Some(_) => Err(ConfigError::NotAString(name)),
-        None => Ok(None),
+fn parse_slack(mut table: toml::Table) -> Result<SlackSettings, ConfigError> {
+    let id = |table: &mut toml::Table, setting, prefixes, reason| {
+        slack_id(&required(table, setting)?, prefixes)
+            .ok_or(ConfigError::Invalid { setting, reason })
+    };
+    let team = id(
+        &mut table,
+        "slack.team",
+        "T",
+        "must be the Slack ID of a workspace (T…)",
+    )?;
+    let main_channel = id(
+        &mut table,
+        "slack.main_channel",
+        "D",
+        "must be the Slack ID of a direct message (D…)",
+    )?;
+    const USERS: &str = "slack.allowed_users";
+    let one_user = ConfigError::Invalid {
+        setting: USERS,
+        reason: "must list exactly one Slack user ID (U… or W…)",
+    };
+    let allowed_user = match table.remove("allowed_users") {
+        None => return Err(ConfigError::Missing(USERS)),
+        Some(toml::Value::Array(users)) => match users.as_slice() {
+            [toml::Value::String(user)] => slack_id(user, "UW").ok_or(one_user)?,
+            _ => return Err(one_user),
+        },
+        Some(_) => return Err(one_user),
+    };
+    let api = url(&mut table, "slack.api_base", SLACK_API)?;
+    if !table.is_empty() {
+        return Err(ConfigError::UnknownSetting("[slack]"));
     }
+    Ok(SlackSettings {
+        team,
+        allowed_user,
+        main_channel,
+        api,
+    })
+}
+
+fn parse_model(mut table: toml::Table) -> Result<ModelSettings, ConfigError> {
+    if required(&mut table, "model.provider")? != "anthropic" {
+        return Err(ConfigError::Invalid {
+            setting: "model.provider",
+            reason: "must be \"anthropic\", the only supported provider",
+        });
+    }
+    let name =
+        ModelName::parse(&required(&mut table, "model.name")?).ok_or(ConfigError::Invalid {
+            setting: "model.name",
+            reason: "must be a model id: 1 to 128 of letters, digits, `.`, `-`, `_`, `:`, `@`",
+        })?;
+    let max_tokens = match table.remove("max_tokens") {
+        None => DEFAULT_MAX_TOKENS,
+        Some(toml::Value::Integer(n)) if (1..=i64::from(MAX_OUTPUT_TOKENS)).contains(&n) => {
+            n as u32
+        }
+        Some(_) => {
+            return Err(ConfigError::Invalid {
+                setting: "model.max_tokens",
+                reason: "must be an integer from 1 to 4096",
+            });
+        }
+    };
+    let api = url(&mut table, "model.api_base", ANTHROPIC_API)?;
+    if !table.is_empty() {
+        return Err(ConfigError::UnknownSetting("[model]"));
+    }
+    Ok(ModelSettings {
+        api,
+        name,
+        max_tokens,
+    })
+}
+
+fn subtable(
+    table: &mut toml::Table,
+    key: &'static str,
+) -> Result<Option<toml::Table>, ConfigError> {
+    match table.remove(key) {
+        None => Ok(None),
+        Some(toml::Value::Table(sub)) => Ok(Some(sub)),
+        Some(_) => Err(ConfigError::Invalid {
+            setting: key,
+            reason: "must be a table",
+        }),
+    }
+}
+
+/// Takes the string `setting` (a dotted `table.key` name) from its table.
+fn string(table: &mut toml::Table, setting: &'static str) -> Result<Option<String>, ConfigError> {
+    let key = setting.rsplit('.').next().unwrap_or(setting);
+    match table.remove(key) {
+        None => Ok(None),
+        Some(toml::Value::String(value)) => Ok(Some(value)),
+        Some(_) => Err(ConfigError::NotAString(setting)),
+    }
+}
+
+fn required(table: &mut toml::Table, setting: &'static str) -> Result<String, ConfigError> {
+    string(table, setting)?.ok_or(ConfigError::Missing(setting))
+}
+
+fn url(table: &mut toml::Table, setting: &'static str, default: &str) -> Result<Url, ConfigError> {
+    let raw = string(table, setting)?;
+    Url::http(raw.as_deref().unwrap_or(default)).map_err(|e| ConfigError::Invalid {
+        setting,
+        reason: e.reason(),
+    })
 }
 
 /// An integer setting in `min..=max`, else `default`.
@@ -165,17 +299,17 @@ fn integer(
     table: &mut toml::Table,
     (key, setting): (&str, &'static str),
     (min, max, default): (u64, u64, u64),
-    rule: &'static str,
+    reason: &'static str,
 ) -> Result<u64, ConfigError> {
     match table.remove(key) {
         None => Ok(default),
         Some(toml::Value::Integer(n)) => u64::try_from(n)
             .ok()
             .filter(|n| (min..=max).contains(n))
-            .ok_or(ConfigError::Invalid { setting, rule }),
+            .ok_or(ConfigError::Invalid { setting, reason }),
         Some(_) => Err(ConfigError::Invalid {
             setting,
-            rule: "must be an integer",
+            reason: "must be an integer",
         }),
     }
 }
@@ -186,7 +320,7 @@ fn absolute(path: String, setting: &'static str) -> Result<PathBuf, ConfigError>
     } else {
         Err(ConfigError::Invalid {
             setting,
-            rule: "must be an absolute path",
+            reason: "must be an absolute path",
         })
     }
 }
@@ -196,12 +330,12 @@ fn printable(
     value: String,
     setting: &'static str,
     max: usize,
-    rule: &'static str,
+    reason: &'static str,
 ) -> Result<String, ConfigError> {
     if (1..=max).contains(&value.len()) && value.bytes().all(|b| (0x20..0x7f).contains(&b)) {
         Ok(value)
     } else {
-        Err(ConfigError::Invalid { setting, rule })
+        Err(ConfigError::Invalid { setting, reason })
     }
 }
 
@@ -211,7 +345,7 @@ fn parse_mailbox(table: &mut toml::Table) -> Result<MailboxSettings, ConfigError
         .map(|name| name.to_owned())
         .map_err(|_| ConfigError::Invalid {
             setting: "mailbox.host",
-            rule: "must be a DNS name or IP address",
+            reason: "must be a DNS name or IP address",
         })?;
     let port = integer(
         table,
@@ -237,7 +371,7 @@ fn parse_mailbox(table: &mut toml::Table) -> Result<MailboxSettings, ConfigError
     )
     .map_err(|_| ConfigError::Invalid {
         setting: "mailbox.category",
-        rule: "must be `ER`, the only Category",
+        reason: "must be `ER`, the only Category",
     })?;
     let folder = |table: &mut toml::Table, setting: &'static str, name, default: &str| {
         let folder = printable(
@@ -251,13 +385,13 @@ fn parse_mailbox(table: &mut toml::Table) -> Result<MailboxSettings, ConfigError
         if folder.contains('&') {
             return Err(ConfigError::Invalid {
                 setting,
-                rule: "must not contain `&`",
+                reason: "must not contain `&`",
             });
         }
         if folder.eq_ignore_ascii_case("INBOX") {
             return Err(ConfigError::Invalid {
                 setting,
-                rule: "must not be INBOX",
+                reason: "must not be INBOX",
             });
         }
         Ok(folder)
@@ -267,7 +401,7 @@ fn parse_mailbox(table: &mut toml::Table) -> Result<MailboxSettings, ConfigError
     if accepted == failed {
         return Err(ConfigError::Invalid {
             setting: "mailbox.failed",
-            rule: "must differ from `mailbox.accepted`",
+            reason: "must differ from `mailbox.accepted`",
         });
     }
     let max_bytes = integer(
@@ -352,7 +486,7 @@ mod tests {
             ),
             (
                 format!("socket = \"/a/b\"\ntoken = \"{secret}\""),
-                ConfigError::UnknownSetting,
+                ConfigError::UnknownSetting("the top level"),
             ),
             (
                 format!("token = \"{secret}\""),
@@ -362,6 +496,126 @@ mod tests {
             (
                 format!("socket = \"{secret}/hex.sock\""),
                 ConfigError::Socket(SocketPathError::NotAbsolute),
+            ),
+        ] {
+            let got = err(&text);
+            assert_eq!(got, want, "{text}");
+            assert!(!got.to_string().contains(secret), "{got}");
+        }
+    }
+
+    const ASSISTANT: &str = r#"socket = "/a/b"
+[slack]
+team = "T1"
+allowed_users = ["U1"]
+main_channel = "D1"
+[model]
+provider = "anthropic"
+name = "claude-test"
+"#;
+
+    #[test]
+    fn the_assistant_is_optional_but_complete() {
+        assert!(parse("socket = \"/a/b\"").unwrap().assistant.is_none());
+        let assistant = parse(ASSISTANT).unwrap().assistant.unwrap();
+        assert_eq!(assistant.slack.allowed_user.as_str(), "U1");
+        assert_eq!(assistant.slack.main_channel.as_str(), "D1");
+        assert_eq!(assistant.slack.api.as_str(), SLACK_API);
+        assert_eq!(assistant.model.api.as_str(), ANTHROPIC_API);
+        assert_eq!(assistant.model.max_tokens, DEFAULT_MAX_TOKENS);
+
+        let local = format!("{ASSISTANT}max_tokens = 64\napi_base = \"http://127.0.0.1:9\"\n");
+        let model = parse(&local).unwrap().assistant.unwrap().model;
+        assert_eq!(
+            (model.max_tokens, model.api.as_str()),
+            (64, "http://127.0.0.1:9")
+        );
+    }
+
+    #[test]
+    fn assistant_settings_fail_closed_and_name_no_value() {
+        let secret = "SENTINEL-77ab";
+        let users = |list: &str| ASSISTANT.replace(r#"["U1"]"#, list);
+        let invalid = |setting, reason| ConfigError::Invalid { setting, reason };
+        let one_user = invalid(
+            "slack.allowed_users",
+            "must list exactly one Slack user ID (U… or W…)",
+        );
+        for (text, want) in [
+            (
+                ASSISTANT.replace("allowed_users = [\"U1\"]\n", ""),
+                ConfigError::Missing("slack.allowed_users"),
+            ),
+            (users("[]"), one_user.clone()),
+            (users(r#"["U1", "U2"]"#), one_user.clone()),
+            (users(&format!("[\"{secret}\"]")), one_user.clone()),
+            (users("\"U1\""), one_user),
+            (
+                ASSISTANT.replace("\"D1\"", &format!("\"C{secret}\"")),
+                invalid(
+                    "slack.main_channel",
+                    "must be the Slack ID of a direct message (D…)",
+                ),
+            ),
+            (
+                ASSISTANT.replace("main_channel = \"D1\"\n", ""),
+                ConfigError::Missing("slack.main_channel"),
+            ),
+            (
+                ASSISTANT.replace("\"T1\"", "\"U1\""),
+                invalid("slack.team", "must be the Slack ID of a workspace (T…)"),
+            ),
+            (
+                ASSISTANT.replace(
+                    "[model]",
+                    &format!("api_base = \"http://{secret}\"\n[model]"),
+                ),
+                invalid(
+                    "slack.api_base",
+                    "may use plain http only to 127.0.0.1, [::1] or localhost",
+                ),
+            ),
+            (
+                ASSISTANT.replace("[model]", &format!("token = \"{secret}\"\n[model]")),
+                ConfigError::UnknownSetting("[slack]"),
+            ),
+            (
+                ASSISTANT.replace("\"anthropic\"", "\"openai\""),
+                invalid(
+                    "model.provider",
+                    "must be \"anthropic\", the only supported provider",
+                ),
+            ),
+            (
+                ASSISTANT.replace("name = \"claude-test\"\n", ""),
+                ConfigError::Missing("model.name"),
+            ),
+            (
+                format!("{ASSISTANT}max_tokens = 0\n"),
+                invalid("model.max_tokens", "must be an integer from 1 to 4096"),
+            ),
+            (
+                format!("{ASSISTANT}max_tokens = 4097\n"),
+                invalid("model.max_tokens", "must be an integer from 1 to 4096"),
+            ),
+            (
+                format!("{ASSISTANT}api_key = \"{secret}\"\n"),
+                ConfigError::UnknownSetting("[model]"),
+            ),
+            (
+                ASSISTANT[..ASSISTANT.find("[model]").unwrap()].to_owned(),
+                ConfigError::Missing("model"),
+            ),
+            (
+                format!(
+                    "socket = \"/a/b\"\n{}",
+                    &ASSISTANT[ASSISTANT.find("[model]").unwrap()..]
+                ),
+                ConfigError::Missing("slack"),
+            ),
+            (
+                "socket = \"/a/b\"\nslack = 1\n[model]\n".into(),
+                invalid("slack", "must be a table"),
             ),
         ] {
             let got = err(&text);
@@ -398,10 +652,13 @@ mod tests {
     #[test]
     fn each_mailbox_cause_names_its_setting_and_no_value() {
         let secret = "SENTINEL-77ab";
-        let invalid = |setting, rule| ConfigError::Invalid { setting, rule };
+        let invalid = |setting, reason| ConfigError::Invalid { setting, reason };
         for (extra, want) in [
             (format!("category = \"{secret}\""), None),
-            (format!("{secret} = 1"), Some(ConfigError::UnknownSetting)),
+            (
+                format!("{secret} = 1"),
+                Some(ConfigError::UnknownSetting("[mailbox]")),
+            ),
             (
                 format!("port = \"{secret}\""),
                 Some(invalid("mailbox.port", "must be an integer")),
@@ -494,5 +751,15 @@ mod tests {
         ] {
             assert_eq!(err(&text), want, "{text}");
         }
+    }
+
+    #[test]
+    fn one_settings_file_can_enable_mail_and_the_assistant() {
+        let assistant_tables = ASSISTANT.split_once('\n').unwrap().1;
+        let settings = parse(&format!("{MAILBOX}{assistant_tables}")).unwrap();
+        let mailbox = settings.mailbox.unwrap();
+        assert_eq!(mailbox.host, "imap.example.com");
+        let assistant = settings.assistant.unwrap();
+        assert_eq!(assistant.slack.main_channel.as_str(), "D1");
     }
 }
