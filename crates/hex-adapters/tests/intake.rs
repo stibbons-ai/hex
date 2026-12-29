@@ -230,13 +230,19 @@ fn repeats_leave_terminal_extraction_outcomes_unchanged() {
     let store = SqliteIntakeStore::open(dir.path()).unwrap();
     for (uid, raw, expected) in [
         (1, b"\r\nextracted".as_slice(), IntakeState::Extracted),
-        (2, b"\r\nfailed".as_slice(), IntakeState::Failed(IntakeFailure::UnreadableEmail)),
+        (
+            2,
+            b"\r\nfailed".as_slice(),
+            IntakeState::Failed(IntakeFailure::UnreadableEmail),
+        ),
     ] {
         let first = accepted(delivery(1, uid), raw);
         store.accept(&source, &first, raw).unwrap();
         match expected {
             IntakeState::Extracted => store.record_extracted(first.intake, first.run).unwrap(),
-            IntakeState::Failed(cause) => store.record_failed(first.intake, first.run, cause).unwrap(),
+            IntakeState::Failed(cause) => {
+                store.record_failed(first.intake, first.run, cause).unwrap()
+            }
             IntakeState::Pending => unreachable!(),
         }
 
@@ -248,8 +254,14 @@ fn repeats_leave_terminal_extraction_outcomes_unchanged() {
             repeat: true,
         };
         assert_eq!(store.accept(&source, &repeat, raw).unwrap(), outcome);
-        assert_eq!(store.recorded(&source, repeat.delivery).unwrap(), Some(outcome));
-        assert_eq!(store.intakes(&source).unwrap()[(uid - 1) as usize].state, expected);
+        assert_eq!(
+            store.recorded(&source, repeat.delivery).unwrap(),
+            Some(outcome)
+        );
+        assert_eq!(
+            store.intakes(&source).unwrap()[(uid - 1) as usize].state,
+            expected
+        );
     }
     assert!(store.next_pending(0).unwrap().is_none());
 }
@@ -545,8 +557,10 @@ fn other_intake_schema_versions_are_refused_unchanged() {
         let dir = private_dir();
         let path = dir.path().join(FILE);
         let db = rusqlite::Connection::open(&path).unwrap();
-        db.execute_batch("CREATE TABLE preserved (value TEXT); INSERT INTO preserved VALUES ('kept')")
-            .unwrap();
+        db.execute_batch(
+            "CREATE TABLE preserved (value TEXT); INSERT INTO preserved VALUES ('kept')",
+        )
+        .unwrap();
         db.pragma_update(None, "user_version", version).unwrap();
         drop(db);
 
@@ -554,14 +568,24 @@ fn other_intake_schema_versions_are_refused_unchanged() {
         fs::write(&documents, b"existing documents").unwrap();
         let before = fs::read(&path).unwrap();
         let error = SqliteIntakeStore::open(dir.path()).err().unwrap();
-        let mut expected = format!("stored schema version {version} is not supported (this build reads 3)");
+        let mut expected =
+            format!("stored schema version {version} is not supported (this build reads 3)");
         if version < 3 {
             expected.push_str("; stop hex and remove intake.sqlite and documents.sqlite together");
         } else {
-            assert!(matches!(error, LedgerError::UnsupportedSchema { found: 4, expected: 3 }));
+            assert!(matches!(
+                error,
+                LedgerError::UnsupportedSchema {
+                    found: 4,
+                    expected: 3
+                }
+            ));
         }
         assert_eq!(error.to_string(), expected);
-        assert!(fs::read(path).unwrap() == before, "version {version} changed");
+        assert!(
+            fs::read(path).unwrap() == before,
+            "version {version} changed"
+        );
         assert_eq!(fs::read(documents).unwrap(), b"existing documents");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }

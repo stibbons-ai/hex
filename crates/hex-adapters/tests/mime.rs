@@ -89,7 +89,7 @@ fn all_synthetic_intakes_store_the_expected_documents_in_order() {
         let raw = fixture(file);
         let mail = IntakeAccepted {
             id: EventId::generate(),
-            intake: IntakeId::derive(b"\r\nmime fixture"),
+            intake: IntakeId::derive(&[&b"\r\n"[..], file.as_bytes()].concat()),
             run: RunId::generate(),
             category: Category::Er,
             at: OccurredAt::from_unix_millis(1),

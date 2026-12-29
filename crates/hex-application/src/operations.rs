@@ -103,7 +103,10 @@ impl fmt::Display for LedgerError {
             Self::ObsoleteIntakeSchema { found, expected } => write!(
                 f,
                 "{}; stop hex and remove intake.sqlite and documents.sqlite together",
-                Self::UnsupportedSchema { found: *found, expected: *expected }
+                Self::UnsupportedSchema {
+                    found: *found,
+                    expected: *expected
+                }
             ),
             Self::NotPending => f.write_str("the run is not pending"),
             Self::Storage { during, cause } => write!(f, "cannot {during}: {cause}"),

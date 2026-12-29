@@ -365,14 +365,12 @@ fn fallback_ignores_trace_headers_and_line_endings_but_not_selected_fields_or_bo
 
 #[test]
 fn document_identity_uses_the_intake_bytes_and_big_endian_position() {
-    let intake = "intake_01890a5d-ac96-774b-bcce-b302099a8057"
-        .parse()
-        .unwrap();
-    // Independently computed from SHA-1 over namespace, UUID bytes, and packed u32.
+    let intake = MESSAGE_ID.parse().unwrap();
+    // Node crypto: SHA-1 over namespace, UUID bytes, and packed u32; set v5 and RFC variant bits.
     for (position, wire) in [
-        (0, "doc_9f8edfda-c491-5067-a6a9-6a7a7abd2489"),
-        (1, "doc_08de2f0d-2f2d-55cb-bda3-d9ffc046c961"),
-        (256, "doc_c85b471c-8c53-51eb-9766-efce5145d840"),
+        (0, "doc_d826f94f-698a-5537-a5d0-956ef8bd1962"),
+        (1, "doc_2ed2fb35-7102-5b4c-bab8-c4947047f56e"),
+        (256, "doc_90c069ee-6761-5948-a6bb-6277cff64355"),
     ] {
         let doc = DocumentId::derive(intake, PartPosition::new(position));
         assert_eq!(doc.to_string(), wire);

@@ -270,6 +270,7 @@ mod tests {
                 intake: accepted.intake,
                 run: accepted.run,
                 category: accepted.category,
+                repeat: false,
             }
         );
         let store = SqliteIntakeStore::open(dir.path()).unwrap();
@@ -765,7 +766,10 @@ mod tests {
                 assert_eq!(after, 0);
                 assert!(!stepped.replace(true));
                 stop.trigger();
-                Ok(Some((1, Ok(IntakeId::derive(b"\r\nserver extraction fixture")))))
+                Ok(Some((
+                    1,
+                    Ok(IntakeId::derive(b"\r\nserver extraction fixture")),
+                )))
             },
             load: |_| panic!("started an Intake after Stop"),
             finish: |_, _| unreachable!(),

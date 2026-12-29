@@ -645,7 +645,7 @@ impl Conn<'_> {
             return Err(self.protocol(during));
         }
         let after = if suffix == b")" {
-            None
+            Fetch::default()
         } else {
             let items = suffix
                 .strip_prefix(b" ")
@@ -653,13 +653,16 @@ impl Conn<'_> {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| self.protocol(during))?;
             Fetch::parse(items, true)
+                .and_then(Result::ok)
                 .ok_or_else(|| self.protocol(during))?
-                .uid
         };
+        if !before.agrees_with(&after) {
+            return Err(self.protocol(during));
+        }
         Ok(Line {
             line,
             body: Some(Body {
-                uid: before.uid.or(after),
+                uid: before.uid.or(after.uid),
                 bytes,
             }),
             held,
@@ -881,7 +884,7 @@ fn body_prefix(prefix: &[u8]) -> Option<Fetch> {
         .then_some(())?;
     match parts.next() {
         Some([]) => None,
-        Some(items) => Fetch::parse(items, true),
+        Some(items) => Fetch::parse(items, true)?.ok(),
         None => Some(Fetch::default()),
     }
 }
@@ -917,8 +920,9 @@ struct Fetch {
 
 impl Fetch {
     /// Literal framing requires strict RFC 3501 spacing and only known items; size-only
-    /// responses keep their lenient parsing, ignoring unneeded items.
-    fn parse(mut items: &[u8], strict: bool) -> Option<Self> {
+    /// responses keep their lenient parsing, ignoring unneeded items. `Err` is a
+    /// contradiction, not an entry the caller may skip.
+    fn parse(mut items: &[u8], strict: bool) -> Option<Result<Self, ()>> {
         let mut uid = None;
         let mut size = None;
         loop {
@@ -966,15 +970,19 @@ impl Fetch {
             let is_uid = name.eq_ignore_ascii_case(b"UID");
             if is_uid || name.eq_ignore_ascii_case(b"RFC822.SIZE") {
                 let slot = if is_uid { &mut uid } else { &mut size };
-                if strict {
-                    let number = if is_uid {
+                let number = if strict {
+                    Some(u64::from(if is_uid {
                         nz_number(value)?
                     } else {
                         decimal_u32(value)?
-                    };
-                    slot.get_or_insert(Some(u64::from(number)));
+                    }))
                 } else {
-                    slot.get_or_insert_with(|| std::str::from_utf8(value).ok()?.parse().ok());
+                    std::str::from_utf8(value)
+                        .ok()
+                        .and_then(|value| value.parse().ok())
+                };
+                if *slot.get_or_insert(number) != number {
+                    return Some(Err(()));
                 }
             } else if strict && !(name.eq_ignore_ascii_case(b"FLAGS") && valid_flags(value)) {
                 return None;
@@ -986,10 +994,15 @@ impl Fetch {
                 }
             }
         }
-        Some(Self {
+        Some(Ok(Self {
             uid: uid.flatten(),
             size: size.flatten(),
-        })
+        }))
+    }
+
+    fn agrees_with(&self, other: &Self) -> bool {
+        self.uid.zip(other.uid).is_none_or(|(a, b)| a == b)
+            && self.size.zip(other.size).is_none_or(|(a, b)| a == b)
     }
 }
 
@@ -1056,23 +1069,27 @@ impl InboxSession for ImapSession<'_> {
             return Ok(Vec::new());
         }
         let sizes = self.command(during, "UID FETCH 1:* (UID RFC822.SIZE)", None)?;
-        sizes.ok(during)?;
-        let mut listed: Vec<Listed> = sizes
-            .fetched
-            .iter()
-            .filter_map(|line| {
-                let fetch = Fetch::parse(fetch_items(line, false)?, false)?;
-                let uid = u32::try_from(fetch.uid?).ok()?;
-                let size = fetch.size?;
-                Some(Listed {
-                    delivery: MailDelivery {
-                        validity,
-                        uid: Uid::new(uid)?,
-                    },
+        let mut listed = Vec::new();
+        for line in &sizes.fetched {
+            let Some(fetch) = fetch_items(line, false)
+                .and_then(|items| Fetch::parse(items, false))
+                .transpose()
+                .map_err(|()| self.conn.protocol(during))?
+            else {
+                continue;
+            };
+            let uid = fetch
+                .uid
+                .and_then(|uid| u32::try_from(uid).ok())
+                .and_then(Uid::new);
+            if let (Some(uid), Some(size)) = (uid, fetch.size) {
+                listed.push(Listed {
+                    delivery: MailDelivery { validity, uid },
                     size,
-                })
-            })
-            .collect();
+                });
+            }
+        }
+        sizes.ok(during)?;
         listed.sort_by_key(|listed| listed.delivery.uid);
         listed.dedup_by_key(|listed| listed.delivery.uid);
         Ok(listed)
@@ -1156,10 +1173,93 @@ mod tests {
     fn size_fetch_items_are_read_by_name_without_literal_framing_rules() {
         let line =
             b"* 03 FETCH (FLAGS (\\Seen \\Flagged) X[TEXT] token  UID 017 RFC822.SIZE 42) ignored";
-        let fetch = Fetch::parse(fetch_items(line, false).unwrap(), false).unwrap();
+        let fetch = Fetch::parse(fetch_items(line, false).unwrap(), false)
+            .unwrap()
+            .unwrap();
         assert_eq!(fetch.uid, Some(17));
         assert_eq!(fetch.size, Some(42));
         assert!(fetch_items(b"* OK [UIDVALIDITY 3] ok", false).is_none());
+    }
+
+    #[test]
+    fn numeric_fetch_items_must_agree() {
+        for strict in [true, false] {
+            for items in [
+                &b"UID 7 UID 8"[..],
+                b"UID 8 UID 7",
+                b"RFC822.SIZE 22 RFC822.SIZE 23",
+            ] {
+                let terminated = [items, b")"].concat();
+                let input = if strict { items } else { &terminated };
+                assert!(
+                    matches!(Fetch::parse(input, strict), Some(Err(()))),
+                    "{input:?}"
+                );
+            }
+        }
+        for items in [
+            &b"UID 7 UID x)"[..],
+            b"UID x UID 7)",
+            b"RFC822.SIZE x RFC822.SIZE 22)",
+        ] {
+            assert!(
+                matches!(Fetch::parse(items, false), Some(Err(()))),
+                "{items:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn equal_repeated_metadata_in_a_size_listing_is_listed() {
+        let (port, _) = peer(|tag, command| match command {
+            "UID SEARCH ALL" => format!("* SEARCH 4\r\n{tag} OK\r\n"),
+            "UID FETCH 1:* (UID RFC822.SIZE)" => {
+                format!("* 1 FETCH (UID 4 RFC822.SIZE 22 UID 4 RFC822.SIZE 22)\r\n{tag} OK\r\n")
+            }
+            _ => session(tag, command),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(port, dir.path());
+        let stop = Stop::new();
+        let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+        let mut session = mailbox.open().unwrap();
+        let listed = session.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].delivery, body_delivery());
+        assert_eq!(listed[0].size, 22);
+    }
+
+    #[test]
+    fn conflicting_listing_metadata_is_a_protocol_error_even_on_refusal() {
+        let (port, _) = peer(|tag, command| match command {
+            "UID SEARCH ALL" => format!("* SEARCH 4\r\n{tag} OK\r\n"),
+            "UID FETCH 1:* (UID RFC822.SIZE)" => {
+                format!("* 1 FETCH (UID 4 RFC822.SIZE 22 RFC822.SIZE 23)\r\n{tag} NO\r\n")
+            }
+            _ => session(tag, command),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(port, dir.path());
+        let stop = Stop::new();
+        let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+        let mut session = mailbox.open().unwrap();
+        assert!(matches!(
+            session.list(),
+            Err(MailError::Connection {
+                during: "list INBOX",
+                cause: ConnectionCause::Protocol,
+            })
+        ));
+    }
+
+    #[test]
+    fn fetch_metadata_across_segments_must_agree() {
+        let parse = |items| Fetch::parse(items, true).unwrap().unwrap();
+        let before = parse(b"UID 7 RFC822.SIZE 22");
+        assert!(before.agrees_with(&parse(b"UID 7 RFC822.SIZE 22")));
+        assert!(before.agrees_with(&parse(b"FLAGS ()")));
+        assert!(!before.agrees_with(&parse(b"UID 8 RFC822.SIZE 22")));
+        assert!(!before.agrees_with(&parse(b"UID 7 RFC822.SIZE 23")));
     }
 
     #[test]
@@ -1820,6 +1920,9 @@ mod tests {
                     "* 1 FETCH (UID 4 X {foo} BODY[] {1}",
                     "* 1 FETCH (UID 4 BODY[] {5} BODY[TEXT] {1}",
                     "* 1 FETCH (UID 1BODY[] {1}",
+                    "* 1 FETCH ( BODY[] {1}",
+                    "* 1 FETCH (FLAGS() BODY[] {1}",
+                    "* 1 FETCH (FLAGS ()UID 4 BODY[] {1}",
                     "* 1 FETCH (FLAGS ()BODY[] {1}",
                     "* 1 FETCH (BODY[]{1}",
                     "* 1 FETCH (UID 1  BODY[] {1}",
@@ -1855,15 +1958,23 @@ mod tests {
 
     #[test]
     fn malformed_literal_responses_end_the_session_after_the_literal() {
-        let failures: Vec<_> = ["", "UID 1)", ") extra", " X 1)", " UID)", " BODY[] {1}"]
-            .into_iter()
-            .filter_map(|rest| {
-                rejected_literal(
-                    "UID FETCH 4 (UID BODY.PEEK[])",
-                    &format!("* 1 FETCH (UID 4 BODY[] {{1}}\r\nx{rest}\r\n"),
-                )
-            })
-            .collect();
+        let failures: Vec<_> = [
+            "",
+            "UID 1)",
+            " )",
+            ") extra",
+            " X 1)",
+            " UID)",
+            " BODY[] {1}",
+        ]
+        .into_iter()
+        .filter_map(|rest| {
+            rejected_literal(
+                "UID FETCH 4 (UID BODY.PEEK[])",
+                &format!("* 1 FETCH (UID 4 BODY[] {{1}}\r\nx{rest}\r\n"),
+            )
+        })
+        .collect();
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
@@ -1872,6 +1983,7 @@ mod tests {
         let status_text = "* OK [UIDVALIDITY 2] x\r\n";
         let mut rows = [
             ("* 1 FETCH (UID 4 BODY[]", "hello", ")"),
+            ("* 1 FETCH (UID 4 UID 4 BODY[]", "hello", " UID 4)"),
             (
                 "* 1 FETCH (FLAGS (\\Seen $Label) UID 4 RFC822.SIZE 5 BODY[]",
                 "hello",
@@ -1896,7 +2008,7 @@ mod tests {
         let stop = Stop::new();
         let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
         let mut session = mailbox.open().unwrap();
-        for body in ["hello", "hello", "hello", status_text] {
+        for body in ["hello", "hello", "hello", "hello", status_text] {
             assert_eq!(
                 session.fetch(body_delivery(), 1024).unwrap(),
                 body.as_bytes()

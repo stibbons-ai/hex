@@ -256,7 +256,8 @@ extension; without `MOVE` nothing is moved and the service keeps reporting why.
   bytes is logged as an invalid size and no fetch is attempted. A fetch announcing a body
   above IMAP's largest size, 2^63 - 1 bytes, ends the session as a protocol error, not a
   size refusal. Size entries the adapter cannot parse (for example missing, negative, or at
-  least 2^64) are skipped without a per-delivery log.
+  least 2^64) are skipped without a per-delivery log; conflicting UID or size items within
+  one FETCH response end the session.
   A logged delivery failure is eligible again on the first scan after a growing delay
   (1 minute, doubling up to an hour) or after a restart; other mail can still proceed. With IDLE
   and a quiet INBOX, scans come only every 5 minutes, so a retry may wait that long past its

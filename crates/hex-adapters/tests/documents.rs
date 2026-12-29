@@ -20,9 +20,7 @@ fn private_dir() -> tempfile::TempDir {
 
 fn document_id(part: u32) -> DocumentId {
     DocumentId::derive(
-        "intake_01890a5d-ac96-774b-bcce-b302099a8057"
-            .parse::<IntakeId>()
-            .unwrap(),
+        IntakeId::derive(b"\r\nDocument store fixture"),
         PartPosition::new(part),
     )
 }

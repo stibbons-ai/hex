@@ -1069,6 +1069,26 @@ fn read_and_unread_mail_is_accepted_moved_with_its_flags_and_new_mail_arrives_by
 }
 
 #[test]
+fn obsolete_intake_schema_stops_startup_before_opening_other_state() {
+    let peer = Peer::start("IMAP4rev1 MOVE", vec![]);
+    let home = Home::new(&peer, "");
+    let path = home.path("state/intake.sqlite");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE preserved (value TEXT); INSERT INTO preserved VALUES ('kept'); PRAGMA user_version = 2")
+        .unwrap();
+    let before = fs::read(&path).unwrap();
+
+    let output = wait(home.command().spawn().unwrap());
+    assert_eq!(output.status.code(), Some(1));
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert!(log.contains("hex-server: cannot open Intake store: stored schema version 2 is not supported (this build reads 3); stop hex and remove intake.sqlite and documents.sqlite together"), "{log}");
+    assert!(fs::read(path).unwrap() == before);
+    assert_eq!(fs::read_dir(home.path("state")).unwrap().count(), 1);
+    assert!(peer.state().commands.is_empty());
+}
+
+#[test]
 fn extraction_survives_restart_without_blocking_mail_and_wakes_on_new_acceptance() {
     const NAME: &str = "SENTINEL-filename-6342.pdf";
     const PDF: &[u8] = b"%PDF-1.7\0SENTINEL-document-6342";
@@ -1150,7 +1170,10 @@ fn extraction_survives_restart_without_blocking_mail_and_wakes_on_new_acceptance
     wait_for_log(&log_path, |log| {
         log.matches("extracted 1 Document(s):").count() == 2
     });
-    assert_eq!(peer.state().inbox(), [message(fresh, vec![], fresh_raw.clone())]);
+    assert_eq!(
+        peer.state().inbox(),
+        [message(fresh, vec![], fresh_raw.clone())]
+    );
     restarted.stop();
 
     let first_log = fs::read_to_string(&first_log_path).unwrap();
@@ -1840,6 +1863,16 @@ fn body_responses_exceeding_remaining_reply_room_refuse_nothing() {
     let mut prelude = b"* 1 FETCH (UID 1 BODY[] {90000}\r\n".to_vec();
     prelude.resize(prelude.len() + 90_000, b'x');
     prelude.extend_from_slice(b")\r\n* 9 FETCH (UID 999 BODY[] {90000}\r\n");
+    refuses_nothing(prelude);
+}
+
+#[test]
+fn body_suffix_exceeding_remaining_reply_room_refuses_nothing() {
+    let mut prelude = b"* 1 FETCH (UID 1 BODY[] {100000}\r\n".to_vec();
+    prelude.resize(prelude.len() + 100_000, b'x');
+    prelude.extend_from_slice(b" FLAGS (");
+    prelude.resize(prelude.len() + 65_536, b'a');
+    prelude.extend_from_slice(b"))\r\n");
     refuses_nothing(prelude);
 }
 
@@ -2836,7 +2869,9 @@ fn a_lost_move_reply_still_names_the_repeat_delivery() {
 
 #[test]
 fn repeat_deliveries_with_and_without_message_id_only_move_to_accepted() {
-    let by_id = b"Message-ID: <same-id@example.test>\r\nContent-Type: application/pdf\r\n\r\n%PDF-original".to_vec();
+    let by_id =
+        b"Message-ID: <same-id@example.test>\r\nContent-Type: application/pdf\r\n\r\n%PDF-original"
+            .to_vec();
     let fallback =
         format!("From: supplier@example.test\r\nSubject: no ID\r\n\r\n{SECRET}").into_bytes();
     let with_trace = |raw: &[u8]| [&b"Received: elsewhere\r\n"[..], raw].concat();
@@ -2853,7 +2888,12 @@ fn repeat_deliveries_with_and_without_message_id_only_move_to_accepted() {
     );
     let home = Home::new(&peer, "");
     let log_path = home.path("repeat-first.log");
-    let server = Running(Some(home.command().stderr(fs::File::create(&log_path).unwrap()).spawn().unwrap()));
+    let server = Running(Some(
+        home.command()
+            .stderr(fs::File::create(&log_path).unwrap())
+            .spawn()
+            .unwrap(),
+    ));
     peer.wait_for("all five deliveries in accepted", |s| {
         s.inbox().is_empty() && s.folder(ACCEPTED).len() == 5 && s.idling == 1
     });
@@ -2870,7 +2910,7 @@ fn repeat_deliveries_with_and_without_message_id_only_move_to_accepted() {
     assert_eq!(initial.len(), 2);
     assert_eq!(initial[0].raw, by_id);
     assert_eq!(initial[0].state, IntakeState::Extracted);
-    let id = DocumentId::derive(initial[0].id, PartPosition::new(1));
+    let id = DocumentId::derive(initial[0].id, PartPosition::new(0));
     let documents = SqliteDocumentStore::open(&home.path("state")).unwrap();
     let original = documents.get(id).unwrap().unwrap();
     assert_eq!(original.document.bytes.as_ref(), b"%PDF-original");

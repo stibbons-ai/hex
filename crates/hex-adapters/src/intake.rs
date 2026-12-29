@@ -113,9 +113,10 @@ impl SqliteIntakeStore {
         let path = private_file(dir, FILE, owner)?;
         let connection =
             open_exclusive(&path, SCHEMA, SCHEMA_VERSION, None).map_err(|error| match error {
-                LedgerError::UnsupportedSchema { found: found @ (1 | 2), expected } => {
-                    LedgerError::ObsoleteIntakeSchema { found, expected }
-                }
+                LedgerError::UnsupportedSchema {
+                    found: found @ (1 | 2),
+                    expected,
+                } => LedgerError::ObsoleteIntakeSchema { found, expected },
                 other => other,
             })?;
         Ok(Self {
