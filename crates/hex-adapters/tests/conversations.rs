@@ -227,7 +227,10 @@ fn assert_incomplete_schema_is_refused(sql: &str) {
     let before = fs::read(&path).unwrap();
     let refused = SqliteConversationStore::open(dir.path());
     assert_eq!(fs::read(path).unwrap(), before);
-    assert!(matches!(refused, Err(LedgerError::Corrupt(_))));
+    assert!(matches!(
+        refused,
+        Err(LedgerError::Corrupt("conversation schema"))
+    ));
 }
 
 #[test]
@@ -236,19 +239,22 @@ fn a_foreign_version_one_database_is_refused_unchanged() {
 }
 
 #[test]
-fn a_version_one_database_missing_a_message_column_is_refused_unchanged() {
+fn a_version_one_database_missing_message_position_is_refused_unchanged() {
     assert_incomplete_schema_is_refused(
-        "CREATE TABLE conversations (id BLOB, adapter TEXT, workspace TEXT, channel TEXT, root TEXT);
-         CREATE TABLE messages (position INTEGER, id BLOB, conversation BLOB, question TEXT);",
+        "CREATE TABLE conversations (id BLOB PRIMARY KEY, adapter TEXT NOT NULL,
+             workspace TEXT NOT NULL, channel TEXT NOT NULL, root TEXT NOT NULL);
+         CREATE TABLE messages (id BLOB NOT NULL UNIQUE,
+             conversation BLOB NOT NULL REFERENCES conversations (id), question TEXT NOT NULL, answer TEXT);",
     );
 }
 
 #[test]
 fn a_version_one_database_without_a_unique_conversation_id_is_refused_unchanged() {
+    // A foreign key would also make the question insert fail to prepare.
     assert_incomplete_schema_is_refused(
         "CREATE TABLE conversations (id BLOB, adapter TEXT, workspace TEXT, channel TEXT, root TEXT);
          CREATE TABLE messages (position INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE,
-             conversation BLOB NOT NULL REFERENCES conversations (id), question TEXT NOT NULL, answer TEXT);",
+             conversation BLOB NOT NULL, question TEXT NOT NULL, answer TEXT);",
     );
 }
 
