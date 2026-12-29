@@ -1,5 +1,6 @@
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -593,16 +594,30 @@ fn late_report_write_failure_does_not_print_a_success_summary() {
     assert!(!stderr.contains("private-label.pdf"), "{stderr:?}");
 }
 
+fn oversized_markdown_fixture(folder: &Path) {
+    private_io_fixture(folder, "one.eml");
+    let label = format!("private-label-{} **example**.pdf", "`".repeat(1000));
+    labels(
+        folder,
+        json!({"intakes": [{"file": "one.eml", "documents": [document(&label)]}]}),
+    );
+}
+
+fn only_run(cwd: &Path) -> PathBuf {
+    let mut runs = fs::read_dir(cwd.join("eval-results"))
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_type().unwrap().is_dir());
+    let run = runs.next().unwrap().path();
+    assert!(runs.next().is_none());
+    run
+}
+
 #[test]
 fn markdown_write_failure_keeps_complete_json_and_prints_no_success_summary() {
     let folder = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
-    private_io_fixture(folder.path(), "one.eml");
-    let label = format!("private-label-{} **example**.pdf", "`".repeat(1000));
-    labels(
-        folder.path(),
-        json!({"intakes": [{"file": "one.eml", "documents": [document(&label)]}]}),
-    );
+    oversized_markdown_fixture(folder.path());
 
     let output = shell_eval(
         cwd.path(),
@@ -617,15 +632,10 @@ fn markdown_write_failure_keeps_complete_json_and_prints_no_success_summary() {
     assert!(!stderr.contains("private-attachment.pdf"), "{stderr:?}");
     assert!(!stderr.contains("private-label-"), "{stderr:?}");
 
-    let root = cwd.path().join("eval-results");
-    let run = fs::read_dir(root)
-        .unwrap()
-        .map(|entry| entry.unwrap())
-        .find(|entry| entry.file_type().unwrap().is_dir())
-        .unwrap();
-    let raw = fs::read(run.path().join("report.json")).unwrap();
+    let run = only_run(cwd.path());
+    let raw = fs::read(run.join("report.json")).unwrap();
     let report: Value = serde_json::from_slice(&raw).unwrap();
-    let entries: Vec<_> = fs::read_dir(run.path())
+    let entries: Vec<_> = fs::read_dir(run)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
@@ -638,6 +648,64 @@ fn markdown_write_failure_keeps_complete_json_and_prints_no_success_summary() {
     // Shells use either 512- or 1024-byte blocks for ulimit -f.
     assert!(raw.len() < 4 * 512);
     assert!(markdown.len() > 4 * 1024);
+}
+
+#[test]
+fn interrupted_markdown_write_does_not_publish_partial_report() {
+    const SIGXFSZ: i32 = 25; // macOS and Linux
+    let folder = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let cwd = repo.path();
+    git(cwd, &["init", "-q"], 0);
+    oversized_markdown_fixture(folder.path());
+
+    let output = shell_eval(cwd, r#"ulimit -c 0 && ulimit -f 4 && exec "$0" "$@""#)
+        .arg(folder.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.signal(), Some(SIGXFSZ), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+
+    let run = only_run(cwd);
+    let report: Value =
+        serde_json::from_slice(&fs::read(run.join("report.json")).unwrap()).unwrap();
+    for entry in fs::read_dir(run).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() != "report.json" {
+            assert_eq!(entry.file_name(), "report.md.tmp");
+            assert_eq!(mode(&entry.path()), 0o600);
+        }
+    }
+    assert_eq!(
+        git(cwd, &["status", "--short", "--untracked-files=all"], 0),
+        ""
+    );
+
+    let (_, _, complete, _) = reports(cwd, eval(cwd).arg(folder.path()).output().unwrap());
+    assert_eq!(report, complete);
+}
+
+#[test]
+fn broken_stdout_fails_without_losing_published_reports() {
+    let folder = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    private_io_fixture(folder.path(), "one.eml");
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+
+    let output = eval(cwd.path())
+        .arg(folder.path())
+        .stdout(writer)
+        .output()
+        .unwrap();
+    let stderr = failure_stderr(output);
+    assert!(stderr.contains("Broken pipe"), "{stderr:?}");
+    assert!(!stderr.contains("private-attachment.pdf"), "{stderr:?}");
+    assert!(!stderr.contains("private-label.pdf"), "{stderr:?}");
+
+    let run = only_run(cwd.path());
+    let _: Value = serde_json::from_slice(&fs::read(run.join("report.json")).unwrap()).unwrap();
+    assert!(run.join("report.md").is_file());
 }
 
 #[test]
@@ -863,6 +931,39 @@ fn rejects_a_label_shared_by_multiple_candidates_even_if_only_one_is_eligible() 
             && stderr.contains("Document 2: ambiguous label: multiple MIME candidates"),
         "{stderr}"
     );
+}
+
+#[test]
+fn refuses_unreadable_ignore_guard() {
+    let folder = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    private_io_fixture(folder.path(), "one.eml");
+    let results = cwd.path().join("eval-results");
+    fs::create_dir(&results).unwrap();
+    fs::set_permissions(&results, fs::Permissions::from_mode(0o755)).unwrap();
+    let ignore = results.join(".gitignore");
+    fs::write(&ignore, "*\n").unwrap();
+    fs::set_permissions(&ignore, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let output = fs::File::open(&ignore)
+        .is_err()
+        .then(|| eval(cwd.path()).arg(folder.path()).output());
+    let permissions = fs::metadata(&ignore).map(|metadata| metadata.permissions().mode());
+    fs::set_permissions(&ignore, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let Some(output) = output else {
+        eprintln!("Skipping unreadable ignore guard: runner can open a mode-0000 file");
+        return;
+    };
+    let stderr = failure_stderr(output.unwrap());
+    assert!(stderr.contains("Permission denied"), "{stderr:?}");
+    assert_eq!(permissions.unwrap() & 0o777, 0o000);
+    assert_eq!(fs::read(&ignore).unwrap(), b"*\n");
+    let entries: Vec<_> = fs::read_dir(results)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, [".gitignore"]);
 }
 
 #[test]
