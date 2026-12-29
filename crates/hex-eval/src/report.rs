@@ -80,7 +80,7 @@ impl Report {
 
     pub fn write(&self) -> io::Result<()> {
         let run = new_run(Path::new("eval-results"), SystemClock.now().unix_millis())?;
-        let mut json = BufWriter::new(File::create_new(run.join("report.json"))?);
+        let mut json = BufWriter::new(private_file(&run.join("report.json"))?);
         let pretty = serde_json::to_string_pretty(self)?;
         // serde_json handles C0 in strings. Escape the other non-printing characters without
         // changing decoded names, so viewing raw JSON cannot activate terminal or bidi controls.
@@ -98,7 +98,7 @@ impl Report {
         writeln!(json)?;
         json.flush()?;
 
-        let mut markdown = BufWriter::new(File::create_new(run.join("report.md"))?);
+        let mut markdown = BufWriter::new(private_file(&run.join("report.md"))?);
         self.markdown(&mut markdown)?;
         markdown.flush()?;
 
@@ -150,6 +150,16 @@ fn markdown_name(out: &mut impl Write, name: &str) -> io::Result<()> {
         }
     }
     write!(out, " {:`<width$}", "")
+}
+
+fn private_file(path: &Path) -> io::Result<File> {
+    let file = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(file)
 }
 
 fn new_run(root: &Path, millis: u64) -> io::Result<PathBuf> {

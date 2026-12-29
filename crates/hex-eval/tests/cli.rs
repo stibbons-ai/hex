@@ -14,6 +14,15 @@ fn eval(cwd: &Path) -> Command {
     command
 }
 
+fn shell_eval(cwd: &Path, script: &str) -> Command {
+    let mut command = Command::new("sh");
+    command
+        .current_dir(cwd)
+        .env_remove("CI")
+        .args(["-c", script, env!("CARGO_BIN_EXE_hex-eval")]);
+    command
+}
+
 fn git(cwd: &Path, args: &[&str], code: i32) -> String {
     let output = Command::new("git")
         .current_dir(cwd)
@@ -32,15 +41,23 @@ fn document(name: &str) -> Value {
     json!({"fileName": name, "documentDate": null})
 }
 
-fn multipart(parts: &[(&str, &str)]) -> String {
+fn multipart(parts: &[(&str, Option<&str>)]) -> String {
     let mut raw = format!("{MAIL}Content-Type: multipart/mixed; boundary=parts\r\n\r\n");
     for (kind, name) in parts {
-        raw.push_str(&format!(
-            "--parts\r\nContent-Type: {kind}\r\nContent-Disposition: attachment; filename=\"{name}\"\r\n\r\nbytes\r\n"
-        ));
+        raw.push_str(&format!("--parts\r\nContent-Type: {kind}\r\n"));
+        if let Some(name) = name {
+            raw.push_str(&format!(
+                "Content-Disposition: attachment; filename=\"{name}\"\r\n"
+            ));
+        }
+        raw.push_str("\r\nbytes\r\n");
     }
     raw.push_str("--parts--\r\n");
     raw
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
 fn run_path(stdout: &str) -> &str {
@@ -86,11 +103,11 @@ fn scores_private_intakes_with_the_real_detector_and_keeps_names_out_of_stdout_a
     fs::write(
         f.join("secret-mixed.eml"),
         multipart(&[
-            ("application/pdf", "kept.pdf"),
-            ("image/png", "tiny.png"),
+            ("application/pdf", Some("kept.pdf")),
+            ("image/png", Some("tiny.png")),
             (
                 "application/pdf",
-                "`[extra](https://example.test) www.example.test`.pdf",
+                Some("`[extra](https://example.test) www.example.test`.pdf"),
             ),
         ]),
     )
@@ -145,14 +162,7 @@ fn scores_private_intakes_with_the_real_detector_and_keeps_names_out_of_stdout_a
     assert!(!markdown.contains(['\u{1b}', '\u{202e}']));
     let raw_json = fs::read_to_string(repo.path().join(&run).join("report.json")).unwrap();
     assert!(!raw_json.contains(['\u{1b}', '\u{202e}']));
-    assert_eq!(
-        fs::metadata(repo.path().join(&run))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o700
-    );
+    assert_eq!(mode(&repo.path().join(&run)), 0o700);
     assert_eq!(
         git(
             repo.path(),
@@ -163,6 +173,7 @@ fn scores_private_intakes_with_the_real_detector_and_keeps_names_out_of_stdout_a
     );
     for file in ["report.json", "report.md"] {
         let path = run.join(file);
+        assert_eq!(mode(&repo.path().join(&path)), 0o600);
         git(
             repo.path(),
             &["check-ignore", "--no-index", "--", path.to_str().unwrap()],
@@ -184,14 +195,7 @@ fn report_guards_work_under_a_restrictive_umask() {
             fs::create_dir(&root).unwrap();
             fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let output = Command::new("sh")
-            .current_dir(cwd)
-            .env_remove("CI")
-            .args([
-                "-c",
-                r#"umask 0422; exec "$0" "$@""#,
-                env!("CARGO_BIN_EXE_hex-eval"),
-            ])
+        let output = shell_eval(cwd, r#"umask 0422; exec "$0" "$@""#)
             .arg(fixtures.path())
             .output()
             .unwrap();
@@ -201,12 +205,13 @@ fn report_guards_work_under_a_restrictive_umask() {
         );
         let stdout = String::from_utf8(output.stdout).unwrap();
         let run = Path::new(run_path(&stdout));
-        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&root.join(".gitignore")), 0o644);
         assert_eq!(mode(&cwd.join(run)), 0o700);
         assert_eq!(mode(&root), if existing_root { 0o755 } else { 0o700 });
         for file in ["report.json", "report.md"] {
             let path = run.join(file);
+            assert_eq!(mode(&cwd.join(&path)), 0o600);
+            assert!(!fs::read(cwd.join(&path)).unwrap().is_empty());
             git(
                 cwd,
                 &["check-ignore", "--no-index", "--", path.to_str().unwrap()],
@@ -241,20 +246,67 @@ fn undefined_precision_and_recall_are_not_perfect_scores() {
 }
 
 #[test]
+fn scores_absent_labels_and_later_nameless_parts() {
+    let tiny = multipart(&[("image/png", Some("tiny.png"))]);
+    let nameless = multipart(&[("text/plain", None), ("application/pdf", None)]);
+    for (raw, documents, counts, ratios, summary, row) in [
+        (
+            tiny.as_str(),
+            json!([document("absent.pdf")]),
+            "TP: 0, FP: 0, FN: 1",
+            "Precision: n/a, recall: 0.000000",
+            json!({"true_positives": 0, "false_positives": 0, "false_negatives": 1, "precision": null, "recall": 0.0}),
+            json!({"file": "one.eml", "outcome": "no Documents", "true_positives": 0, "misses": ["absent.pdf"], "false_positives": []}),
+        ),
+        (
+            nameless.as_str(),
+            json!([]),
+            "TP: 0, FP: 1, FN: 0",
+            "Precision: 0.000000, recall: n/a",
+            json!({"true_positives": 0, "false_positives": 1, "false_negatives": 0, "precision": 0.0, "recall": null}),
+            json!({"file": "one.eml", "outcome": "extracted", "true_positives": 0, "misses": [], "false_positives": ["part-2"]}),
+        ),
+        (
+            nameless.as_str(),
+            json!([document("part-2")]),
+            "TP: 1, FP: 0, FN: 0",
+            "Precision: 1.000000, recall: 1.000000",
+            json!({"true_positives": 1, "false_positives": 0, "false_negatives": 0, "precision": 1.0, "recall": 1.0}),
+            json!({"file": "one.eml", "outcome": "extracted", "true_positives": 1, "misses": [], "false_positives": []}),
+        ),
+    ] {
+        let f = tempfile::tempdir().unwrap();
+        fs::write(f.path().join("one.eml"), raw).unwrap();
+        labels(
+            f.path(),
+            json!({"intakes": [{"file": "one.eml", "documents": documents}]}),
+        );
+        let (stdout, run, report, _) =
+            reports(f.path(), eval(f.path()).arg(f.path()).output().unwrap());
+        assert_eq!(
+            stdout,
+            format!(
+                "Intakes: 1\n{counts}\n{ratios}\nReports: {}\n",
+                run.display()
+            )
+        );
+        assert_eq!(report["summary"], summary);
+        assert_eq!(report["intakes"], json!([row]));
+    }
+}
+
+#[test]
 fn refuses_in_ci_before_opening_a_fixture_folder() {
     let cwd = tempfile::tempdir().unwrap();
-    let output = eval(cwd.path())
-        .arg("missing-folder")
-        .env("CI", "true")
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    assert_eq!(
-        String::from_utf8(output.stderr).unwrap(),
-        "hex-eval: manual only; CI is set\n"
-    );
-    assert_eq!(fs::read_dir(cwd.path()).unwrap().count(), 0);
+    for ci in ["true", "0"] {
+        let output = eval(cwd.path())
+            .arg("missing-folder")
+            .env("CI", ci)
+            .output()
+            .unwrap();
+        assert_eq!(failure_stderr(output), "hex-eval: manual only; CI is set\n");
+        assert_eq!(fs::read_dir(cwd.path()).unwrap().count(), 0);
+    }
 }
 
 #[test]
@@ -274,14 +326,75 @@ fn extra_arguments_and_options_show_usage() {
 }
 
 fn fixture_refusal(fixtures: &Path, cwd: &Path) -> String {
-    let output = eval(cwd).arg(fixtures).output().unwrap();
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert!(output.stdout.is_empty());
+    let stderr = failure_stderr(eval(cwd).arg(fixtures).output().unwrap());
     assert_eq!(fs::read_dir(cwd).unwrap().count(), 0);
+    stderr
+}
+
+fn failure_stderr(output: Output) -> String {
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
     let stderr = String::from_utf8(output.stderr).unwrap();
     let diagnostic = stderr.strip_suffix('\n').unwrap();
     assert!(!diagnostic.chars().any(char::is_control), "{stderr:?}");
     stderr
+}
+
+fn private_io_fixture(folder: &Path) -> PathBuf {
+    let eml = folder.join("one.eml");
+    fs::write(
+        &eml,
+        multipart(&[("application/pdf", Some("private-attachment.pdf"))]),
+    )
+    .unwrap();
+    labels(
+        folder,
+        json!({"intakes": [{"file": "one.eml", "documents": [document("private-label.pdf")]}]}),
+    );
+    eml
+}
+
+#[test]
+fn late_read_failure_names_only_the_fixture_and_writes_no_reports() {
+    let folder = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let eml = private_io_fixture(folder.path());
+    fs::set_permissions(&eml, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let stderr = fixture_refusal(folder.path(), cwd.path());
+    assert!(
+        stderr.starts_with(&format!("hex-eval: {eml:?}: ")),
+        "{stderr:?}"
+    );
+    assert!(stderr.contains("Permission denied"), "{stderr:?}");
+    assert!(!stderr.contains("private-attachment.pdf"), "{stderr:?}");
+    assert!(!stderr.contains("private-label.pdf"), "{stderr:?}");
+}
+
+#[test]
+fn late_report_write_failure_does_not_print_a_success_summary() {
+    let folder = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    private_io_fixture(folder.path());
+    let root = cwd.path().join("eval-results");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let ignore = root.join(".gitignore");
+    fs::write(&ignore, "*\n").unwrap();
+    fs::set_permissions(&ignore, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let output = shell_eval(
+        cwd.path(),
+        r#"trap '' XFSZ && ulimit -f 0 && exec "$0" "$@""#,
+    )
+    .arg(folder.path())
+    .output()
+    .unwrap();
+    let stderr = failure_stderr(output);
+    assert!(stderr.starts_with("hex-eval: eval-results: "), "{stderr:?}");
+    assert!(stderr.contains("File too large"), "{stderr:?}");
+    assert!(!stderr.contains("private-attachment.pdf"), "{stderr:?}");
+    assert!(!stderr.contains("private-label.pdf"), "{stderr:?}");
 }
 
 #[test]
@@ -480,7 +593,10 @@ fn rejects_a_label_shared_by_multiple_candidates_even_if_only_one_is_eligible() 
     );
     fs::write(
         &eml,
-        multipart(&[("application/pdf", name), ("image/png", "tiny.png")]),
+        multipart(&[
+            ("application/pdf", Some(name)),
+            ("image/png", Some("tiny.png")),
+        ]),
     )
     .unwrap();
     reports(
@@ -490,7 +606,7 @@ fn rejects_a_label_shared_by_multiple_candidates_even_if_only_one_is_eligible() 
 
     fs::write(
         &eml,
-        multipart(&[("application/pdf", name), ("image/png", name)]),
+        multipart(&[("application/pdf", Some(name)), ("image/png", Some(name))]),
     )
     .unwrap();
     let stderr = fixture_refusal(f.path(), cwd.path());
