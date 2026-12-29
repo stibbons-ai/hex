@@ -1835,11 +1835,11 @@ fn a_body_announced_at_the_largest_mailbox_size_is_refused_as_too_large() {
 }
 
 #[test]
-fn literals_too_large_only_together_refuse_nothing() {
-    // Each literal within the 100000-byte limit, both together beyond it plus 64 KiB.
-    let mut prelude = b"* 1 FETCH (UID 1 BODY[TEXT] {90000}\r\n".to_vec();
+fn body_responses_exceeding_remaining_reply_room_refuse_nothing() {
+    // Each response fits separately. After keeping UID 1's body, UID 999's no longer fits.
+    let mut prelude = b"* 1 FETCH (UID 1 BODY[] {90000}\r\n".to_vec();
     prelude.resize(prelude.len() + 90_000, b'x');
-    prelude.extend_from_slice(b" BODY[] {90000}\r\n");
+    prelude.extend_from_slice(b")\r\n* 9 FETCH (UID 999 BODY[] {90000}\r\n");
     refuses_nothing(prelude);
 }
 
@@ -2324,11 +2324,10 @@ fn select_status_text_ending_like_a_literal_hides_no_new_uidvalidity() {
 }
 
 #[test]
-fn select_data_ending_in_a_literal_hides_no_new_uidvalidity() {
+fn select_rejects_even_a_well_formed_list_literal_before_scanning() {
     reused_uid_after_select(
         Some(format!(
-            "* OK [UIDVALIDITY {VALIDITY}] valid\r\n* LIST () \"/\" {{1}}\r\nx\r\n\
-             * OK [UIDVALIDITY {RECREATED_VALIDITY}] recreated\r\n"
+            "* OK [UIDVALIDITY {RECREATED_VALIDITY}] recreated\r\n* LIST () \"/\" {{1}}\r\nx\r\n"
         )),
         true,
     );
@@ -2350,6 +2349,26 @@ fn select_rejects_a_literal_on_exists_before_scanning() {
     reused_uid_after_select(
         Some(format!(
             "* OK [UIDVALIDITY {RECREATED_VALIDITY}] recreated\r\n* 1 EXISTS {{1}}\r\nx\r\n"
+        )),
+        true,
+    );
+}
+
+#[test]
+fn select_rejects_a_list_literal_with_invalid_flags_before_scanning() {
+    reused_uid_after_select(
+        Some(format!(
+            "* OK [UIDVALIDITY {RECREATED_VALIDITY}] recreated\r\n* LIST (invalid) \"/\" {{1}}\r\nx\r\n"
+        )),
+        true,
+    );
+}
+
+#[test]
+fn select_rejects_an_unrequested_fetch_section_literal_before_scanning() {
+    reused_uid_after_select(
+        Some(format!(
+            "* OK [UIDVALIDITY {RECREATED_VALIDITY}] recreated\r\n* 1 FETCH (BODY[BOGUS] {{1}}\r\nx)\r\n"
         )),
         true,
     );
@@ -2509,7 +2528,12 @@ fn reused_uid_after_select(validity_reply: Option<String>, rejected: bool) {
     let commands = &state.commands[restart..];
     if rejected {
         let select = commands.iter().position(|c| c == "SELECT INBOX").unwrap();
-        assert_eq!(commands[select + 1], "CAPABILITY", "{commands:?}");
+        assert_eq!(
+            commands[select + 1],
+            "CAPABILITY",
+            "{} logins after restart; commands: {commands:?}",
+            state.logins - 1
+        );
         assert!(
             log.contains("cannot select INBOX: unexpected server response"),
             "{log}"

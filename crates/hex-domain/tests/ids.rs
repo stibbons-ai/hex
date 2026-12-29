@@ -269,11 +269,12 @@ fn intake_identity_normalizes_message_id_without_folding_case_or_using_other_con
         &b"Message-ID: <AbC@example.test>\r\n\r\nbody"[..],
         b"mESSAGE-id \t: \r\n\t<AbC@example.test>\t \n\nother body",
         b"Message-ID: AbC@example.test",
+        b"Received: x\n Message-ID: <a@b>\nMessage-ID: <AbC@example.test>",
         b"Date: D\nFrom: F\nSubject: One\nMessage-ID: <AbC@example.test>\n\nbody",
         b"Date: E\nFrom: G\nSubject: Two\nMessage-ID: <AbC@example.test>\n\nbody",
     ] {
         let id = IntakeId::derive(raw);
-        assert_eq!(id.to_string(), MESSAGE_ID);
+        assert_eq!(id.to_string(), MESSAGE_ID, "{raw:?}");
         assert_eq!(IntakeId::from_bytes(id.to_bytes()), Ok(id));
         assert_eq!(MESSAGE_ID.parse(), Ok(id));
     }
@@ -292,9 +293,14 @@ fn intake_identity_normalizes_message_id_without_folding_case_or_using_other_con
 #[test]
 fn absent_or_unusable_message_id_uses_the_stable_fallback() {
     assert_eq!(IntakeId::derive(RAW_FALLBACK).to_string(), FALLBACK);
+    let mut mismatches = Vec::new();
     for header in [
         &b"Message-ID: \t\n"[..],
         b"Message-ID: <a@b>\nMessage-ID: <a@b>\n",
+        b"Message-ID: <a@b>\nMessage-ID: malformed\n",
+        b"Message-ID: malformed\nMessage-ID: <a@b>\n",
+        b"Received: x\n Message-ID: <a@b>\n",
+        b" Message-ID: <a@b>\n",
         b"Message-ID: <a@b> (comment)\n",
         b"Message-ID: <a@b(c)>\n",
         b"Message-ID: <<a@b>>\n",
@@ -307,8 +313,12 @@ fn absent_or_unusable_message_id_uses_the_stable_fallback() {
         b"Message-ID <a@b>\n",
     ] {
         let raw = [header, RAW_FALLBACK].concat();
-        assert_eq!(IntakeId::derive(&raw).to_string(), FALLBACK, "{header:?}");
+        let actual = IntakeId::derive(&raw).to_string();
+        if actual != FALLBACK {
+            mismatches.push((String::from_utf8_lossy(header), actual));
+        }
     }
+    assert!(mismatches.is_empty(), "expected {FALLBACK}: {mismatches:?}");
     assert_eq!(
         IntakeId::derive(b"Message-ID: a@b@c"),
         IntakeId::derive(b"Message-ID: <a@b@c>")

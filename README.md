@@ -405,8 +405,9 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
   longer than listed, and no recorded outcome or MOVE for an empty body listed as nonempty
   or a cut transfer before restart. It also checks refusal for a fetched body over the limit,
   an out-of-range body announcement that instead ends the session, an oversized literal of
-  another email, literals too large only together, a line without end, other emails' bodies beside
-  the fetched one, a reply of too many lines, refused or `BAD` credentials with growing
+  another email, a body response exceeding the remaining reply limit, a line without end, other
+  emails' bodies beside the fetched one, unsolicited literals during SELECT, a reply of too many
+  lines, refused or `BAD` credentials with growing
   reconnect delays, `LOGINDISABLED`, shutdown during a long poll, unusable password and CA
   files at startup, a missing or changed UIDVALIDITY, and a
   kill while the peer holds the `MOVE`: the email's bytes and Intake are read back through the
