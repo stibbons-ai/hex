@@ -9,7 +9,7 @@ One accepted incoming email carrying zero or more eligible Documents; the unit t
 _Avoid_: Mail, job, batch
 
 **Document**:
-One file within an Intake that is a PDF or image and not inline decoration (signatures, logos).
+One file within an Intake that is a PDF, or an image that is not inline decoration (signatures, logos).
 _Avoid_: Invoice (as umbrella term), attachment, scan, file
 
 **Document date**:

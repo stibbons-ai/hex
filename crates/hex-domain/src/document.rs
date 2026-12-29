@@ -76,11 +76,9 @@ impl DocumentType {
             .find_map(|&(kind, text)| (text == mime).then_some(kind))
     }
 
-    /// The declared type of a Document; signatures and Content-Disposition do not decide eligibility.
+    /// Determines eligibility by declared type; only images are excluded by CID or decoded size.
+    /// Signatures and Content-Disposition do not decide eligibility.
     pub fn eligible(mime: &str, name: Option<&str>, referenced: bool, size: usize) -> Option<Self> {
-        if referenced {
-            return None;
-        }
         let mime = mime.split(';').next()?.trim();
         let kind =
             if mime.eq_ignore_ascii_case("image/jpg") || mime.eq_ignore_ascii_case("image/pjpeg") {
@@ -97,7 +95,7 @@ impl DocumentType {
                     .iter()
                     .find_map(|&(kind, text)| mime.eq_ignore_ascii_case(text).then_some(kind))?
             };
-        (kind == Self::Pdf || size >= 10 * 1024).then_some(kind)
+        (kind == Self::Pdf || (!referenced && size >= 10 * 1024)).then_some(kind)
     }
 
     /// The media type to use with a model, if the bytes have a supported signature.

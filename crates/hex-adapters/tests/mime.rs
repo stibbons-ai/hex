@@ -184,9 +184,15 @@ fn root_pdf_borrows_binary_and_encoded_names_are_decoded_without_sanitizing() {
     );
 }
 
+fn cid_image() -> &'static str {
+    std::str::from_utf8(&[b'x'; 10 * 1024]).unwrap()
+}
+
 #[test]
 fn only_the_root_html_body_can_reference_a_part_and_no_other_url_can() {
-    let mut raw = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/html\r\n\r\n<img src='CID:Logo%40X'><i style='background:url(cid:a%zz)'></i> https://x/cid:scan@x\r\n--b\r\nContent-Type: text/html\r\nContent-Disposition: attachment; filename=example.html\r\n\r\n<img src='cid:scan@x'>\r\n--b\r\nContent-Type: application/pdf\r\nContent-ID: <A%ZZ>\r\n\r\na\r\n--b\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\nContent-Disposition: attachment\r\n\r\n".to_vec();
+    let mut raw = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/html\r\n\r\n<img src='CID:Logo%40X'><i style='background:url(cid:a%zz)'></i> https://x/cid:scan@x\r\n--b\r\nContent-Type: text/html\r\nContent-Disposition: attachment; filename=example.html\r\n\r\n<img src='cid:scan@x'>\r\n--b\r\nContent-Type: image/png\r\nContent-ID: <A%ZZ>\r\n\r\n".to_vec();
+    raw.extend(cid_image().as_bytes());
+    raw.extend(b"\r\n--b\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\nContent-Disposition: attachment\r\n\r\n");
     raw.extend([b'x'; 10 * 1024]);
     raw.extend(b"\r\n--b\r\nContent-Type: image/jpeg\r\nContent-ID: <scan@x>\r\nContent-Disposition: inline\r\n\r\n");
     raw.extend([b'x'; 10 * 1024]);
@@ -204,11 +210,12 @@ fn only_the_root_html_body_can_reference_a_part_and_no_other_url_can() {
     assert_eq!(docs[0].1.model_media_type(&docs[0].3), None);
 }
 
-fn mail_with_cid_and_two_pdfs(html: &str, cid: &str) -> String {
+fn mail_with_cid_image_and_pdf(html: &str, cid: &str) -> String {
+    let image = cid_image();
     format!(
         "Content-Type: multipart/mixed; boundary=b\r\n\r\n\
          --b\r\nContent-Type: text/html\r\n\r\n{html}\r\n\
-         --b\r\nContent-Type: application/pdf\r\nContent-ID: <{cid}>\r\n\r\n%PDF-first\r\n\
+         --b\r\nContent-Type: image/png\r\nContent-ID: <{cid}>\r\n\r\n{image}\r\n\
          --b\r\nContent-Type: application/pdf\r\n\r\n%PDF-second\r\n--b--\r\n"
     )
 }
@@ -323,7 +330,7 @@ fn cid_is_a_reference_only_at_the_start_of_an_attribute_or_css_url() {
         (r#"<img src="cid:bill%">"#, "bill%", true),
         (r#"<img src="cid:bill%FF">"#, "bill%ff", true),
     ] {
-        let raw = mail_with_cid_and_two_pdfs(html, cid);
+        let raw = mail_with_cid_image_and_pdf(html, cid);
         let docs = eligible(raw.as_bytes());
         assert_eq!(
             docs.iter().map(|doc| doc.0).collect::<Vec<_>>(),
@@ -334,18 +341,46 @@ fn cid_is_a_reference_only_at_the_start_of_an_attribute_or_css_url() {
 }
 
 #[test]
-fn a_link_query_does_not_hide_a_pdf_from_extraction() {
-    let raw = mail_with_cid_and_two_pdfs(r#"<a href="https://foo/?q=cid:bill">x</a>"#, "bill");
-    assert_stored(raw.as_bytes(), &[(2, b"%PDF-first"), (3, b"%PDF-second")]);
+fn a_link_query_does_not_hide_an_image_from_extraction() {
+    let raw = mail_with_cid_image_and_pdf(r#"<a href="https://foo/?q=cid:bill">x</a>"#, "bill");
+    assert_stored(
+        raw.as_bytes(),
+        &[(2, cid_image().as_bytes()), (3, b"%PDF-second")],
+    );
 }
 
 #[test]
-fn html_element_text_does_not_hide_a_pdf_from_extraction() {
-    let raw = mail_with_cid_and_two_pdfs(
+fn html_element_text_does_not_hide_an_image_from_extraction() {
+    let raw = mail_with_cid_image_and_pdf(
         r#"<script>const s = '<img src="cid:bill">';</script>"#,
         "bill",
     );
-    assert_stored(raw.as_bytes(), &[(2, b"%PDF-first"), (3, b"%PDF-second")]);
+    assert_stored(
+        raw.as_bytes(),
+        &[(2, cid_image().as_bytes()), (3, b"%PDF-second")],
+    );
+}
+
+#[test]
+fn cid_referenced_pdfs_are_stored_with_or_without_a_sibling() {
+    for kind in ["related", "mixed"] {
+        for mime in ["application/pdf", "application/octet-stream"] {
+            let raw = format!(
+                "Content-Type: multipart/{kind}; boundary=b\r\n\r\n\
+                 --b\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:bill@x\">\r\n\
+                 --b\r\nContent-Type: {mime}\r\nContent-Disposition: inline; filename=bill.pdf\r\n\
+                 Content-ID: <bill@x>\r\n\r\n%PDF-first\r\n"
+            );
+            assert_stored(format!("{raw}--b--\r\n").as_bytes(), &[(2, b"%PDF-first")]);
+            assert_stored(
+                format!(
+                    "{raw}--b\r\nContent-Type: application/pdf\r\n\r\n%PDF-second\r\n--b--\r\n"
+                )
+                .as_bytes(),
+                &[(2, b"%PDF-first"), (3, b"%PDF-second")],
+            );
+        }
+    }
 }
 
 fn related(start: &str, first: &str, second: &str) -> String {
@@ -357,20 +392,21 @@ fn related(start: &str, first: &str, second: &str) -> String {
 
 #[test]
 fn attached_multipart_html_cannot_hide_documents() {
+    let image = cid_image();
     let raw = |kind, disposition, extra| {
         format!(
             "Content-Type: multipart/mixed; boundary=b\r\n\r\n\
              --b\r\nContent-Type: text/html\r\n\r\nbody\r\n\
              --b\r\nContent-Type: multipart/{kind}; boundary=c\r\n{disposition}\r\n\
              --c\r\nContent-Type: text/html\r\n\r\n<img src=cid:bill@x>\r\n{extra}--c--\r\n\
-             --b\r\nContent-Type: application/pdf\r\nContent-ID: <bill@x>\r\n\r\n%PDF-first\r\n\
+             --b\r\nContent-Type: image/png\r\nContent-ID: <bill@x>\r\n\r\n{image}\r\n\
              --b\r\nContent-Type: application/pdf\r\n\r\n%PDF-second\r\n--b--\r\n"
         )
     };
     let attachment = "Content-Disposition: attachment\r\n";
     assert_stored(
         raw("mixed", attachment, "").as_bytes(),
-        &[(4, b"%PDF-first"), (5, b"%PDF-second")],
+        &[(4, image.as_bytes()), (5, b"%PDF-second")],
     );
     let extra = "--c\r\nContent-Type: application/pdf\r\n\r\n%PDF-nested\r\n";
     for (kind, disposition, extra, positions) in [
@@ -386,24 +422,24 @@ fn attached_multipart_html_cannot_hide_documents() {
         }
     }
 
-    let pdfs: [(u32, &[u8]); 2] = [(2, b"%PDF-x"), (3, b"%PDF-y")];
+    let documents: [(u32, &[u8]); 2] = [(2, image.as_bytes()), (3, b"%PDF-y")];
     let attachment = "Content-Disposition: attachment; filename=package.mht\r\n";
     for (kind, disposition, html_disposition, expected) in [
-        ("related", attachment, attachment, &pdfs[..]),
-        ("mixed", attachment, "", &pdfs[..]),
+        ("related", attachment, attachment, &documents[..]),
+        ("mixed", attachment, "", &documents[..]),
         (
             "related",
             "Content-Disposition: inline\r\n",
             attachment,
-            &pdfs[1..],
+            &documents[1..],
         ),
-        ("related", "", attachment, &pdfs[1..]),
+        ("related", "", attachment, &documents[1..]),
     ] {
         let raw = format!(
             "Content-Type: multipart/{kind}; boundary=b; type=\"text/html\"\r\n{disposition}\r\n\
              --b\r\nContent-Type: text/html\r\n{html_disposition}\r\n\
              <a href=\"cid:bill@x\">Invoice</a>\r\n\
-             --b\r\nContent-Type: application/pdf\r\nContent-ID: <bill@x>\r\n\r\n%PDF-x\r\n\
+             --b\r\nContent-Type: image/png\r\nContent-ID: <bill@x>\r\n\r\n{image}\r\n\
              --b\r\nContent-Type: application/pdf\r\n\r\n%PDF-y\r\n--b--\r\n"
         );
         assert_stored(raw.as_bytes(), expected);
@@ -441,28 +477,31 @@ fn explicit_related_html_root_excludes_its_logo_from_extraction() {
 
 #[test]
 fn related_start_selects_the_body_subtree_or_leaves_the_default_body() {
-    let pdf = "Content-Type: application/pdf\r\nContent-ID: <bill>\r\n\r\n%PDF-data";
+    let image = format!(
+        "Content-Type: image/png\r\nContent-ID: <bill>\r\n\r\n{}",
+        cid_image()
+    );
     let decorates = "Content-Type: text/html\r\nContent-ID: <first>\r\n\r\n<img src=cid:bill>";
     let ignores = "Content-Type: text/html\r\nContent-ID: <second>\r\n\r\nplain";
     let alternative = "Content-Type: multipart/alternative; boundary=c\r\nContent-ID: <alternative>\r\n\r\n\
                        --c\r\nContent-Type: text/plain\r\n\r\nplain\r\n\
                        --c\r\nContent-Type: text/html\r\n\r\n<img src=cid:bill>\r\n--c--";
-    assert!(eligible(related("<ALTERNATIVE>", pdf, alternative).as_bytes()).is_empty());
+    assert!(eligible(related("<ALTERNATIVE>", &image, alternative).as_bytes()).is_empty());
 
-    let with_pdf = |start: &str| {
+    let with_image = |start: &str| {
         let mut raw = related(start, decorates, ignores);
         raw.truncate(raw.len() - "--b--\r\n".len());
-        raw.push_str(&format!("--b\r\n{pdf}\r\n--b--\r\n"));
+        raw.push_str(&format!("--b\r\n{image}\r\n--b--\r\n"));
         raw
     };
     assert_eq!(
-        eligible(with_pdf("<second>").as_bytes())
+        eligible(with_image("<second>").as_bytes())
             .iter()
             .map(|doc| doc.0)
             .collect::<Vec<_>>(),
         [3]
     );
-    assert!(eligible(with_pdf("<missing>").as_bytes()).is_empty());
+    assert!(eligible(with_image("<missing>").as_bytes()).is_empty());
 }
 
 #[test]
@@ -477,11 +516,12 @@ fn each_related_multipart_uses_only_its_own_root_for_cid_references() {
     };
     let mixed =
         format!("Content-Type: multipart/mixed; boundary=c\r\n\r\n--c\r\n{decorates}\r\n--c--");
+    let image = cid_image();
     let outer = |start: &str, body: &str| {
         format!(
             "Content-Type: multipart/related; boundary=b{start}\r\n\r\n\
              --b\r\n{body}\r\n\
-             --b\r\nContent-Type: application/pdf\r\nContent-ID: <bill>\r\n\r\n%PDF-first\r\n\
+             --b\r\nContent-Type: image/png\r\nContent-ID: <bill>\r\n\r\n{image}\r\n\
              --b\r\nContent-Type: application/pdf\r\n\r\n%PDF-second\r\n--b--\r\n"
         )
     };
@@ -526,7 +566,7 @@ fn each_related_multipart_uses_only_its_own_root_for_cid_references() {
     }
     assert_stored(
         nested.as_bytes(),
-        &[(4, b"%PDF-first"), (5, b"%PDF-second")],
+        &[(4, image.as_bytes()), (5, b"%PDF-second")],
     );
 }
 
@@ -694,7 +734,8 @@ fn malformed_headers_anywhere_in_the_email_prevent_all_storage() {
     for raw in [
         b"Content-Type: multipart/mixed; boundary=b\r\n\r\n\
           --b\r\nContent-Type: application/pdf\r\n\r\n%PDF-valid\r\n\
-          --b\r\nContent-Type: application/pdf\r\n%PDF-1.7\r\n\r\npayload\r\n--b--\r\n".as_slice(),
+          --b\r\nContent-Type: application/pdf\r\n%PDF-1.7\r\n\r\npayload\r\n--b--\r\n"
+            .as_slice(),
         b"Content-Type: multipart/mixed; boundary=b\r\n\r\n\
           --b\r\nContent-Type: application/pdf\r\n\r\n%PDF-valid\r\n\
           --b\r\nContent-Type: text/plain\r\nNot a header\r\n\r\ntext\r\n--b--\r\n",
@@ -829,9 +870,10 @@ fn boundary_with_a_line_break_is_unreadable() {
 }
 
 #[test]
-fn forward_cannot_let_epilogue_html_hide_a_pdf() {
+fn forward_cannot_let_epilogue_html_hide_an_image() {
+    let image = cid_image();
     assert_unreadable_without_storing(
-        b"Content-Type: multipart/mixed; boundary=b--x\r\n\r\n--b--x\r\nContent-Type: application/pdf\r\nContent-ID: <bill>\r\n\r\n%PDF-bill\r\n--b--x\r\nContent-Type: application/pdf\r\n\r\n%PDF-other\r\n--b--x\r\nContent-Type: message/rfc822\r\n\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nforward\r\n--b--x--\r\n--b--x\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:bill\">\r\n--b--x--\r\n",
+        format!("Content-Type: multipart/mixed; boundary=b--x\r\n\r\n--b--x\r\nContent-Type: image/png\r\nContent-ID: <bill>\r\n\r\n{image}\r\n--b--x\r\nContent-Type: application/pdf\r\n\r\n%PDF-other\r\n--b--x\r\nContent-Type: message/rfc822\r\n\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nforward\r\n--b--x--\r\n--b--x\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:bill\">\r\n--b--x--\r\n").as_bytes(),
     );
 }
 

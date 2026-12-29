@@ -5,7 +5,21 @@ fn eligibility_depends_on_declared_type_decoded_size_and_cid_not_content() {
     let big = 10 * 1024;
     for (mime, name, cid, size, expected) in [
         ("application/pdf", None, false, 0, Some(Pdf)),
-        ("application/pdf", Some("r.pdf"), true, big, None),
+        ("application/pdf", Some("r.pdf"), true, big, Some(Pdf)),
+        (
+            "application/octet-stream",
+            Some("bill.pdf"),
+            true,
+            1,
+            Some(Pdf),
+        ),
+        (
+            "application/octet-stream",
+            Some("scan.bin"),
+            true,
+            big,
+            None,
+        ),
         ("Application/PDF; name=r.pdf", None, false, 1, Some(Pdf)),
         (
             "application/octet-stream",

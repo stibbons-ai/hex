@@ -241,7 +241,7 @@ fn collect_cid(value: &str, references: &mut HashSet<String>) {
     }
 }
 
-// A missed reference keeps extra decoration; a false reference loses a Document.
+// A missed reference keeps extra decoration; a false reference can exclude an image.
 fn collect_references(mut html: &str, references: &mut HashSet<String>) {
     let mut values = Vec::new();
     while let Some((_, rest)) = html.split_once('<') {

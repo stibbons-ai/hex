@@ -283,15 +283,16 @@ Document IDs. A replay keeps the same IDs, bytes and original storage time. Raw 
 stays in `intake.sqlite`; existing accepted mail is left pending when the store is upgraded.
 
 - Eligibility uses the declared media type, not the contents. A generic binary part named
-  `*.pdf` counts as a PDF. Images below 10 KiB decoded and parts referenced by `cid:` URLs in
-  the HTML body's attributes or CSS `url(...)` are decoration. An `inline` scan without such a
-  reference can be a Document. Documents inside attached emails are not extracted. If an attached
-  email is not transfer-encoded and is marked as multipart (common with “forward as attachment”),
-  even if it contains only one part, hex records the whole Intake as unreadable and extracts none
-  of its attachments.
+  `*.pdf` counts as a PDF. PDFs are never decoration. Images below 10 KiB decoded or referenced
+  by `cid:` URLs in the HTML body's attributes or CSS `url(...)` are decoration. An `inline` scan
+  without such a reference can be a Document. Documents inside attached emails are not extracted.
+  If an attached email is not transfer-encoded and is marked as multipart (common with “forward
+  as attachment”), even if it contains only one part, hex records the whole Intake as unreadable
+  and extracts none of its attachments.
 - Bytes are stored after MIME transfer decoding, without conversion. For damaged transfer
   encoding, hex keeps what the decoder yields and still handles the other parts.
-- An Intake with no eligible Documents, or unreadable MIME, is recorded as failed with its
+- A malformed header line in the email or one of its own parts makes the Intake unreadable.
+  An Intake with no eligible Documents, or unreadable MIME, is recorded as failed with its
   Run ID and cause in the service log. Extraction failures do not move mail to `hex/failed`.
   A storage failure instead leaves the Intake pending for another wake, a restart, or the
   worker's five-minute check. Neither outcome changes how other emails are accepted or moved.
