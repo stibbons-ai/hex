@@ -2335,6 +2335,16 @@ fn select_data_ending_in_a_literal_hides_no_new_uidvalidity() {
 }
 
 #[test]
+fn select_rejects_a_literal_on_exists_before_scanning() {
+    reused_uid_after_select(
+        Some(format!(
+            "* OK [UIDVALIDITY {RECREATED_VALIDITY}] recreated\r\n* 1 EXISTS {{1}}\r\nx\r\n"
+        )),
+        true,
+    );
+}
+
+#[test]
 fn select_uidvalidity_text_ending_like_a_literal_hides_no_new_uidvalidity() {
     reused_uid_after_select(
         Some(format!(
@@ -2382,6 +2392,36 @@ fn changed_uidvalidity_behind_the_size_reply_prevents_a_move_on_the_old_outcome(
     reused_uid_after_sizes(format!(
         "* OK [UIDVALIDITY {RECREATED_VALIDITY}] recreated\r\n"
     ));
+}
+
+#[test]
+fn an_exists_literal_behind_the_size_reply_requires_a_new_session() {
+    let raw = email("listed", 5);
+    let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(7, vec![], raw.clone())]);
+    let notice = "* 1 EXISTS {1}\r\nx\r\n".to_owned();
+    peer.state().recreate_after_sizes = Some((message(7, vec![], raw.clone()), notice));
+    let home = Home::new(&peer, "");
+    let server = home.spawn();
+    peer.wait_for("the email moved", |s| {
+        s.folder(ACCEPTED).len() == 1 && s.idling == 1
+    });
+    let log = server.stop();
+    {
+        let state = peer.state();
+        let commands = &state.commands;
+        let sizes = commands
+            .iter()
+            .position(|c| c == "UID FETCH 1:* (UID RFC822.SIZE)")
+            .unwrap();
+        assert_eq!(commands[sizes + 1], "CAPABILITY", "{commands:?}");
+        assert_eq!(state.logins, 2, "{log}");
+        assert_eq!(state.folder(ACCEPTED)[0].raw, raw);
+    }
+    let (store, source) = home.store(&peer);
+    let intakes = store.intakes(&source).unwrap();
+    assert_eq!(intakes.len(), 1);
+    assert_eq!(intakes[0].delivery.validity.get(), RECREATED_VALIDITY);
+    assert_eq!(intakes[0].raw, raw);
 }
 
 #[test]
