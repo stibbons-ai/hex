@@ -40,6 +40,8 @@ CREATE TABLE documents_v2 (
     bytes BLOB NOT NULL,
     stored_at INTEGER NOT NULL CHECK (stored_at >= 0)
 ) STRICT;
+-- STRICT coerces before checking types, so copying alone can hide corruption.
+INSERT INTO documents_v2 (id) SELECT NULL FROM pragma_integrity_check WHERE integrity_check <> 'ok';
 INSERT INTO documents_v2 SELECT id, mime, name, bytes, stored_at FROM documents;
 DROP TABLE documents;
 ALTER TABLE documents_v2 RENAME TO documents;

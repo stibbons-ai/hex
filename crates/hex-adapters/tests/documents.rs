@@ -413,38 +413,76 @@ fn a_constraint_violation_refuses_the_v1_upgrade_without_changing_the_file() {
 }
 
 #[test]
-fn null_bytes_refuse_the_v1_upgrade_without_changing_the_file() {
-    let dir = private_dir();
-    let db = open_v1(dir.path());
-    db.execute_batch(
-        "PRAGMA writable_schema = ON;
-         UPDATE sqlite_schema SET sql = replace(sql, 'bytes BLOB NOT NULL', 'bytes BLOB')
-         WHERE name = 'documents';
-         PRAGMA writable_schema = RESET;",
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO documents VALUES
-         (?1, 'application/pdf', 'healthy', X'01', 42),
-         (?2, 'application/pdf', 'corrupt', NULL, 42)",
-        (document_id(0).to_bytes(), document_id(1).to_bytes()),
-    )
-    .unwrap();
-    db.execute_batch(
-        "PRAGMA writable_schema = ON;
-         UPDATE sqlite_schema SET sql = replace(sql, 'bytes BLOB,', 'bytes BLOB NOT NULL,')
-         WHERE name = 'documents';
-         PRAGMA writable_schema = RESET;",
-    )
-    .unwrap();
-    assert_eq!(db.pragma_query_one::<i64>(None, "user_version").unwrap(), 1);
-    assert_eq!(
-        db.pragma_query_one::<String>(None, "integrity_check")
-            .unwrap(),
-        "NULL value in documents.bytes"
-    );
-    drop(db);
-    assert_v1_upgrade_refused(dir.path());
+fn corrupt_values_refuse_the_v1_upgrade_without_changing_the_file() {
+    let cases = [
+        (
+            "bytes BLOB NOT NULL",
+            "bytes BLOB",
+            "'corrupt', NULL, 42",
+            "NULL value in documents.bytes",
+        ),
+        (
+            "stored_at INTEGER",
+            "stored_at ANY",
+            "'corrupt', X'02', '123'",
+            "non-INTEGER value in documents.stored_at",
+        ),
+        (
+            "stored_at INTEGER",
+            "stored_at ANY",
+            "'corrupt', X'02', 123.0",
+            "non-INTEGER value in documents.stored_at",
+        ),
+        (
+            "name TEXT",
+            "name ANY",
+            "45, X'02', 42",
+            "non-TEXT value in documents.name",
+        ),
+    ];
+    for (column, relaxed, values, expected) in cases {
+        let dir = private_dir();
+        let db = open_v1(dir.path());
+        let schema_sql = "SELECT sql FROM sqlite_schema WHERE name = 'documents'";
+        let original: String = db.query_row(schema_sql, [], |row| row.get(0)).unwrap();
+        db.execute_batch("PRAGMA writable_schema = ON").unwrap();
+        db.execute(
+            "UPDATE sqlite_schema SET sql = replace(sql, ?1, ?2) WHERE name = 'documents'",
+            (column, relaxed),
+        )
+        .unwrap();
+        db.execute_batch("PRAGMA writable_schema = RESET").unwrap();
+        db.execute(
+            &format!(
+                "INSERT INTO documents VALUES
+                 (?1, 'application/pdf', 'healthy', X'01', 42),
+                 (?2, 'application/pdf', {values})"
+            ),
+            (document_id(0).to_bytes(), document_id(1).to_bytes()),
+        )
+        .unwrap();
+        db.execute_batch("PRAGMA writable_schema = ON").unwrap();
+        db.execute(
+            "UPDATE sqlite_schema SET sql = ?1 WHERE name = 'documents'",
+            [&original],
+        )
+        .unwrap();
+        db.execute_batch("PRAGMA writable_schema = RESET").unwrap();
+        assert_eq!(db.pragma_query_one::<i64>(None, "user_version").unwrap(), 1);
+        assert_eq!(
+            db.query_row(schema_sql, [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            original
+        );
+        assert_eq!(
+            db.pragma_query_one::<String>(None, "integrity_check")
+                .unwrap(),
+            expected,
+            "{values}"
+        );
+        drop(db);
+        assert_v1_upgrade_refused(dir.path());
+    }
 }
 
 fn assert_v1_upgrade_refused(dir: &std::path::Path) {
