@@ -319,8 +319,8 @@ expired bytes. Existing accepted mail is left pending when the Intake store is u
   Expired input must be supplied again; hex does not refetch it. Raw accepted mail in
   `intake.sqlite` (including attachments), the Outbox and the Archive are not covered.
 - A v1 Document store is upgraded in place. It reuses cleared space rather than shrinking;
-  an older build refuses the upgraded store. The first start after the upgrade needs free disk
-  space of about the size of the stored Documents.
+  an older build refuses the upgraded store. Allow about twice the current size of
+  `documents.sqlite` in free disk space for the first start after the upgrade, plus some headroom.
 
 ## Development
 
