@@ -100,15 +100,17 @@ fn scores_private_intakes_with_the_real_detector_and_keeps_names_out_of_stdout_a
     let repo = tempfile::tempdir().unwrap();
     git(repo.path(), &["init", "-q"], 0);
     let f = fixtures.path();
+    let backtick_names = [1, 79, 80].map(|count| format!("{} **example**.pdf", "`".repeat(count)));
+    let linked_name = "`[extra](https://example.test) www.example.test`.pdf";
     fs::write(
         f.join("secret-mixed.eml"),
         multipart(&[
             ("application/pdf", Some("kept.pdf")),
             ("image/png", Some("tiny.png")),
-            (
-                "application/pdf",
-                Some("`[extra](https://example.test) www.example.test`.pdf"),
-            ),
+            ("application/pdf", Some(linked_name)),
+            ("application/pdf", Some(&backtick_names[0])),
+            ("application/pdf", Some(&backtick_names[1])),
+            ("application/pdf", Some(&backtick_names[2])),
         ]),
     )
     .unwrap();
@@ -135,29 +137,43 @@ fn scores_private_intakes_with_the_real_detector_and_keeps_names_out_of_stdout_a
     assert_eq!(
         stdout,
         format!(
-            "Intakes: 4\nTP: 2, FP: 1, FN: 2\nPrecision: 0.666667, recall: 0.500000\nReports: {}\n",
+            "Intakes: 4\nTP: 2, FP: 4, FN: 2\nPrecision: 0.333333, recall: 0.500000\nReports: {}\n",
             run.display()
         )
     );
     assert_eq!(
         report,
         json!({"set": "private", "warning": "Private fixtures. Do not commit or quote this report.", "summary": {
-            "true_positives": 2, "false_positives": 1, "false_negatives": 2,
-            "precision": 2.0 / 3.0, "recall": 0.5
+            "true_positives": 2, "false_positives": 4, "false_negatives": 2,
+            "precision": 1.0 / 3.0, "recall": 0.5
         }, "intakes": [
-            {"file": "secret-mixed.eml", "outcome": "extracted", "true_positives": 1, "misses": ["tiny.png"], "false_positives": ["`[extra](https://example.test) www.example.test`.pdf"]},
+            {"file": "secret-mixed.eml", "outcome": "extracted", "true_positives": 1, "misses": ["tiny.png"], "false_positives": [linked_name, backtick_names[0], backtick_names[1], backtick_names[2]]},
             {"file": "secret-unnamed.eml", "outcome": "extracted", "true_positives": 1, "misses": [], "false_positives": []},
             {"file": "secret-broken.eml", "outcome": "unreadable email", "true_positives": 0, "misses": ["missing\u{1b}\u{202e}.pdf"], "false_positives": []},
             {"file": "secret-zero.eml", "outcome": "no Documents", "true_positives": 0, "misses": [], "false_positives": []}
         ]})
     );
     assert!(markdown.contains("Do not commit or quote"));
-    assert!(markdown.contains("Precision: 0.666667, recall: 0.500000"));
+    assert!(markdown.contains("Precision: 0.333333, recall: 0.500000"));
     assert!(markdown.contains("secret-mixed.eml"));
     assert!(markdown.contains("tiny.png"));
-    assert!(markdown.contains(
-        "- False positive: `` `[extra](https://example.test) www.example.test`.pdf ``\n"
-    ));
+    let mut false_positives = markdown
+        .lines()
+        .filter(|line| line.starts_with("- False positive: "));
+    assert_eq!(
+        false_positives.next(),
+        Some(
+            r"- False positive: ` \u{60}[extra](https://example.test) www.example.test\u{60}.pdf `"
+        )
+    );
+    for count in [1, 79, 80] {
+        let expected = format!(
+            "- False positive: ` {} **example**.pdf `",
+            r"\u{60}".repeat(count)
+        );
+        assert_eq!(false_positives.next(), Some(expected.as_str()));
+    }
+    assert_eq!(false_positives.next(), None);
     assert!(markdown.contains(r"missing\u{1b}\u{202e}.pdf"));
     assert!(!markdown.contains(['\u{1b}', '\u{202e}']));
     let raw_json = fs::read_to_string(repo.path().join(&run).join("report.json")).unwrap();
@@ -360,6 +376,10 @@ fn late_read_failure_names_only_the_fixture_and_writes_no_reports() {
     let cwd = tempfile::tempdir().unwrap();
     let eml = private_io_fixture(folder.path());
     fs::set_permissions(&eml, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&eml).is_ok() {
+        eprintln!("Skipping late read failure: runner can open a mode-0000 file");
+        return;
+    }
 
     let stderr = fixture_refusal(folder.path(), cwd.path());
     assert!(
@@ -369,6 +389,29 @@ fn late_read_failure_names_only_the_fixture_and_writes_no_reports() {
     assert!(stderr.contains("Permission denied"), "{stderr:?}");
     assert!(!stderr.contains("private-attachment.pdf"), "{stderr:?}");
     assert!(!stderr.contains("private-label.pdf"), "{stderr:?}");
+}
+
+#[test]
+fn failed_ignore_guard_initialization_leaves_git_clean_and_allows_retry() {
+    let folder = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let cwd = repo.path();
+    git(cwd, &["init", "-q"], 0);
+    private_io_fixture(folder.path());
+
+    let output = shell_eval(cwd, r#"trap '' XFSZ && ulimit -f 0 && exec "$0" "$@""#)
+        .arg(folder.path())
+        .output()
+        .unwrap();
+    let stderr = failure_stderr(output);
+    assert!(stderr.starts_with("hex-eval: eval-results: "), "{stderr:?}");
+    assert!(stderr.contains("File too large"), "{stderr:?}");
+    assert!(!cwd.join("eval-results/.gitignore").exists());
+    let status = ["status", "--short", "--untracked-files=all"];
+    assert_eq!(git(cwd, &status, 0), "");
+
+    reports(cwd, eval(cwd).arg(folder.path()).output().unwrap());
+    assert_eq!(git(cwd, &status, 0), "");
 }
 
 #[test]
@@ -659,7 +702,12 @@ fn refuses_to_write_through_a_symlink_or_without_its_ignore_guard() {
     assert_eq!(fs::read_dir(&results).unwrap().count(), 1);
     fs::remove_file(&ignore).unwrap();
 
-    for (mode, content) in [(0o664, "*\n"), (0o644, "keep this\n"), (0o644, "x\n")] {
+    for (mode, content) in [
+        (0o664, "*\n"),
+        (0o644, "keep this\n"),
+        (0o644, "x\n"),
+        (0o644, ""),
+    ] {
         fs::write(&ignore, content).unwrap();
         fs::set_permissions(&ignore, fs::Permissions::from_mode(mode)).unwrap();
         refused();

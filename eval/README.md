@@ -77,7 +77,8 @@ attachments are not Documents and carry no label; Intakes 11 and 12 have zero Do
 - names must match exactly. For a nameless MIME candidate, use `part-<n>`, where `n` is the
   zero-based MIME position, including containers and body parts but not parts of attached
   emails. A label matching more than one candidate is rejected as ambiguous;
-- unknown (mistyped) keys at any level are rejected.
+- unknown (mistyped) keys at any level are rejected;
+- use objects with these keys; positional arrays may decode but are unsupported.
 
 ## Reproduce the synthetic set
 

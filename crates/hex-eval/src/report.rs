@@ -139,17 +139,18 @@ impl Report {
 }
 
 fn markdown_name(out: &mut impl Write, name: &str) -> io::Result<()> {
-    // Code spans disable Markdown and autolinks; no sender backtick run can close this span.
-    let width = 1 + name.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
-    write!(out, "{:`<width$} ", "")?;
+    // Code spans disable Markdown and autolinks; escaped backticks cannot close the span.
+    out.write_all(b"` ")?;
     for ch in name.chars() {
-        if ch.is_ascii_graphic() || ch == ' ' {
+        if ch == '`' {
+            out.write_all(br"\u{60}")?;
+        } else if ch.is_ascii_graphic() || ch == ' ' {
             write!(out, "{ch}")?;
         } else {
             write!(out, "{}", ch.escape_debug())?;
         }
     }
-    write!(out, " {:`<width$}", "")
+    out.write_all(b" `")
 }
 
 fn private_file(path: &Path) -> io::Result<File> {
@@ -187,8 +188,17 @@ fn new_run(root: &Path, millis: u64) -> io::Result<PathBuf> {
         .open(&ignore)
     {
         Ok(mut file) => {
-            file.write_all(IGNORE)?;
-            file.set_permissions(fs::Permissions::from_mode(0o644))?;
+            if let Err(error) = file
+                .write_all(IGNORE)
+                .and_then(|()| file.set_permissions(fs::Permissions::from_mode(0o644)))
+            {
+                return Err(match fs::remove_file(&ignore) {
+                    Ok(()) => error,
+                    Err(cleanup) => io::Error::other(format!(
+                        "{error}; could not remove failed .gitignore: {cleanup}"
+                    )),
+                });
+            }
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             let metadata = ignore.symlink_metadata()?;
