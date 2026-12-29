@@ -9,6 +9,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
@@ -321,11 +322,17 @@ impl Home {
             .unwrap();
         fs::create_dir(dir.path().join("run")).unwrap();
         fs::set_permissions(dir.path().join("run"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(dir.path().join("state")).unwrap();
+        fs::set_permissions(dir.path().join("state"), fs::Permissions::from_mode(0o700)).unwrap();
         Self { dir }
     }
 
     fn socket(&self) -> PathBuf {
         self.dir.path().join("run/hex.sock")
+    }
+
+    fn state(&self) -> PathBuf {
+        self.dir.path().join("state")
     }
 
     fn log(&self) -> PathBuf {
@@ -334,8 +341,9 @@ impl Home {
 
     fn configure(&self, http_port: u16, edit: impl Fn(String) -> String) -> PathBuf {
         let config = format!(
-            "socket = \"{}\"\n{}",
+            "socket = \"{}\"\nstate = \"{}\"\n{}",
             self.socket().display(),
+            self.state().display(),
             slack::settings(http_port)
         );
         let path = self.dir.path().join("hex.toml");
@@ -370,6 +378,12 @@ struct Service(Option<Child>);
 impl Service {
     fn pid(&self) -> libc::pid_t {
         self.0.as_ref().unwrap().id() as libc::pid_t
+    }
+
+    fn kill(mut self) {
+        let mut child = self.0.take().unwrap();
+        child.kill().unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
     }
 
     /// Waits for the service to exit, at most 10 s.
@@ -419,7 +433,7 @@ fn assert_clean(log: &str) {
 }
 
 /// The example's commented assistant block, once uncommented, passes validation and the
-/// credential checks; the service then stops at the placeholder socket's missing directory.
+/// credential and state checks; the service then stops at the test socket's missing directory.
 #[test]
 fn the_example_assistant_settings_are_valid() {
     let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/hex.example.toml");
@@ -431,6 +445,18 @@ fn the_example_assistant_settings_are_valid() {
         .collect();
     let home = Home::new();
     let config = home.dir.path().join("example.toml");
+    let head = head
+        .replace(
+            "# state = \"/Users/you/.local/state/hex\"",
+            &format!("state = \"{}\"", home.state().display()),
+        )
+        .replace(
+            "socket = \"/Users/you/.local/state/hex/hex.sock\"",
+            &format!(
+                "socket = \"{}/missing/hex.sock\"",
+                home.dir.path().display()
+            ),
+        );
     fs::write(&config, format!("{head}{block}")).unwrap();
     assert_eq!(home.spawn(&config, &TOKENS).exit_code(), Some(1));
     let log = home.stderr();
@@ -718,6 +744,17 @@ fn only_the_allowed_user_gets_one_answer_in_the_originating_thread() {
         json!({"channel": DM, "thread_ts": "200.000100", "text": "ANSWER-2 from the model: &lt;!here&gt; &amp; co"})
     );
 
+    let asked = peer.seen("/v1/messages");
+    assert_eq!(
+        asked[1].body,
+        json!({"model": MODEL, "max_tokens": 256, "messages": [
+            {"role": "user", "content": "QUESTION-1 is a < b && c?"},
+            {"role": "assistant", "content": "ANSWER-1 from the model: <!here> & co"},
+            {"role": "user", "content": "QUESTION-2 and next month?"},
+        ]})
+    );
+    eprintln!("Observed provider body: {}", asked[1].body);
+
     // A failing model is explained once in its own thread, with nothing from the provider.
     peer.set(Typing::Unsupported, Model::Down);
     slack.dm(USER, "QUESTION-3 hello?", "300.000100", None);
@@ -725,6 +762,11 @@ fn only_the_allowed_user_gets_one_answer_in_the_originating_thread() {
     assert_eq!(
         posts[2].body,
         json!({"channel": DM, "thread_ts": "300.000100", "text": FAILURE_REPLY})
+    );
+
+    assert_eq!(
+        peer.seen("/v1/messages")[2].body["messages"],
+        json!([{"role": "user", "content": "QUESTION-3 hello?"}])
     );
 
     // Denied traffic after answers still has no effect; the local control socket still works.
@@ -801,7 +843,7 @@ fn only_the_allowed_user_gets_one_answer_in_the_originating_thread() {
         "envelope ignored: not an Events API event",
         "typing indication failed: channel refused the call: method_not_supported_for_channel_type",
         "typing indication failed: channel call timed out",
-        "no answer, explained in the conversation: model provider unavailable (HTTP 500)",
+        "no answer: model provider unavailable (HTTP 500)",
         "connection failed: apps.connections.open: channel refused the call: invalid_auth",
         "connection failed: apps.connections.open: unusable URL",
         "unreadable envelope ignored",
@@ -817,4 +859,214 @@ fn only_the_allowed_user_gets_one_answer_in_the_originating_thread() {
         "{log}"
     );
     assert!(log.ends_with("hex-server: stopped\n"), "{log}");
+    for entry in fs::read_dir(home.state()).unwrap() {
+        let bytes = fs::read(entry.unwrap().path()).unwrap();
+        assert!(
+            !bytes
+                .windows(CANARY.len())
+                .any(|window| window == CANARY.as_bytes())
+        );
+    }
+}
+
+#[test]
+fn slack_requires_private_state_before_listening() {
+    let peer = HttpPeer::start(1);
+    let home = Home::new();
+    let config = home.configure(peer.port, |c| {
+        c.lines()
+            .filter(|line| !line.starts_with("state ="))
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    assert_eq!(home.spawn(&config, &TOKENS).exit_code(), Some(1));
+    let log = home.stderr();
+    assert!(log.contains("missing setting `state`"), "{log}");
+    assert!(!home.socket().exists(), "{log}");
+
+    fs::set_permissions(home.state(), fs::Permissions::from_mode(0o750)).unwrap();
+    let config = home.configure(peer.port, |c| c);
+    assert_eq!(home.spawn(&config, &TOKENS).exit_code(), Some(1));
+    let log = home.stderr();
+    assert!(
+        log.contains("use the state directory (it must be yours, mode 700)"),
+        "{log}"
+    );
+    assert!(!home.socket().exists(), "{log}");
+    assert!(peer.seen("/api/apps.connections.open").is_empty());
+}
+
+#[test]
+fn history_and_deduplication_survive_sigkill_and_stay_scoped_to_workspace_and_channel() {
+    let ws = WsPeer::start();
+    let peer = HttpPeer::start(ws.port);
+    let home = Home::new();
+    let config = home.configure(peer.port, |c| c);
+    let root = "200.000100";
+
+    let service = home.spawn(&config, &TOKENS);
+    let mut slack = ws.next();
+    slack.dm(USER, "QUESTION-1 original", root, None);
+    peer.wait_for("/api/chat.postMessage", 1);
+    service.kill();
+
+    let service = home.spawn(&config, &TOKENS);
+    let mut slack = ws.next();
+    slack.dm(USER, "QUESTION-1 original", root, None);
+    slack.sent -= 1; // Redeliver the exact same envelope.
+    slack.dm(USER, "QUESTION-1 original", root, None);
+    slack.event(
+        TEAM,
+        json!({
+            "type": "message", "subtype": "message_changed", "channel": DM, "channel_type": "im",
+            "message": {"user": USER, "ts": root, "text": format!("{CANARY} edited")}
+        }),
+    );
+    slack.dm(
+        USER,
+        &format!("{CANARY} replacement"),
+        root,
+        Some("199.000100"),
+    );
+    slack.dm(USER, "QUESTION-2 after restart", "200.000200", Some(root));
+    let posts = peer.wait_for("/api/chat.postMessage", 2);
+    service.kill();
+    assert_eq!(posts[1].body["thread_ts"], root);
+    assert!(
+        posts[1].body["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("ANSWER-2 ")
+    );
+    let asked = peer.seen("/v1/messages");
+    assert_eq!(asked.len(), 2);
+    assert_eq!(
+        asked[1].body["messages"],
+        json!([
+            {"role": "user", "content": "QUESTION-1 original"},
+            {"role": "assistant", "content": "ANSWER-1 from the model: <!here> & co"},
+            {"role": "user", "content": "QUESTION-2 after restart"},
+        ])
+    );
+    assert_eq!(peer.seen("/api/assistant.threads.setStatus").len(), 2);
+    let log = home.stderr();
+    assert_clean(&log);
+    let duplicate = "hex-server: assistant: duplicate message ignored";
+    assert_eq!(
+        log.lines().filter(|line| *line == duplicate).count(),
+        3,
+        "{log}"
+    );
+    assert!(
+        log.contains("event ignored: an edit, deletion or system message"),
+        "{log}"
+    );
+    eprintln!("{duplicate}");
+
+    for (count, team) in [(3, TEAM), (4, "T0OTHER")] {
+        let channel = "D0OTHER";
+        let config = home.configure(peer.port, |c| c.replace(DM, channel).replace(TEAM, team));
+        let service = home.spawn(&config, &TOKENS);
+        let mut slack = ws.next();
+        slack.event(
+            team,
+            json!({
+                "type": "message", "user": USER, "ts": root, "channel": channel,
+                "channel_type": "im", "text": "QUESTION-1 new scope",
+            }),
+        );
+        let posts = peer.wait_for("/api/chat.postMessage", count);
+        service.kill();
+        assert_eq!(posts[count - 1].body["channel"], channel);
+        assert!(
+            posts[count - 1].body["text"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("ANSWER-{count} "))
+        );
+        assert_eq!(
+            peer.seen("/v1/messages")[count - 1].body["messages"],
+            json!([
+                {"role": "user", "content": "QUESTION-1 new scope"},
+            ])
+        );
+        assert_clean(&home.stderr());
+    }
+}
+
+#[test]
+fn a_question_interrupted_in_the_model_is_kept_but_not_reprocessed() {
+    let ws = WsPeer::start();
+    let peer = HttpPeer::start(ws.port);
+    let home = Home::new();
+    let config = home.configure(peer.port, |c| c);
+    let root = "200.000100";
+
+    peer.set(Typing::Unsupported, Model::Stalled);
+    let service = home.spawn(&config, &TOKENS);
+    let mut slack = ws.next();
+    slack.dm(USER, "QUESTION-1 interrupted", root, None);
+    peer.wait_for("/v1/messages", 1);
+    service.kill();
+    assert!(peer.seen("/api/chat.postMessage").is_empty());
+    peer.set(Typing::Unsupported, Model::Answers);
+
+    let service = home.spawn(&config, &TOKENS);
+    let mut slack = ws.next();
+    slack.dm(USER, "QUESTION-1 interrupted", root, None);
+    slack.dm(USER, "QUESTION-2 follow-up", "200.000200", Some(root));
+    let posts = peer.wait_for("/api/chat.postMessage", 1);
+    service.kill();
+    let asked = peer.seen("/v1/messages");
+    assert_eq!(asked.len(), 2);
+    assert_eq!(peer.seen("/api/assistant.threads.setStatus").len(), 2);
+    assert_eq!(posts[0].body["thread_ts"], root);
+    assert_eq!(
+        asked[1].body["messages"],
+        json!([
+            {"role": "user", "content": "QUESTION-1 interrupted"},
+            {"role": "user", "content": "QUESTION-2 follow-up"},
+        ])
+    );
+    assert_clean(&home.stderr());
+}
+
+#[test]
+fn a_storage_failure_posts_only_the_apology_and_logs_a_safe_cause() {
+    let ws = WsPeer::start();
+    let peer = HttpPeer::start(ws.port);
+    let home = Home::new();
+    let config = home.configure(peer.port, |c| c);
+    drop(hex_adapters::conversations::SqliteConversationStore::open(&home.state()).unwrap());
+    let db = rusqlite::Connection::open(home.state().join("conversations.sqlite")).unwrap();
+    db.execute_batch(&format!(
+        "CREATE TRIGGER unavailable BEFORE UPDATE OF answer ON messages
+         BEGIN SELECT RAISE(ABORT, '{CANARY} private database error'); END;"
+    ))
+    .unwrap();
+    drop(db);
+    let service = home.spawn(&config, &TOKENS);
+    let mut slack = ws.next();
+    slack.dm(
+        USER,
+        "QUESTION-1 answer write will fail",
+        "200.000100",
+        None,
+    );
+    let posts = peer.wait_for("/api/chat.postMessage", 1);
+    assert_eq!(posts[0].body["text"], FAILURE_REPLY);
+    // SAFETY: plain kill(2) on our own child's pid. Join so the diagnostic is flushed.
+    assert_eq!(unsafe { libc::kill(service.pid(), libc::SIGTERM) }, 0);
+    assert_eq!(service.exit_code(), Some(0));
+    assert_eq!(peer.seen("/api/chat.postMessage").len(), 1);
+    let log = home.stderr();
+    assert_clean(&log);
+    let diagnostic = log
+        .lines()
+        .find(|line| {
+            line.contains("conversation storage failed")
+                && line.contains("refused by a schema rule")
+        })
+        .unwrap_or_else(|| panic!("{log}"));
+    eprintln!("{diagnostic}");
 }

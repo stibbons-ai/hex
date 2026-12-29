@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::str::FromStr;
 
 use hex_domain::{
-    DocumentId, EventId, IdError, IntakeId, OperationId, OperationName, PREFIXES, PartPosition,
-    RunId,
+    ChatAdapter, ChatId, Conversation, ConversationId, DocumentId, EventId, IdError, IntakeId,
+    MessageId, MessageTs, OperationId, OperationName, PREFIXES, PartPosition, RunId,
 };
 
 const RUN: &str = "run_01890a5d-ac96-774b-bcce-b302099a8057";
@@ -13,6 +13,97 @@ const EVENT: &str = "evt_01890a5d-ac96-774b-bcce-b302099a8057";
 /// UUIDv5 of `alpha` in the operation namespace, computed with Python's `uuid.uuid5`.
 const ALPHA: &str = "op_7e479047-84fc-5480-930c-4e12f87d4658";
 const BRAVO: &str = "op_38be927e-152a-50ac-8e7d-023a761a7236";
+
+const CONVERSATION: &str = "conv_60f12063-a0a4-5b63-805d-9f13430f5dcd";
+const MESSAGE: &str = "msg_40b9019a-6217-5f58-ab58-e589a246d1a0";
+
+fn conversation(adapter: ChatAdapter, workspace: &str, channel: &str, root: &str) -> Conversation {
+    Conversation {
+        adapter,
+        workspace: ChatId::parse(workspace).unwrap(),
+        channel: ChatId::parse(channel).unwrap(),
+        root: MessageTs::parse(root).unwrap(),
+    }
+}
+
+fn message_id(conversation: &Conversation, ts: &str) -> MessageId {
+    MessageId::derive(conversation, &MessageTs::parse(ts).unwrap())
+}
+
+#[test]
+fn conversation_and_message_identities_match_independent_uuidv5_vectors() {
+    // SHA-1 over namespace bytes and length-prefixed fields, using Bun's node:crypto.
+    let conv = conversation(ChatAdapter::new("slack"), "T1", "D1", "1.000100");
+    let id = ConversationId::derive(&conv);
+    let msg = message_id(&conv, "2.000200");
+    assert_eq!(id.to_string(), CONVERSATION);
+    assert_eq!(msg.to_string(), MESSAGE);
+    assert_ne!(id.to_bytes(), message_id(&conv, "1.000100").to_bytes());
+
+    let conv_wire = toml::Value::try_from(id).unwrap();
+    let msg_wire = toml::Value::try_from(msg).unwrap();
+    assert_eq!(conv_wire, toml::Value::String(CONVERSATION.into()));
+    assert_eq!(msg_wire, toml::Value::String(MESSAGE.into()));
+    assert_eq!(conv_wire.clone().try_into::<ConversationId>().unwrap(), id);
+    assert_eq!(msg_wire.clone().try_into::<MessageId>().unwrap(), msg);
+    assert!(conv_wire.try_into::<MessageId>().is_err());
+    assert!(msg_wire.try_into::<ConversationId>().is_err());
+    assert_eq!(format!("{id:?}"), format!("ConversationId({CONVERSATION})"));
+    assert_eq!(format!("{msg:?}"), format!("MessageId({MESSAGE})"));
+    assert_eq!(ConversationId::from_bytes(id.to_bytes()), Ok(id));
+    assert_eq!(MessageId::from_bytes(msg.to_bytes()), Ok(msg));
+    for valid_prefix in ["conv", "msg"] {
+        let v7 = format!("{valid_prefix}_{}", RUN.strip_prefix("run_").unwrap());
+        assert_eq!(
+            if valid_prefix == "conv" {
+                v7.parse::<ConversationId>().unwrap_err()
+            } else {
+                v7.parse::<MessageId>().unwrap_err()
+            },
+            IdError::WrongVersion { expected: 5 }
+        );
+    }
+    let v7 = RunId::from_str(RUN).unwrap().to_bytes();
+    assert_eq!(
+        ConversationId::from_bytes(v7),
+        Err(IdError::WrongVersion { expected: 5 })
+    );
+    assert_eq!(
+        MessageId::from_bytes(v7),
+        Err(IdError::WrongVersion { expected: 5 })
+    );
+}
+
+#[test]
+fn conversation_and_message_identities_scope_all_fields_without_normalizing() {
+    let slack = ChatAdapter::new("slack");
+    let other = ChatAdapter::new("other");
+    let conv = conversation(slack, "T1", "D1", "1.000100");
+    let root = ConversationId::derive(&conv);
+    let message = message_id(&conv, "2.000200");
+    for changed in [
+        conversation(other, "T1", "D1", "1.000100"),
+        conversation(slack, "T2", "D1", "1.000100"),
+        conversation(slack, "T1", "D2", "1.000100"),
+    ] {
+        assert_ne!(ConversationId::derive(&changed), root);
+        assert_ne!(message_id(&changed, "2.000200"), message);
+    }
+    let moved = conversation(slack, "T1", "D1", "01.000100");
+    assert_ne!(ConversationId::derive(&moved), root);
+    assert_eq!(message_id(&moved, "2.000200"), message);
+    assert_ne!(message_id(&conv, "02.000200"), message);
+    let left = conversation(slack, "ABC", "DE", "1.000100");
+    let right = conversation(slack, "AB", "CDE", "1.000100");
+    assert_ne!(
+        ConversationId::derive(&left),
+        ConversationId::derive(&right)
+    );
+    assert_ne!(
+        message_id(&left, "2.000200"),
+        message_id(&right, "2.000200")
+    );
+}
 
 fn name(text: &str) -> OperationName {
     OperationName::parse(text).unwrap()
@@ -26,9 +117,11 @@ fn prefixes_are_fixed_and_unique() {
             RunId::PREFIX,
             EventId::PREFIX,
             IntakeId::PREFIX,
-            DocumentId::PREFIX
+            DocumentId::PREFIX,
+            ConversationId::PREFIX,
+            MessageId::PREFIX,
         ],
-        ["op", "run", "evt", "intake", "doc"]
+        ["op", "run", "evt", "intake", "doc", "conv", "msg"]
     );
     assert_eq!(
         PREFIXES.iter().collect::<HashSet<_>>().len(),

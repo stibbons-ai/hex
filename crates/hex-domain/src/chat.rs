@@ -118,10 +118,35 @@ impl MessageTs {
     }
 }
 
-/// One direct-message root and its replies: the channel it is in and the root's timestamp.
+/// A stable adapter name, independent of the adapter's Rust names.
+///
+/// ```compile_fail
+/// const ADAPTER: hex_domain::ChatAdapter = hex_domain::ChatAdapter::new("Slack");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatAdapter(&'static str);
+
+impl ChatAdapter {
+    pub const fn new(name: &'static str) -> Self {
+        assert!(
+            crate::id::valid_prefix(name),
+            "adapter names are lowercase ASCII letters"
+        );
+        assert!(name.len() <= u32::MAX as usize, "adapter name too long");
+        Self(name)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        self.0
+    }
+}
+
+/// One direct-message root and its replies.
 /// Answers go here, never to the Main channel by default.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Conversation {
+    pub adapter: ChatAdapter,
+    pub workspace: ChatId,
     pub channel: ChatId,
     pub root: MessageTs,
 }

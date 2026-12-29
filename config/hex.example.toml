@@ -7,12 +7,13 @@
 # the user running hex-server and have mode 700 (`mkdir -m 700 ~/.local/state/hex`).
 socket = "/Users/you/.local/state/hex/hex.sock"
 
-# Accepting mail (README "Accept mail"). Required with [mailbox]:
-# `state` is the private directory (yours, mode 700) holding accepted mail, Intakes and Documents;
+# Required with [mailbox] or [slack]. `state` is the private directory (yours, mode 700)
+# holding accepted mail, Intakes, Documents and Conversation history.
 # every directory above it must belong to you or root and be writable by no one else (sticky
 # directories such as /tmp excepted).
 # state = "/Users/you/.local/state/hex"
-#
+
+# Optional: mail intake (README "Accept mail").
 # [mailbox]
 # host = "imap.example.com"                    # IMAP over implicit TLS
 # port = 993                                   # default 993
