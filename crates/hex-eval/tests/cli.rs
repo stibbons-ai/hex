@@ -251,6 +251,27 @@ fn report_guards_work_under_a_restrictive_umask() {
 }
 
 #[test]
+fn reports_in_guarded_results_without_directory_read_permission() {
+    let fixtures = tempfile::tempdir().unwrap();
+    labels(fixtures.path(), json!({"intakes": []}));
+    let repo = tempfile::tempdir().unwrap();
+    let cwd = repo.path();
+    let root = cwd.join("eval-results");
+    fs::create_dir(&root).unwrap();
+    let ignore = root.join(".gitignore");
+    fs::write(&ignore, b"*\n").unwrap();
+    fs::set_permissions(&ignore, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o300)).unwrap();
+
+    let output = eval(cwd).arg(fixtures.path()).output();
+    let metadata = fs::metadata(&root);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_eq!(metadata.unwrap().permissions().mode() & 0o777, 0o300);
+    reports(cwd, output.unwrap());
+}
+
+#[test]
 fn refuses_nonempty_unguarded_results_without_hiding_existing_files() {
     let fixtures = tempfile::tempdir().unwrap();
     labels(fixtures.path(), json!({"intakes": []}));
@@ -271,8 +292,16 @@ fn refuses_nonempty_unguarded_results_without_hiding_existing_files() {
     );
     assert!(!stderr.contains("unrelated.txt"), "{stderr:?}");
     assert!(!root.join(".gitignore").exists());
-    assert_eq!(fs::read(unrelated).unwrap(), b"existing bytes\n");
+    assert_eq!(fs::read(&unrelated).unwrap(), b"existing bytes\n");
     assert_eq!(mode(&root), 0o755);
+
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o300)).unwrap();
+    let output = eval(cwd).arg(fixtures.path()).output();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+
+    failure_stderr(output.unwrap());
+    assert!(!root.join(".gitignore").exists());
+    assert_eq!(fs::read(unrelated).unwrap(), b"existing bytes\n");
     let entries: Vec<_> = fs::read_dir(&root)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())

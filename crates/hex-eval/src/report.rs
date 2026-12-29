@@ -168,6 +168,7 @@ fn new_run(root: &Path, millis: u64) -> io::Result<PathBuf> {
     private.mode(0o700);
     // Creation modes prevent excess access; chmod restores bits masked by the umask.
     let private_mode = fs::Permissions::from_mode(0o700);
+    let ignore = root.join(".gitignore");
     match private.create(root) {
         Ok(()) => fs::set_permissions(root, private_mode.clone())?,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -177,23 +178,28 @@ fn new_run(root: &Path, millis: u64) -> io::Result<PathBuf> {
                     "not a real directory protected from other writers",
                 ));
             }
-            let mut unguarded = false;
-            for entry in fs::read_dir(root)? {
-                if entry?.file_name() == ".gitignore" {
-                    unguarded = false;
-                    break;
+            match ignore.symlink_metadata() {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let mut unguarded = false;
+                    for entry in fs::read_dir(root)? {
+                        if entry?.file_name() == ".gitignore" {
+                            unguarded = false;
+                            break;
+                        }
+                        unguarded = true;
+                    }
+                    if unguarded {
+                        return Err(io::Error::other(
+                            "directory is nonempty and has no .gitignore; move the files or run elsewhere",
+                        ));
+                    }
                 }
-                unguarded = true;
-            }
-            if unguarded {
-                return Err(io::Error::other(
-                    "directory is nonempty and has no .gitignore; move the files or run elsewhere",
-                ));
+                Err(error) => return Err(error),
             }
         }
         Err(error) => return Err(error),
     }
-    let ignore = root.join(".gitignore");
     match File::options()
         .write(true)
         .create_new(true)
