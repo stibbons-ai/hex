@@ -115,6 +115,8 @@ struct State {
     select_validity_reply: Option<String>,
     /// The next body fetch announces a recreated INBOX with this UIDVALIDITY and raw reply.
     revalidate_on_fetch: Option<(u32, &'static str)>,
+    /// Replaces INBOX after building the next size listing and appends the notice after its tag.
+    recreate_after_sizes: Option<(Message, String)>,
     /// `RFC822.SIZE` reports 1 byte for the email of this UID.
     underreport: Option<u32>,
     /// Replies name `SEARCH`, `FETCH` and their items and UIDVALIDITY in lower case.
@@ -421,7 +423,7 @@ impl Session {
                 }
                 ["UID", "FETCH", "1:*", "(UID", "RFC822.SIZE)"] if self.selected => {
                     let mut reply = String::new();
-                    let state = self.lock();
+                    let mut state = self.lock();
                     for (i, m) in state.inbox().iter().enumerate() {
                         reply.push_str(&format!(
                             "* {} FETCH (UID {} RFC822.SIZE {} FLAGS ({}))\r\n",
@@ -435,12 +437,16 @@ impl Session {
                             m.flags.join(" ")
                         ));
                     }
-                    let lowercase = state.lowercase;
-                    drop(state);
-                    if lowercase {
-                        reply = reply.to_ascii_lowercase();
+                    if state.lowercase {
+                        reply.make_ascii_lowercase();
                     }
-                    format!("{reply}{tag} OK done\r\n")
+                    reply.push_str(&format!("{tag} OK done\r\n"));
+                    if let Some((replacement, notice)) = state.recreate_after_sizes.take() {
+                        state.validity = RECREATED_VALIDITY;
+                        *state.folders.get_mut("INBOX").unwrap() = vec![replacement];
+                        reply.push_str(&notice);
+                    }
+                    reply
                 }
                 ["UID", "FETCH", uid, "(UID", "BODY.PEEK[])"] if self.selected => {
                     let uid: u32 = uid.parse().unwrap();
@@ -2122,6 +2128,33 @@ fn without_a_uidvalidity_no_email_is_read_or_touched() {
 }
 
 #[test]
+fn an_unchanged_uidvalidity_during_fetch_keeps_the_session() {
+    let raw = email("unchanged", 5);
+    let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(1, vec![], raw.clone())]);
+    peer.state().fetch_noise =
+        Some(format!("* OK [UIDVALIDITY {VALIDITY}] unchanged\r\n").into_bytes());
+    let home = Home::new(&peer, "");
+    let server = home.spawn();
+    peer.wait_for("a completed move or reconnect", |s| {
+        s.idling == 1 || s.logins > 1
+    });
+    let log = server.stop();
+    let state = peer.state();
+    assert_eq!(state.logins, 1, "{log}");
+    assert_eq!(
+        state
+            .commands
+            .iter()
+            .filter(|c| c.contains("BODY.PEEK"))
+            .count(),
+        1,
+        "{:?}",
+        state.commands
+    );
+    assert_eq!(state.folder(ACCEPTED)[0].raw, raw);
+}
+
+#[test]
 fn a_new_uidvalidity_mid_session_voids_the_fetched_email_before_any_move() {
     uidvalidity_during_fetch("* OK [UidValidity 4000000001] INBOX recreated\r\n");
 }
@@ -2344,7 +2377,46 @@ fn select_uidvalidity_with_a_leading_zero_ends_the_session() {
     );
 }
 
-fn reused_uid_after_select(validity_reply: Option<String>, rejected: bool) {
+#[test]
+fn changed_uidvalidity_behind_the_size_reply_prevents_a_move_on_the_old_outcome() {
+    reused_uid_after_sizes(format!(
+        "* OK [UIDVALIDITY {RECREATED_VALIDITY}] recreated\r\n"
+    ));
+}
+
+#[test]
+fn invalid_uidvalidity_behind_the_size_reply_prevents_a_move_on_the_old_outcome() {
+    reused_uid_after_sizes("* OK [UIDVALIDITYX 2] invalid\r\n".to_owned());
+}
+
+fn reused_uid_after_sizes(notice: String) {
+    let (home, peer, old) = killed_at_held_move();
+    let new = email("new", 5);
+    let restart = {
+        let mut state = peer.state();
+        state.hold_moves = false;
+        state.recreate_after_sizes = Some((message(7, vec![], new.clone()), notice));
+        state.commands.len()
+    };
+    let server = home.spawn();
+    peer.wait_for("the replacement email moved", |s| {
+        s.folder(ACCEPTED).len() == 1 && s.idling == 1
+    });
+    let log = server.stop();
+    {
+        let state = peer.state();
+        let commands = &state.commands[restart..];
+        let sizes = commands
+            .iter()
+            .position(|c| c == "UID FETCH 1:* (UID RFC822.SIZE)")
+            .unwrap();
+        assert_eq!(commands[sizes + 1], "CAPABILITY", "{commands:?}");
+        assert_eq!(state.logins, 3, "{log}");
+    }
+    assert_reused_uid_accepted(&home, &peer, old, new);
+}
+
+fn killed_at_held_move() -> (Home, Peer, Vec<u8>) {
     let old = email("old", 5);
     let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(7, vec![], old.clone())]);
     peer.state().hold_moves = true;
@@ -2352,6 +2424,11 @@ fn reused_uid_after_select(validity_reply: Option<String>, rejected: bool) {
     let server = home.spawn();
     peer.wait_for("the held MOVE", |s| s.held_moves == [7]);
     server.kill();
+    (home, peer, old)
+}
+
+fn reused_uid_after_select(validity_reply: Option<String>, rejected: bool) {
+    let (home, peer, old) = killed_at_held_move();
 
     // INBOX is recreated: a new UIDVALIDITY, and UID 7 is now another email.
     let new = email("new", 5);
@@ -2383,6 +2460,12 @@ fn reused_uid_after_select(validity_reply: Option<String>, rejected: bool) {
     } else {
         assert_eq!(state.logins, 2, "{log}");
     }
+    drop(state);
+    assert_reused_uid_accepted(&home, &peer, old, new);
+}
+
+fn assert_reused_uid_accepted(home: &Home, peer: &Peer, old: Vec<u8>, new: Vec<u8>) {
+    let state = peer.state();
     assert_eq!(state.folder(ACCEPTED)[0].raw, new);
     let fetches = state
         .commands
@@ -2391,7 +2474,7 @@ fn reused_uid_after_select(validity_reply: Option<String>, rejected: bool) {
         .count();
     assert_eq!(fetches, 2, "moved on the old outcome: {:?}", state.commands);
     drop(state);
-    let (store, source) = home.store(&peer);
+    let (store, source) = home.store(peer);
     let stored: Vec<_> = store
         .intakes(&source)
         .unwrap()

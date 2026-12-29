@@ -269,16 +269,20 @@ fn intake_identity_normalizes_message_id_without_folding_case_or_using_other_con
         &b"Message-ID: <AbC@example.test>\r\n\r\nbody"[..],
         b"mESSAGE-id \t: \r\n\t<AbC@example.test>\t \n\nother body",
         b"Message-ID: AbC@example.test",
+        b"Date: D\nFrom: F\nSubject: One\nMessage-ID: <AbC@example.test>\n\nbody",
+        b"Date: E\nFrom: G\nSubject: Two\nMessage-ID: <AbC@example.test>\n\nbody",
     ] {
         let id = IntakeId::derive(raw);
         assert_eq!(id.to_string(), MESSAGE_ID);
         assert_eq!(IntakeId::from_bytes(id.to_bytes()), Ok(id));
         assert_eq!(MESSAGE_ID.parse(), Ok(id));
     }
-    assert_ne!(
-        IntakeId::derive(b"Message-ID: <abc@example.test>").to_string(),
-        MESSAGE_ID
-    );
+    for raw in [
+        b"Message-ID: <abc@example.test>",
+        b"Message-ID: <AbC@Example.test>",
+    ] {
+        assert_ne!(IntakeId::derive(raw).to_string(), MESSAGE_ID);
+    }
     assert_eq!(
         IntakeId::from_bytes(RUN.parse::<RunId>().unwrap().to_bytes()),
         Err(IdError::WrongVersion { expected: 5 })

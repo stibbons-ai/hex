@@ -504,16 +504,16 @@ impl Conn<'_> {
         sent.map_err(|e| self.fail(during, &e))
     }
 
-    /// Reads more plaintext into the buffer within the time bounds. TLS is driven one socket
-    /// read at a time, so the bounds hold even while a single record trickles in.
-    fn fill(&mut self, during: &'static str) -> Result<(), MailError> {
+    /// Reads more plaintext within the time bounds. A probe returns false if the socket
+    /// would block. TLS is driven one read at a time, even while one record trickles in.
+    fn fill(&mut self, during: &'static str, probe: bool) -> Result<bool, MailError> {
         let mut chunk = [0u8; 16 * 1024];
         loop {
             match self.stream.conn.reader().read(&mut chunk) {
                 Ok(0) => return Err(self.closed(during)),
                 Ok(n) => {
                     self.buf.extend_from_slice(&chunk[..n]);
-                    return Ok(());
+                    return Ok(true);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(e) => return Err(self.fail(during, &e)),
@@ -528,10 +528,22 @@ impl Conn<'_> {
                 self.broken = true;
                 return Err(connection(during, ConnectionCause::TimedOut));
             }
-            let timeout = self.stream.sock.set_read_timeout(Some(remaining));
-            timeout.map_err(|e| self.fail(during, &e))?;
-            match self.stream.conn.read_tls(&mut self.stream.sock) {
+            let mode = if probe {
+                self.stream.sock.set_nonblocking(true)
+            } else {
+                self.stream.sock.set_read_timeout(Some(remaining))
+            };
+            mode.map_err(|e| self.fail(during, &e))?;
+            let read = self.stream.conn.read_tls(&mut self.stream.sock);
+            if probe {
+                self.stream
+                    .sock
+                    .set_nonblocking(false)
+                    .map_err(|e| self.fail(during, &e))?;
+            }
+            match read {
                 Ok(0) => return Err(self.closed(during)),
+                Err(e) if probe && e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
                 Ok(n) => self.budget.received(n),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(self.fail(during, &e)),
@@ -574,7 +586,7 @@ impl Conn<'_> {
                 return Err(connection(during, ConnectionCause::Protocol));
             }
             searched = self.buf.len().saturating_sub(1);
-            self.fill(during)?;
+            self.fill(during, false)?;
         }
     }
 
@@ -627,7 +639,7 @@ impl Conn<'_> {
             self.in_literal = true;
             self.buf.reserve(size.saturating_sub(self.buf.len()));
             while self.buf.len() < size {
-                self.fill(during)?;
+                self.fill(during, false)?;
             }
             let rest = self.buf.split_off(size);
             let mut literal = std::mem::replace(&mut self.buf, rest);
@@ -749,9 +761,15 @@ impl ImapSession<'_> {
         if self.conn.broken {
             return Err(connection(during, ConnectionCause::Closed));
         }
+        let settings = self.mailbox.settings;
+        // Handle UIDVALIDITY behind the last reply; bytes still in flight cannot be seen.
+        self.conn.budget = Budget::new(Instant::now(), settings.timeout, 0);
+        while !self.conn.buf.is_empty() || self.conn.fill(during, true)? {
+            let response = self.conn.response(during, MAX_LITERAL, None, MAX_REPLY)?;
+            self.notice(&response.line, during)?;
+        }
         self.tag += 1;
         let tag = format!("h{}", self.tag);
-        let settings = self.mailbox.settings;
         self.conn.budget = Budget::new(Instant::now(), settings.timeout, settings.max_bytes);
         self.conn
             .send(during, format!("{tag} {command}\r\n").as_bytes())?;
@@ -768,6 +786,9 @@ impl ImapSession<'_> {
         if invalid {
             self.conn.broken = true;
             return Err(connection(during, ConnectionCause::Protocol));
+        }
+        if line.starts_with(b"* BYE") {
+            return Err(self.conn.closed(during));
         }
         if let Some(count) = untagged_count(line, b"EXISTS") {
             self.new_mail |= count > self.exists;
@@ -817,10 +838,6 @@ impl ImapSession<'_> {
                 return Ok(reply);
             }
             self.notice(line, during)?;
-            if line.starts_with(b"* BYE") {
-                self.conn.broken = true;
-                return Err(connection(during, ConnectionCause::Closed));
-            }
             match body {
                 Some(uid) if !reply.fetched.is_empty() || response.body(uid).is_none() => {}
                 _ => {
@@ -1095,9 +1112,6 @@ impl InboxSession for ImapSession<'_> {
             } else if line.starts_with(tag.as_bytes()) {
                 // The server ended or refused the IDLE; poll rather than rescan at once.
                 return self.poll();
-            } else if line.starts_with(b"* BYE") {
-                self.conn.broken = true;
-                return Err(connection(during, ConnectionCause::Closed));
             } else if started && self.new_mail {
                 break;
             }
@@ -1286,7 +1300,17 @@ mod tests {
 
     /// A one-connection IMAP server over TLS on loopback. It greets, then sends what `answer`
     /// returns for each `(tag, command)`; `DONE` comes with the tag of the IDLE it ends.
-    fn peer(mut answer: impl FnMut(&str, &str) -> String + Send + 'static) -> (u16, Received) {
+    fn peer(answer: impl FnMut(&str, &str) -> String + Send + 'static) -> (u16, Received) {
+        let (port, received, _) = peer_with_write_hook(answer, |_, _| {});
+        (port, received)
+    }
+
+    fn peer_with_write_hook(
+        mut answer: impl FnMut(&str, &str) -> String + Send + 'static,
+        mut written: impl FnMut(&str, &mut StreamOwned<rustls::ServerConnection, TcpStream>)
+        + Send
+        + 'static,
+    ) -> (u16, Received, std::thread::JoinHandle<()>) {
         use rustls::pki_types::PrivateKeyDer;
         let fixtures =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../hex-server/tests/fixtures/tls");
@@ -1307,8 +1331,9 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let received = Received::default();
         let log = received.clone();
-        std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || {
             let socket = listener.accept().unwrap().0;
+            socket.set_nodelay(true).unwrap();
             let conn = rustls::ServerConnection::new(Arc::new(tls)).unwrap();
             let mut stream = StreamOwned::new(conn, socket);
             let (mut buf, mut tag) = (Vec::new(), String::new());
@@ -1326,7 +1351,9 @@ mod tests {
                         }
                         None => line,
                     };
-                    let _ = stream.write_all(answer(&tag, command).as_bytes());
+                    if stream.write_all(answer(&tag, command).as_bytes()).is_ok() {
+                        written(command, &mut stream);
+                    }
                 }
                 match stream.read(&mut chunk) {
                     Ok(0) | Err(_) => {
@@ -1337,7 +1364,7 @@ mod tests {
                 }
             }
         });
-        (port, received)
+        (port, received, thread)
     }
 
     /// Logged by a [`peer`] once the client closed the connection.
@@ -1426,6 +1453,88 @@ mod tests {
             read_password(&dir.path().join("missing"), euid()),
             Err(SetupError::Read("password_file", io::ErrorKind::NotFound))
         ));
+    }
+
+    fn responses_behind_completion(tail: String, expected: Option<ConnectionCause>) {
+        let (sent, written) = std::sync::mpsc::channel();
+        let (port, received, thread) = peer_with_write_hook(
+            |tag, command| match command {
+                "SELECT INBOX" => format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n{tag} OK\r\n"),
+                _ => session(tag, command),
+            },
+            move |command, stream| {
+                if command == "UID SEARCH ALL" {
+                    // Start a separate TLS record after the tagged completion.
+                    stream.flush().unwrap();
+                    stream.write_all(tail.as_bytes()).unwrap();
+                    stream.flush().unwrap();
+                    sent.send(()).unwrap();
+                }
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = settings(port, dir.path());
+        settings.timeout = Duration::from_secs(1);
+        settings.poll = Duration::ZERO;
+        let stop = Stop::new();
+        let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+        let mut session = mailbox.open().unwrap();
+        session.list().unwrap();
+        written.recv_timeout(Duration::from_secs(5)).unwrap();
+        let result = session
+            .command("probe", "NOOP", MAX_LITERAL, None)
+            .and_then(|reply| reply.ok("probe"));
+        if result.is_ok() && expected.is_none() {
+            session.wait().unwrap();
+        }
+        drop(session);
+        thread.join().unwrap();
+        let received = received.lock().unwrap();
+        assert_eq!(
+            received.iter().any(|line| line.ends_with(" NOOP")),
+            expected.is_none(),
+            "{result:?}"
+        );
+        assert!(!received.iter().any(|line| line.ends_with(" IDLE")));
+        if let Some(cause) = expected {
+            assert!(
+                matches!(result, Err(MailError::Connection { during: "probe", cause: actual }) if actual == cause),
+                "{result:?}"
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+
+    #[test]
+    fn uidvalidity_behind_completion_is_read_from_the_socket_before_sending() {
+        let mut tail = "* OK harmless progress\r\n".repeat(1024);
+        tail.push_str("* OK [UIDVALIDITY 2] recreated\r\n");
+        responses_behind_completion(tail, Some(ConnectionCause::Protocol));
+    }
+
+    #[test]
+    fn harmless_responses_behind_completion_keep_the_session_and_announce_mail() {
+        let mut tail = "* OK harmless progress\r\n".repeat(1024);
+        // EXISTS only grows the known count if EXPUNGE was handled; the stray tag is not h6's reply.
+        tail.push_str("* 1 EXPUNGE\r\n* 1 EXISTS\r\n+ stray\r\nh6 NO stray\r\n");
+        responses_behind_completion(tail, None);
+    }
+
+    #[test]
+    fn an_incomplete_response_behind_completion_times_out_before_sending() {
+        responses_behind_completion(
+            "* OK never finished".to_owned(),
+            Some(ConnectionCause::TimedOut),
+        );
+    }
+
+    #[test]
+    fn a_bye_behind_completion_closes_the_session_before_sending() {
+        responses_behind_completion(
+            "* BYE closing\r\n".to_owned(),
+            Some(ConnectionCause::Closed),
+        );
     }
 
     #[test]
