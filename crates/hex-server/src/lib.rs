@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use hex_adapters::anthropic::Anthropic;
 use hex_adapters::clock::SystemClock;
-use hex_adapters::config::{self, AssistantSettings, Settings};
+use hex_adapters::config::{self, AssistantSettings, MailboxSettings, Settings};
 use hex_adapters::control::Endpoint;
 use hex_adapters::conversations::SqliteConversationStore;
 use hex_adapters::diagnose;
@@ -57,6 +57,18 @@ pub fn run(config_path: &Path, operations: Option<Operations<'_>>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Read mailbox files before locking any store: closing an alias would release SQLite's locks.
+    let stop = Stop::new();
+    let mailbox = match &settings.mailbox {
+        None => None,
+        Some(mailbox) => match ImapMailbox::new(mailbox, &stop) {
+            Ok(imap) => Some((mailbox, imap)),
+            Err(e) => {
+                diagnose!("hex-server: mailbox: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
     let assistant = match &settings.assistant {
         None => None,
         Some(assistant) => match Assistant::compose(
@@ -73,7 +85,7 @@ pub fn run(config_path: &Path, operations: Option<Operations<'_>>) -> ExitCode {
             }
         },
     };
-    match serve(&settings, assistant.as_ref(), operations) {
+    match serve(&settings, &stop, mailbox, assistant.as_ref(), operations) {
         Ok(()) => {
             diagnose!("hex-server: stopped");
             ExitCode::SUCCESS
@@ -171,6 +183,8 @@ fn report_answer(answered: Answered) {
 
 fn serve(
     settings: &Settings,
+    stop: &Stop,
+    mailbox: Option<(&MailboxSettings, ImapMailbox<'_>)>,
     assistant: Option<&Assistant<'_>>,
     operations: Option<Operations<'_>>,
 ) -> Result<(), ()> {
@@ -178,18 +192,14 @@ fn serve(
     // Before binding, so a signal as soon as the socket exists still shuts down cleanly.
     let shutdown = ShutdownSignal::install()
         .map_err(|e| diagnose!("hex-server: cannot install signal handlers: {e}"))?;
-    // Set up before binding, so a mailbox that cannot work stops startup.
-    let stop = Stop::new();
-    let mail = match &settings.mailbox {
-        Some(mailbox) => {
+    let mail = match mailbox {
+        Some((mailbox, imap)) => {
             let state = settings
                 .state
                 .as_ref()
                 .expect("settings require state with a mailbox");
             let store = SqliteIntakeStore::open(state)
                 .map_err(|e| diagnose!("hex-server: cannot open Intake store: {e}"))?;
-            let imap = ImapMailbox::new(mailbox, &stop)
-                .map_err(|e| diagnose!("hex-server: mailbox: {e}"))?;
             Some((store, imap, mailbox, state))
         }
         None => None,
@@ -198,7 +208,7 @@ fn serve(
         .map_err(|e| diagnose!("hex-server: control socket {socket}: {e}"))?;
     let status = ReportStatus::start();
     diagnose!("hex-server: serving status on {socket}");
-    let served = with_workers(&stop, &shutdown, |scope, wake_extraction| {
+    let served = with_workers(stop, &shutdown, |scope, wake_extraction| {
         if let Some(assistant) = assistant {
             let (queue, requests) = mpsc::sync_channel(QUEUE);
             let shutdown = &shutdown;
@@ -211,7 +221,6 @@ fn serve(
         }
         if let Some((store, imap, settings, state)) = &mail {
             let (wake, woken) = mpsc::sync_channel(1);
-            let stop = &stop;
             start_worker(scope, "Document extraction", move || {
                 extraction::run(state, store, woken, stop, extraction::RETRY);
             })?;

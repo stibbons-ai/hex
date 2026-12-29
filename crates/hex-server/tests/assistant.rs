@@ -17,6 +17,9 @@ use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 use hex_adapters::conversations::SqliteConversationStore;
+use hex_adapters::slack::ADAPTER;
+use hex_application::{ChatRequest, ConversationStore, LedgerError};
+use hex_domain::{ChatId, Conversation, MessageText, MessageTs};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -933,6 +936,53 @@ fn an_unusable_conversation_store_is_reported_before_an_occupied_control_socket(
     );
     assert!(!log.contains(schema_error), "{log}");
     assert!(peer.seen("/api/apps.connections.open").is_empty());
+}
+
+#[test]
+fn the_mailbox_ca_file_cannot_release_the_live_conversation_store_lock() {
+    let ws = WsPeer::start();
+    let peer = HttpPeer::start(ws.port);
+    let home = Home::new();
+    let state = home.state();
+    let pem = include_str!("fixtures/tls/ca.pem");
+    let ts = MessageTs::parse("1.1").unwrap();
+    let request = ChatRequest {
+        conversation: Conversation {
+            adapter: ADAPTER,
+            workspace: ChatId::parse(TEAM).unwrap(),
+            channel: ChatId::parse(DM).unwrap(),
+            root: ts.clone(),
+        },
+        ts,
+        text: MessageText::parse(&format!("\n{pem}\n")).unwrap(),
+    };
+    SqliteConversationStore::open(&state)
+        .unwrap()
+        .take(&request)
+        .unwrap()
+        .unwrap();
+
+    let password = home.dir.path().join("password");
+    fs::write(&password, "test-password\n").unwrap();
+    fs::set_permissions(&password, fs::Permissions::from_mode(0o600)).unwrap();
+    let mailbox = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = mailbox.local_addr().unwrap().port();
+    let ca = state.join("conversations.sqlite");
+    let config = home.configure(peer.port, |c| {
+        format!(
+            "{c}\n[mailbox]\nhost = \"127.0.0.1\"\nport = {port}\nuser = \"test\"\n\
+             password_file = \"{}\"\nca_file = \"{}\"\ncategory = \"ER\"\n",
+            password.display(),
+            ca.display(),
+        )
+    });
+    let _service = home.spawn(&config, &TOKENS);
+    let _slack = ws.next();
+    assert!(status(&home.socket()).starts_with("status running"));
+
+    let error = SqliteConversationStore::open(&state).err();
+    assert!(status(&home.socket()).starts_with("status running"));
+    assert!(matches!(error, Some(LedgerError::InUse)), "{error:?}");
 }
 
 #[test]
