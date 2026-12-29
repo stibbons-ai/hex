@@ -159,12 +159,14 @@ impl DocumentStore for SqliteDocumentStore {
             .connection
             .unchecked_transaction()
             .map_err(storage(during))?;
-        // STRICT can coerce malformed values while rewriting a row.
+        // STRICT can coerce malformed values in any rewritten column or reject the whole cleanup.
         let purged = tx
             .execute(
                 "UPDATE documents SET bytes = NULL
                  WHERE stored_at BETWEEN 0 AND ?1
                    AND typeof(stored_at) = 'integer'
+                   AND typeof(id) = 'blob'
+                   AND typeof(mime) = 'text'
                    AND typeof(name) IN ('null', 'text')
                    AND typeof(bytes) = 'blob'",
                 [millis(cutoff)?],

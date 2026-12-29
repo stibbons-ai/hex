@@ -486,25 +486,25 @@ fn corrupt_values_refuse_the_v1_upgrade_without_changing_the_file() {
         (
             "bytes BLOB NOT NULL",
             "bytes BLOB",
-            "'corrupt', NULL, 42",
+            "'application/pdf', 'corrupt', NULL, 42",
             "NULL value in documents.bytes",
         ),
         (
             "stored_at INTEGER",
             "stored_at ANY",
-            "'corrupt', X'02', '123'",
+            "'application/pdf', 'corrupt', X'02', '123'",
             "non-INTEGER value in documents.stored_at",
         ),
         (
             "stored_at INTEGER",
             "stored_at ANY",
-            "'corrupt', X'02', 123.0",
+            "'application/pdf', 'corrupt', X'02', 123.0",
             "non-INTEGER value in documents.stored_at",
         ),
         (
             "name TEXT",
             "name ANY",
-            "45, X'02', 42",
+            "'application/pdf', 45, X'02', 42",
             "non-TEXT value in documents.name",
         ),
     ];
@@ -516,7 +516,14 @@ fn corrupt_values_refuse_the_v1_upgrade_without_changing_the_file() {
             [document_id(0).to_bytes()],
         )
         .unwrap();
-        insert_corrupt_row(&db, column, relaxed, values, expected);
+        insert_corrupt_row(
+            &db,
+            column,
+            relaxed,
+            &document_id(1).to_bytes(),
+            values,
+            &[expected],
+        );
         assert_eq!(db.pragma_query_one::<i64>(None, "user_version").unwrap(), 1);
         drop(db);
         assert_v1_upgrade_refused(dir.path());
@@ -527,8 +534,9 @@ fn insert_corrupt_row(
     db: &rusqlite::Connection,
     column: &str,
     relaxed: &str,
+    id: &dyn rusqlite::ToSql,
     values: &str,
-    expected: &str,
+    expected: &[&str],
 ) {
     let schema_sql = "SELECT sql FROM sqlite_schema WHERE name = 'documents'";
     let original: String = db.query_row(schema_sql, [], |row| row.get(0)).unwrap();
@@ -540,11 +548,17 @@ fn insert_corrupt_row(
     )
     .unwrap();
     db.execute_batch("PRAGMA writable_schema = RESET").unwrap();
-    db.execute(
-        &format!("INSERT INTO documents VALUES (?1, 'application/pdf', {values})"),
-        [document_id(1).to_bytes()],
-    )
-    .unwrap();
+    let ignore_check = column == "mime TEXT" || column == "id BLOB";
+    if ignore_check {
+        db.execute_batch("PRAGMA ignore_check_constraints = ON")
+            .unwrap();
+    }
+    db.execute(&format!("INSERT INTO documents VALUES (?1, {values})"), [id])
+        .unwrap();
+    if ignore_check {
+        db.execute_batch("PRAGMA ignore_check_constraints = OFF")
+            .unwrap();
+    }
     db.execute_batch("PRAGMA writable_schema = ON").unwrap();
     db.execute(
         "UPDATE sqlite_schema SET sql = ?1 WHERE name = 'documents'",
@@ -557,12 +571,13 @@ fn insert_corrupt_row(
             .unwrap(),
         original
     );
-    assert_eq!(
-        db.pragma_query_one::<String>(None, "integrity_check")
-            .unwrap(),
-        expected,
-        "{values}"
-    );
+    let mut problems = Vec::new();
+    db.pragma_query(None, "integrity_check", |row| {
+        problems.push(row.get::<_, String>(0)?);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(problems, expected, "{values}");
 }
 
 #[test]
@@ -571,51 +586,96 @@ fn purge_skips_corrupt_rows_without_changing_them() {
         (
             "stored_at INTEGER",
             "stored_at ANY",
-            "'corrupt', X'02', 123.0",
+            "'application/pdf', 'corrupt', X'02', 123.0",
             "non-INTEGER value in documents.stored_at",
             "Document storage time",
         ),
         (
             "stored_at INTEGER",
             "stored_at ANY",
-            "'corrupt', X'02', '123'",
+            "'application/pdf', 'corrupt', X'02', '123'",
             "non-INTEGER value in documents.stored_at",
             "Document storage time",
         ),
         (
             "name TEXT",
             "name ANY",
-            "45, X'02', 42",
+            "'application/pdf', 45, X'02', 42",
             "non-TEXT value in documents.name",
             "Document name",
         ),
         (
             "bytes BLOB",
             "bytes ANY",
-            "'corrupt', 'text', 42",
+            "'application/pdf', 'corrupt', 'text', 42",
             "non-BLOB value in documents.bytes",
             "Document bytes",
         ),
     ] {
-        assert_purge_skips_corrupt_row(column, relaxed, values, expected, field);
+        assert_purge_skips_corrupt_row(column, relaxed, values, &[expected], Some(field));
     }
+}
+
+#[test]
+fn purge_skips_corrupt_rows_with_blob_mime() {
+    assert_purge_skips_corrupt_mime("X'626164'");
+}
+
+#[test]
+fn purge_skips_corrupt_rows_with_integer_mime() {
+    assert_purge_skips_corrupt_mime("45");
+}
+
+fn assert_purge_skips_corrupt_mime(mime: &str) {
+    assert_purge_skips_corrupt_row(
+        "mime TEXT",
+        "mime ANY",
+        &format!("{mime}, 'corrupt', X'02', 42"),
+        &[
+            "non-TEXT value in documents.mime",
+            "CHECK constraint failed in documents",
+        ],
+        Some("Document type"),
+    );
+}
+
+#[test]
+fn purge_skips_corrupt_rows_with_text_id() {
+    assert_purge_skips_corrupt_row(
+        "id BLOB",
+        "id ANY",
+        "'application/pdf', 'corrupt', X'02', 42",
+        &[
+            "non-BLOB value in documents.id",
+            "CHECK constraint failed in documents",
+        ],
+        None,
+    );
 }
 
 fn assert_purge_skips_corrupt_row(
     column: &str,
     relaxed: &str,
     values: &str,
-    expected: &str,
-    field: &str,
+    expected: &[&str],
+    field: Option<&str>,
 ) {
-    use rusqlite::types::Value;
+    use rusqlite::{ToSql, types::Value};
 
     let dir = private_dir();
     let path = dir.path().join(FILE);
     let at = OccurredAt::from_unix_millis(42);
     let cutoff = OccurredAt::from_unix_millis(123);
     let valid = document_id(0);
-    let corrupt = document_id(1);
+    // UTF-8 text whose 16 bytes also form a valid UUIDv5 for the public lookup.
+    let text_id = "abcdefPéjklmnop";
+    let corrupt = if field.is_some() {
+        document_id(1)
+    } else {
+        DocumentId::from_bytes(text_id.as_bytes().try_into().unwrap()).unwrap()
+    };
+    let blob_id = corrupt.to_bytes();
+    let key: &dyn ToSql = if field.is_some() { &blob_id } else { &text_id };
     let store = SqliteDocumentStore::open(dir.path()).unwrap();
     store
         .put(
@@ -631,13 +691,13 @@ fn assert_purge_skips_corrupt_row(
     drop(store);
     let db = rusqlite::Connection::open(&path).unwrap();
     assert_eq!(db.pragma_query_one::<i64>(None, "user_version").unwrap(), 2);
-    insert_corrupt_row(&db, column, relaxed, values, expected);
+    insert_corrupt_row(&db, column, relaxed, key, values, expected);
     let snapshot = |db: &rusqlite::Connection| {
         db.query_row(
             "SELECT id, mime, name, bytes, stored_at,
                     typeof(id), typeof(mime), typeof(name), typeof(bytes), typeof(stored_at)
              FROM documents WHERE id = ?1",
-            [corrupt.to_bytes()],
+            [key],
             |row| {
                 (0..10)
                     .map(|i| row.get::<_, Value>(i))
@@ -652,14 +712,14 @@ fn assert_purge_skips_corrupt_row(
     let document = Document {
         kind: DocumentType::Pdf,
         name: Some(
-            if field == "Document name" {
+            if field == Some("Document name") {
                 "45"
             } else {
                 "corrupt"
             }
             .into(),
         ),
-        bytes: if field == "Document bytes" {
+        bytes: if field == Some("Document bytes") {
             b"text".as_slice()
         } else {
             b"\x02".as_slice()
@@ -668,6 +728,13 @@ fn assert_purge_skips_corrupt_row(
     };
     let store = SqliteDocumentStore::open(dir.path()).unwrap();
     let assert_corrupt = |phase| {
+        let Some(field) = field else {
+            assert!(
+                store.get(corrupt).unwrap().is_none(),
+                "{values}: TEXT ID became reachable {phase}"
+            );
+            return;
+        };
         assert!(
             matches!(store.get(corrupt), Err(DocumentReadError::Storage(LedgerError::Corrupt(actual))) if actual == field),
             "{values}: read did not report corrupt {field} {phase}"
