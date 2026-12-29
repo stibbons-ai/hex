@@ -151,7 +151,6 @@ fn purge_scrubs_database_and_journal_and_reclaims_all_pages_while_open() {
     let dir = private_dir();
     let store = SqliteDocumentStore::open(dir.path()).unwrap();
     let path = dir.path().join(FILE);
-    let journal = dir.path().join(format!("{FILE}-journal"));
     let sentinel = b"sentinel for expired document bytes";
     let at = OccurredAt::from_unix_millis(0);
     // Creating the schema leaves free pages; the first cleanup reclaims them.
@@ -170,24 +169,7 @@ fn purge_scrubs_database_and_journal_and_reclaims_all_pages_while_open() {
         .unwrap();
     assert!(fs::metadata(&path).unwrap().len() > baseline + 128 * 1024);
     assert_eq!(store.purge_through(at).unwrap(), 1);
-    let journal = match fs::read(journal) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => panic!("read journal: {error}"),
-    };
-    assert!(
-        !journal
-            .windows(sentinel.len())
-            .any(|window| window == sentinel),
-        "expired bytes remain in journal"
-    );
-    let database = fs::read(&path).unwrap();
-    assert!(
-        !database
-            .windows(sentinel.len())
-            .any(|window| window == sentinel),
-        "expired bytes remain in database"
-    );
+    let database = assert_scrubbed(dir.path(), sentinel);
     assert_eq!(
         database.len() as u64,
         baseline,
@@ -371,19 +353,24 @@ fn an_out_of_range_cutoff_keeps_due_bytes_and_retry_reports_the_purge() {
     assert!(matches!(store.get(id), Err(DocumentReadError::Expired(_))));
 }
 
-fn assert_scrubbed(dir: &std::path::Path, sentinel: &[u8]) {
-    for name in [FILE, &format!("{FILE}-journal")] {
-        match fs::read(dir.join(name)) {
-            Ok(bytes) => assert!(
-                !bytes
-                    .windows(sentinel.len())
-                    .any(|window| window == sentinel),
-                "expired bytes remain in {name}"
-            ),
-            Err(error) if name != FILE && error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => panic!("read {name}: {error}"),
-        }
+fn assert_scrubbed(dir: &std::path::Path, sentinel: &[u8]) -> Vec<u8> {
+    let check = |name: &str, bytes: &[u8]| {
+        assert!(
+            !bytes
+                .windows(sentinel.len())
+                .any(|window| window == sentinel),
+            "expired bytes remain in {name}"
+        );
+    };
+    let database = fs::read(dir.join(FILE)).unwrap_or_else(|error| panic!("read {FILE}: {error}"));
+    check(FILE, &database);
+    let journal = format!("{FILE}-journal");
+    match fs::read(dir.join(&journal)) {
+        Ok(bytes) => check(&journal, &bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("read {journal}: {error}"),
     }
+    database
 }
 
 fn open_v1(dir: &std::path::Path) -> rusqlite::Connection {
@@ -553,8 +540,11 @@ fn insert_corrupt_row(
         db.execute_batch("PRAGMA ignore_check_constraints = ON")
             .unwrap();
     }
-    db.execute(&format!("INSERT INTO documents VALUES (?1, {values})"), [id])
-        .unwrap();
+    db.execute(
+        &format!("INSERT INTO documents VALUES (?1, {values})"),
+        [id],
+    )
+    .unwrap();
     if ignore_check {
         db.execute_batch("PRAGMA ignore_check_constraints = OFF")
             .unwrap();

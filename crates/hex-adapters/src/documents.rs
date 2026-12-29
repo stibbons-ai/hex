@@ -41,6 +41,7 @@ CREATE TABLE documents_v2 (
     stored_at INTEGER NOT NULL CHECK (stored_at >= 0)
 ) STRICT;
 -- STRICT coerces before checking types, so copying alone can hide corruption.
+-- The deliberate NULL violates NOT NULL on any integrity error, rolling back with a safe constraint error.
 INSERT INTO documents_v2 (id) SELECT NULL FROM pragma_integrity_check WHERE integrity_check <> 'ok';
 INSERT INTO documents_v2 SELECT id, mime, name, bytes, stored_at FROM documents;
 DROP TABLE documents;
@@ -159,7 +160,7 @@ impl DocumentStore for SqliteDocumentStore {
             .connection
             .unchecked_transaction()
             .map_err(storage(during))?;
-        // STRICT can coerce malformed values in any rewritten column or reject the whole cleanup.
+        // When rewriting a row, STRICT can coerce any bad value or reject the whole cleanup.
         let purged = tx
             .execute(
                 "UPDATE documents SET bytes = NULL
