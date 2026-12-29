@@ -570,14 +570,104 @@ fn each_related_multipart_uses_only_its_own_root_for_cid_references() {
     );
 }
 
+const VALID_PDF: &str = "Content-Type: application/pdf\r\n\r\n%PDF-valid";
+
+fn mixed(first: &str, second: &str) -> String {
+    format!(
+        "Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+         --b\r\n{first}\r\n--b\r\n{second}\r\n--b--\r\n"
+    )
+}
+
+fn assert_uninterpretable_part(headers: &str, body: &str) {
+    let part = format!("{headers}\r\n\r\n{body}");
+    assert_unreadable_without_storing(part.as_bytes());
+    assert_unreadable_without_storing(mixed(VALID_PDF, &part).as_bytes());
+}
+
 #[test]
-fn a_content_type_without_a_subtype_is_not_a_candidate() {
-    assert!(
-        MimeEmail::default()
-            .parts(b"Content-Type: application\r\n\r\n%PDF-data")
-            .unwrap()
-            .is_empty()
+fn uninterpretable_content_types_prevent_all_storage() {
+    for value in [
+        "application/\r\n pdf",
+        "application/\r\n\tpdf",
+        "application",
+        "",
+        "application/pdf name=bill.pdf",
+        "application/pdf (c) x",
+        "appli\r\n cation/pdf",
+        "(a\r\n b) application/pdf",
+    ] {
+        assert_uninterpretable_part(&format!("Content-Type: {value}"), "%PDF-data");
+    }
+    assert_uninterpretable_part("Content-Type: image/\r\n png", cid_image());
+}
+
+#[test]
+fn ambiguous_attachment_headers_prevent_all_storage() {
+    for headers in [
+        "Content-Type: application/pdf\r\nContent-Type: text/plain",
+        "Content-Type: text/plain\r\nContent-Type: application/pdf",
+        "Content-Type: application/pdf\r\nContent-Transfer-Encoding: base64\r\nContent-Transfer-Encoding: 7bit",
+    ] {
+        assert_uninterpretable_part(headers, "%PDF-data");
+    }
+}
+
+#[test]
+fn unknown_attachment_transfer_encodings_prevent_all_storage() {
+    for value in ["(MIME) base64", "base64;", "x-uuencode", "", "base\r\n 64"] {
+        assert_uninterpretable_part(
+            &format!("Content-Type: application/pdf\r\nContent-Transfer-Encoding: {value}"),
+            "JVBERi0=",
+        );
+    }
+}
+
+#[test]
+fn interpretable_attachment_headers_keep_exact_pdf_bytes() {
+    for value in [
+        "Application/PDF",
+        "application/pdf (c)",
+        "application/pdf(c); name=x.pdf",
+        "application/pdf\r\n ; name=x.pdf",
+        "application/pdf;\r\n name=x.pdf",
+    ] {
+        let raw = format!("Content-Type: {value}\r\n\r\n%PDF-data");
+        assert_stored(raw.as_bytes(), &[(0, b"%PDF-data")]);
+    }
+
+    for (encoding, body) in [
+        ("7bit", "%PDF-"),
+        ("8BIT", "%PDF-"),
+        ("binary", "%PDF-"),
+        ("base64 (MIME)", "JVBERi0="),
+        ("\r\n base64", "JVBERi0="),
+        ("quoted-printable", "=25PDF-"),
+    ] {
+        let raw = format!(
+            "Content-Type: application/pdf\r\nContent-Transfer-Encoding: {encoding}\r\n\r\n{body}"
+        );
+        assert_stored(raw.as_bytes(), &[(0, b"%PDF-")]);
+    }
+    assert_stored(
+        b"Content-Type: application/pdf\r\n\r\n%PDF-",
+        &[(0, b"%PDF-")],
     );
+}
+
+#[test]
+fn declarations_in_text_and_attached_emails_do_not_block_documents() {
+    for headers in [
+        "Content-Type: text",
+        "Content-Type: text/\r\n plain",
+        "Content-Type: text/plain\r\nContent-Transfer-Encoding: x-uuencode",
+        "Content-Transfer-Encoding: x-uuencode",
+        "Content-Type: message/rfc822\r\n\r\nContent-Type: application/\r\n pdf",
+        "Content-Type: message/rfc822\r\n\r\nContent-Type: application/pdf\r\nContent-Transfer-Encoding: (MIME) base64",
+    ] {
+        let raw = mixed(&format!("{headers}\r\n\r\ntext"), VALID_PDF);
+        assert_stored(raw.as_bytes(), &[(2, b"%PDF-valid")]);
+    }
 }
 
 fn assert_stored(raw: &[u8], expected: &[(u32, &[u8])]) {
@@ -743,6 +833,7 @@ fn malformed_headers_anywhere_in_the_email_prevent_all_storage() {
           --b\r\nContent-Type: application/pdf\r\n\r\n%PDF-valid\r\n--b--\r\n",
         b" Subject: orphan continuation\r\nContent-Type: application/pdf\r\n\r\n%PDF-valid",
         b"Bad Name: value\r\nContent-Type: application/pdf\r\n\r\n%PDF-valid",
+        b"Content-Type: application/pdf\r\n: value\r\n\r\n%PDF-valid",
     ] {
         assert_unreadable_without_storing(raw);
     }

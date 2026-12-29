@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use hex_application::{CandidatePart, ReadEmail, UnreadableEmail};
 use hex_domain::PartPosition;
-use mail_parser::{MessageParser, MessagePart, PartFlags, PartKind};
+use mail_parser::{HeaderName, MessageParser, MessagePart, PartFlags, PartKind};
 
 pub struct MimeEmail(MessageParser);
 
@@ -38,6 +38,7 @@ impl ReadEmail for MimeEmail {
         }
         if root.parts().any(|part| {
             !headers_are_well_formed(part.raw_headers())
+                || !attachment_declarations_are_interpretable(part)
                 || part
                     .flags()
                     .intersects(PartFlags::UNTERMINATED | PartFlags::MISSING_DELIMITER)
@@ -68,9 +69,7 @@ impl ReadEmail for MimeEmail {
             if !(top.eq_ignore_ascii_case("application") || top.eq_ignore_ascii_case("image")) {
                 continue;
             }
-            let Some(subtype) = ty.subtype() else {
-                continue;
-            };
+            let subtype = ty.subtype().ok_or(UnreadableEmail)?;
             if part.flags().contains(PartFlags::NO_BLANK_LINE) {
                 return Err(UnreadableEmail);
             }
@@ -134,6 +133,62 @@ fn headers_are_well_formed(headers: &[u8]) -> bool {
         field_seen = true;
     }
     true
+}
+
+// The parser can silently skip a mistyped attachment or keep its undecoded bytes.
+fn attachment_declarations_are_interpretable(part: MessagePart<'_>) -> bool {
+    let headers = part.headers();
+    let mut types = headers.all(HeaderName::ContentType);
+    let Some(header) = types.next() else {
+        return true;
+    };
+    let is_body = |header: mail_parser::Header<'_>| {
+        header.value().as_content_type().is_some_and(|ty| {
+            ["text", "multipart", "message"]
+                .iter()
+                .any(|body_type| ty.ctype().eq_ignore_ascii_case(body_type))
+        })
+    };
+    if is_body(header) && types.clone().all(is_body) {
+        return true;
+    }
+    if types.next().is_some()
+        || headers
+            .all(HeaderName::ContentTransferEncoding)
+            .nth(1)
+            .is_some()
+        || !part.has_known_transfer_encoding()
+    {
+        return false;
+    }
+
+    let Some(ty) = header.value().as_content_type() else {
+        return false;
+    };
+    let Some(subtype) = ty.subtype() else {
+        return false;
+    };
+    let token = |value: &str| {
+        !value.is_empty()
+            && value
+                .bytes()
+                .all(|b| (33..=126).contains(&b) && !b"()<>@,;:\\\"/[]?=".contains(&b))
+    };
+    let raw = header
+        .raw_value()
+        .split(|&b| matches!(b, b';' | b'('))
+        .next()
+        .unwrap_or_default()
+        .trim_ascii();
+    let mut pieces = raw.splitn(2, |&b| b == b'/');
+    token(ty.ctype())
+        && token(subtype)
+        && pieces
+            .next()
+            .is_some_and(|top| top.eq_ignore_ascii_case(ty.ctype().as_bytes()))
+        && pieces
+            .next()
+            .is_some_and(|sub| sub.eq_ignore_ascii_case(subtype.as_bytes()))
 }
 
 // Every opening line in a multipart's raw body must have started one child;

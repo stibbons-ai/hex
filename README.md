@@ -292,6 +292,8 @@ stays in `intake.sqlite`; existing accepted mail is left pending when the store 
 - Bytes are stored after MIME transfer decoding, without conversion. For damaged transfer
   encoding, hex keeps what the decoder yields and still handles the other parts.
 - A malformed header line in the email or one of its own parts makes the Intake unreadable.
+  A possible attachment whose declared type or transfer encoding hex cannot interpret also makes
+  the whole Intake unreadable, before any Documents are stored.
   An Intake with no eligible Documents, or unreadable MIME, is recorded as failed with its
   Run ID and cause in the service log. Extraction failures do not move mail to `hex/failed`.
   A storage failure instead leaves the Intake pending for another wake, a restart, or the
