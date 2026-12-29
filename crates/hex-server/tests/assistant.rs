@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{FileExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -16,6 +16,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
+use hex_adapters::conversations::SqliteConversationStore;
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tungstenite::{Message, WebSocket};
@@ -901,6 +903,39 @@ fn slack_requires_private_state_before_listening() {
 }
 
 #[test]
+fn an_unusable_conversation_store_is_reported_before_an_occupied_control_socket() {
+    let peer = HttpPeer::start(1);
+    let home = Home::new();
+    let config = home.configure(peer.port, |c| c);
+    let _listener = UnixListener::bind(home.socket()).unwrap();
+    drop(SqliteConversationStore::open(&home.state()).unwrap());
+    let set_version = |version| {
+        let db = Connection::open(home.state().join("conversations.sqlite")).unwrap();
+        db.pragma_update(None, "user_version", version).unwrap();
+    };
+    let schema_error = "stored schema version 42 is not supported (this build reads 1)";
+    let socket_error = "hex-server: control socket";
+
+    set_version(42);
+    assert_eq!(home.spawn(&config, &TOKENS).exit_code(), Some(1));
+    let log = home.stderr();
+    assert!(log.contains(schema_error), "{log}");
+    assert!(!log.contains(socket_error), "{log}");
+    assert!(!log.contains("connecting over Socket Mode"), "{log}");
+    assert!(peer.seen("/api/apps.connections.open").is_empty());
+
+    set_version(1);
+    assert_eq!(home.spawn(&config, &TOKENS).exit_code(), Some(1));
+    let log = home.stderr();
+    assert!(
+        log.contains(socket_error) && log.contains("refusing to replace it"),
+        "{log}"
+    );
+    assert!(!log.contains(schema_error), "{log}");
+    assert!(peer.seen("/api/apps.connections.open").is_empty());
+}
+
+#[test]
 fn history_and_deduplication_survive_sigkill_and_stay_scoped_to_workspace_and_channel() {
     let ws = WsPeer::start();
     let peer = HttpPeer::start(ws.port);
@@ -1054,7 +1089,7 @@ fn a_storage_failure_posts_only_the_apology_and_logs_a_safe_cause() {
     peer.set(Typing::Unsupported, Model::LongAnswer);
     let home = Home::new();
     let config = home.configure(peer.port, |c| c);
-    drop(hex_adapters::conversations::SqliteConversationStore::open(&home.state()).unwrap());
+    drop(SqliteConversationStore::open(&home.state()).unwrap());
     // Offset 36 is SQLite's freelist page count. Only the long answer needs an overflow page.
     File::options()
         .write(true)

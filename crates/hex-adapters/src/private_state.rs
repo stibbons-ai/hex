@@ -1,8 +1,10 @@
 //! Private state paths shared by SQLite adapters.
 
 use std::fs::{self, OpenOptions};
+use std::io::ErrorKind;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use hex_application::{LedgerError, StorageCause};
 
@@ -31,20 +33,37 @@ pub(crate) fn private_file(dir: &Path, file: &str, owner: u32) -> Result<PathBuf
         });
     }
     let path = dir.join(file);
-    // Created private before SQLite opens it, which would follow the umask.
-    OpenOptions::new()
+    state_file(&path, owner)?;
+    Ok(path)
+}
+
+fn state_file(path: &Path, owner: u32) -> Result<(), LedgerError> {
+    static CREATE: Mutex<()> = Mutex::new(());
+    // Serialize create through close: closing any descriptor can drop this process's SQLite locks.
+    let _guard = CREATE.lock().unwrap_or_else(PoisonError::into_inner);
+    match OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(false)
+        .create_new(true)
         .mode(0o600)
-        // Do not wait for a reader if the path is a FIFO.
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)
-        .map_err(|_| LedgerError::Storage {
+        .open(path)
+    {
+        Ok(file) => {
+            drop(file);
+            Ok(())
+        }
+        Err(error)
+            if error.kind() == ErrorKind::AlreadyExists
+                && fs::symlink_metadata(path).is_ok_and(|meta| {
+                    meta.is_file() && meta.uid() == owner && meta.mode() & 0o200 != 0
+                }) =>
+        {
+            Ok(())
+        }
+        _ => Err(LedgerError::Storage {
             during: "use the state file (it must be yours, mode 600)",
             cause: StorageCause::CannotOpen,
-        })?;
-    Ok(path)
+        }),
+    }
 }
 
 /// Whether no account but `owner` and root can rename or replace any directory above the
@@ -61,9 +80,28 @@ fn trusted_above(dir: &Path, owner: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use crate::control::euid;
 
     use super::*;
+
+    #[test]
+    fn an_existing_private_state_file_must_belong_to_the_expected_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        fs::write(&path, b"").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        state_file(&path, euid()).unwrap();
+        assert!(matches!(
+            state_file(&path, euid().wrapping_add(1)),
+            Err(LedgerError::Storage {
+                during: "use the state file (it must be yours, mode 600)",
+                cause: StorageCause::CannotOpen,
+            })
+        ));
+    }
 
     #[test]
     fn only_directories_of_this_account_or_root_are_trusted_above_the_state() {

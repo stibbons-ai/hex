@@ -55,15 +55,14 @@ pub struct SqliteConversationStore {
 
 impl SqliteConversationStore {
     pub fn open(dir: &Path) -> Result<Self, LedgerError> {
-        let owner = euid();
-        let path = private_file(dir, FILE, owner)?;
+        let path = private_file(dir, FILE, euid())?;
         let private = |cause| LedgerError::Storage {
             during: "use the conversation state file (it must be yours, mode 600)",
             cause,
         };
         let metadata =
             fs::symlink_metadata(&path).map_err(|_| private(StorageCause::CannotOpen))?;
-        if !metadata.is_file() || metadata.uid() != owner || metadata.mode() & 0o777 != 0o600 {
+        if metadata.mode() & 0o777 != 0o600 {
             return Err(private(StorageCause::PermissionDenied));
         }
         let connection = open_exclusive(&path, SCHEMA, SCHEMA_VERSION, None)?;

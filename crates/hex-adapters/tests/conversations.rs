@@ -3,9 +3,10 @@
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hex_adapters::conversations::SqliteConversationStore;
 use hex_application::{
@@ -86,6 +87,37 @@ fn reopening_keeps_first_text_root_and_processing_order() {
             .mode()
             & 0o777,
         0o600
+    );
+}
+
+#[test]
+fn a_frozen_version_one_database_resumes_its_history_and_deduplication() {
+    let dir = private_dir();
+    let path = dir.path().join(FILE);
+    // Written by a3a113b7d; never regenerate it. A new schema version adds a fixture and an upgrade.
+    fs::write(&path, include_bytes!("fixtures/conversations-v1.sqlite")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let store = SqliteConversationStore::open(dir.path()).unwrap();
+    for (root, ts, text) in [
+        ("1.1", "1.1", "frozen root question"),
+        ("1.1", "1.2", "frozen unanswered reply"),
+        ("2.1", "2.1", "frozen separate question"),
+    ] {
+        for text in [text, "changed text"] {
+            assert_eq!(store.take(&request(root, ts, text)).unwrap(), None, "{ts}");
+        }
+    }
+
+    let next = request("1.1", "1.3", "new reply");
+    assert_eq!(
+        visible(&store.take(&next).unwrap().unwrap()),
+        [
+            (Role::User, "frozen root question"),
+            (Role::Assistant, "frozen root answer"),
+            (Role::User, "frozen unanswered reply"),
+            (Role::User, "new reply"),
+        ]
     );
 }
 
@@ -347,21 +379,28 @@ fn a_fifo_at_the_state_file_is_refused_without_blocking() {
             .recv_timeout(Duration::from_secs(2))
             .expect("opening a FIFO must not block")
     };
-    assert!(matches!(open(), Err(LedgerError::Storage { .. })));
+    let assert_refused = || {
+        let refusal = open().err();
+        assert!(
+            matches!(
+                refusal,
+                Some(LedgerError::Storage {
+                    during: "use the state file (it must be yours, mode 600)",
+                    cause: StorageCause::CannotOpen,
+                })
+            ),
+            "{refusal:?}"
+        );
+    };
+    assert_refused();
 
-    // A reader allows the nonblocking write open to succeed; the file-type check must refuse it.
+    // A FIFO with a reader is still refused.
     let _reader = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(&path)
         .unwrap();
-    assert!(matches!(
-        open(),
-        Err(LedgerError::Storage {
-            during: "use the conversation state file (it must be yours, mode 600)",
-            cause: StorageCause::PermissionDenied,
-        })
-    ));
+    assert_refused();
 }
 
 #[test]
@@ -394,12 +433,53 @@ fn only_a_taken_unanswered_message_accepts_an_answer() {
 
 #[test]
 fn only_one_store_can_hold_the_state_until_it_closes() {
+    const CHILD_STATE: &str = "HEX_TEST_CONVERSATION_LOCK_STATE";
+    const REFUSED: &str = "child observed LedgerError::InUse";
+    if let Some(state) = std::env::var_os(CHILD_STATE) {
+        let refusal = SqliteConversationStore::open(state.as_ref()).err();
+        assert!(matches!(refusal, Some(LedgerError::InUse)), "{refusal:?}");
+        println!("{REFUSED}");
+        return;
+    }
+
     let dir = private_dir();
+    let assert_child_refused = |phase| {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "only_one_store_can_hold_the_state_until_it_closes",
+                "--nocapture",
+            ])
+            .env(CHILD_STATE, dir.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("{phase}: child timed out");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.lines().any(|line| line == REFUSED),
+            "{phase}: {stdout}\n{stderr}"
+        );
+    };
+
     let store = SqliteConversationStore::open(dir.path()).unwrap();
+    assert_child_refused("before second open");
     assert!(matches!(
         SqliteConversationStore::open(dir.path()),
         Err(LedgerError::InUse)
     ));
+    assert_child_refused("after second open");
     drop(store);
     SqliteConversationStore::open(dir.path()).unwrap();
 }
