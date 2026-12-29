@@ -79,7 +79,7 @@ impl Report {
     }
 
     pub fn write(&self) -> io::Result<()> {
-        let run = new_run(Path::new("eval-results"))?;
+        let run = new_run(Path::new("eval-results"), SystemClock.now().unix_millis())?;
         let mut json = BufWriter::new(File::create_new(run.join("report.json"))?);
         let pretty = serde_json::to_string_pretty(self)?;
         // serde_json handles C0 in strings. Escape the other non-printing characters without
@@ -152,19 +152,22 @@ fn markdown_name(out: &mut impl Write, name: &str) -> io::Result<()> {
     write!(out, " {:`<width$}", "")
 }
 
-fn new_run(root: &Path) -> io::Result<PathBuf> {
+fn new_run(root: &Path, millis: u64) -> io::Result<PathBuf> {
     let mut private = DirBuilder::new();
     private.mode(0o700);
-    if let Err(error) = private.create(root) {
-        if error.kind() != io::ErrorKind::AlreadyExists {
-            return Err(error);
+    // Creation modes prevent excess access; chmod restores bits masked by the umask.
+    let private_mode = fs::Permissions::from_mode(0o700);
+    match private.create(root) {
+        Ok(()) => fs::set_permissions(root, private_mode.clone())?,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let metadata = root.symlink_metadata()?;
+            if !metadata.is_dir() || metadata.permissions().mode() & 0o022 != 0 {
+                return Err(io::Error::other(
+                    "not a real directory protected from other writers",
+                ));
+            }
         }
-        let metadata = root.symlink_metadata()?;
-        if !metadata.is_dir() || metadata.permissions().mode() & 0o022 != 0 {
-            return Err(io::Error::other(
-                "not a real directory protected from other writers",
-            ));
-        }
+        Err(error) => return Err(error),
     }
     let ignore = root.join(".gitignore");
     match File::options()
@@ -173,7 +176,10 @@ fn new_run(root: &Path) -> io::Result<PathBuf> {
         .mode(0o644)
         .open(&ignore)
     {
-        Ok(mut file) => file.write_all(IGNORE)?,
+        Ok(mut file) => {
+            file.write_all(IGNORE)?;
+            file.set_permissions(fs::Permissions::from_mode(0o644))?;
+        }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             let metadata = ignore.symlink_metadata()?;
             if !metadata.is_file()
@@ -188,7 +194,6 @@ fn new_run(root: &Path) -> io::Result<PathBuf> {
         }
         Err(error) => return Err(error),
     }
-    let millis = SystemClock.now().unix_millis();
     for suffix in 0u64.. {
         let name = if suffix == 0 {
             millis.to_string()
@@ -197,10 +202,34 @@ fn new_run(root: &Path) -> io::Result<PathBuf> {
         };
         let run = root.join(name);
         match private.create(&run) {
-            Ok(()) => return Ok(run),
+            Ok(()) => {
+                fs::set_permissions(&run, private_mode)?;
+                return Ok(run);
+            }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
     }
     unreachable!("run directory suffixes exhausted")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_an_existing_run_when_the_timestamp_collides() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let first = new_run(root, 123).unwrap();
+        assert_eq!(first, root.join("123"));
+        let report = first.join("report.json");
+        fs::write(&report, "original report").unwrap();
+
+        let second = new_run(root, 123).unwrap();
+        assert_eq!(second, root.join("123-1"));
+        assert_eq!(fs::read_to_string(report).unwrap(), "original report");
+        assert_eq!(fs::read_dir(first).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(second).unwrap().count(), 0);
+    }
 }

@@ -88,7 +88,18 @@ fn load_set(folder: &Path, path: &Path) -> Result<Vec<ExpectedIntake>, String> {
         return Err("not a regular file".into());
     }
     let bytes = fs::read(path).map_err(io_message)?;
-    let Labels { intakes } = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    let Labels { intakes } = serde_json::from_slice(&bytes).map_err(|error| {
+        let reason = if error.is_data() {
+            "invalid labels data"
+        } else {
+            "invalid labels JSON"
+        };
+        format!(
+            "{reason} at line {} column {}",
+            error.line(),
+            error.column()
+        )
+    })?;
     let mut files = HashSet::new();
     for intake in &intakes {
         let file = &intake.file;
@@ -99,13 +110,16 @@ fn load_set(folder: &Path, path: &Path) -> Result<Vec<ExpectedIntake>, String> {
             return Err(format!("duplicate file {file:?}"));
         }
         let mut names = HashSet::new();
-        for document in &intake.documents {
+        for (index, document) in intake.documents.iter().enumerate() {
             let name = &document.file_name;
             if name.is_empty() {
-                return Err(format!("{file:?}: empty fileName"));
+                return Err(format!("{file:?}: Document {}: empty fileName", index + 1));
             }
             if !names.insert(name) {
-                return Err(format!("{file:?}: duplicate fileName {name:?}"));
+                return Err(format!(
+                    "{file:?}: Document {}: duplicate fileName",
+                    index + 1
+                ));
             }
         }
     }

@@ -43,17 +43,30 @@ fn multipart(parts: &[(&str, &str)]) -> String {
     raw
 }
 
-fn reports(cwd: &Path, output: Output) -> (String, PathBuf, Value, String) {
-    assert!(output.status.success(), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
-    let stdout = String::from_utf8(output.stdout).unwrap();
+fn run_path(stdout: &str) -> &str {
     let run = stdout
         .lines()
         .last()
         .unwrap()
         .strip_prefix("Reports: ")
         .unwrap();
-    assert!(run.starts_with("eval-results/"), "{stdout}");
+    let name = run.strip_prefix("eval-results/").unwrap();
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    assert!(
+        name.split_once('-').map_or_else(
+            || digits(name),
+            |(millis, suffix)| digits(millis) && digits(suffix)
+        ),
+        "{stdout}"
+    );
+    run
+}
+
+fn reports(cwd: &Path, output: Output) -> (String, PathBuf, Value, String) {
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let run = run_path(&stdout);
     let path = cwd.join(run);
     let json = serde_json::from_slice(&fs::read(path.join("report.json")).unwrap()).unwrap();
     let markdown = fs::read_to_string(path.join("report.md")).unwrap();
@@ -156,8 +169,55 @@ fn scores_private_intakes_with_the_real_detector_and_keeps_names_out_of_stdout_a
             0,
         );
     }
-    let (_, second, _, _) = reports(repo.path(), eval(repo.path()).arg(f).output().unwrap());
-    assert_ne!(run, second);
+}
+
+#[test]
+fn report_guards_work_under_a_restrictive_umask() {
+    let fixtures = tempfile::tempdir().unwrap();
+    labels(fixtures.path(), json!({"intakes": []}));
+    for existing_root in [true, false] {
+        let repo = tempfile::tempdir().unwrap();
+        let cwd = repo.path();
+        git(cwd, &["init", "-q"], 0);
+        let root = cwd.join("eval-results");
+        if existing_root {
+            fs::create_dir(&root).unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let output = Command::new("sh")
+            .current_dir(cwd)
+            .env_remove("CI")
+            .args([
+                "-c",
+                r#"umask 0422; exec "$0" "$@""#,
+                env!("CARGO_BIN_EXE_hex-eval"),
+            ])
+            .arg(fixtures.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "{output:?}"
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let run = Path::new(run_path(&stdout));
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&root.join(".gitignore")), 0o644);
+        assert_eq!(mode(&cwd.join(run)), 0o700);
+        assert_eq!(mode(&root), if existing_root { 0o755 } else { 0o700 });
+        for file in ["report.json", "report.md"] {
+            let path = run.join(file);
+            git(
+                cwd,
+                &["check-ignore", "--no-index", "--", path.to_str().unwrap()],
+                0,
+            );
+        }
+        assert_eq!(
+            git(cwd, &["status", "--short", "--untracked-files=all"], 0),
+            ""
+        );
+    }
 }
 
 #[test]
@@ -213,84 +273,143 @@ fn extra_arguments_and_options_show_usage() {
     assert_eq!(fs::read_dir(cwd.path()).unwrap().count(), 0);
 }
 
+fn fixture_refusal(fixtures: &Path, cwd: &Path) -> String {
+    let output = eval(cwd).arg(fixtures).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert_eq!(fs::read_dir(cwd).unwrap().count(), 0);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let diagnostic = stderr.strip_suffix('\n').unwrap();
+    assert!(!diagnostic.chars().any(char::is_control), "{stderr:?}");
+    stderr
+}
+
 #[test]
 fn rejects_invalid_labels_without_writing_reports() {
     let f = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
     fs::write(f.path().join("one.eml"), PLAIN).unwrap();
-    let intake = |docs: Value| json!({"intakes": [{"file": "one.eml", "documents": docs}]});
-    let empty = intake(json!([]));
-    let mut unknown_set = empty.clone();
-    unknown_set["extra"] = json!(true);
-    let mut unknown_intake = empty.clone();
-    unknown_intake["intakes"][0]["extra"] = json!(true);
-    let mut null_description = empty.clone();
-    null_description["intakes"][0]["description"] = Value::Null;
-    for (value, diagnostic) in [
-        (unknown_set, "unknown field"),
-        (unknown_intake, "unknown field"),
-        (null_description, "expected a string"),
+    let control = json!({"intakes": [{
+        "file": "one.eml",
+        "description": "valid",
+        "documents": [
+            {"fileName": "private-attachment.pdf", "documentDate": "2024-02-29"},
+            document("other.pdf")
+        ]
+    }]});
+    labels(f.path(), control.clone());
+    let valid_cwd = tempfile::tempdir().unwrap();
+    reports(
+        valid_cwd.path(),
+        eval(valid_cwd.path()).arg(f.path()).output().unwrap(),
+    );
+
+    let invalid = "invalid labels";
+    let intake = "/intakes/0";
+    let doc = "/intakes/0/documents/0";
+    for (parent, key, value, diagnostic) in [
+        ("", "private\u{1b}[31mname", Some(json!(true)), invalid),
+        (intake, "extra-intake", Some(json!(true)), invalid),
+        (intake, "description", Some(Value::Null), invalid),
+        (doc, "extra-document", Some(json!(true)), invalid),
+        (doc, "documentDate", None, invalid),
+        (doc, "documentDate", Some(json!(20240229)), invalid),
+        (doc, "fileName", None, invalid),
+        (doc, "fileName", Some(json!(42)), invalid),
+        (intake, "file", None, invalid),
+        (intake, "documents", None, invalid),
+        (intake, "documents", Some(json!(true)), invalid),
+        ("", "intakes", None, invalid),
         (
-            intake(json!([{"fileName": "label", "documentDate": null, "extra": true}])),
-            "unknown field",
+            doc,
+            "fileName",
+            Some(json!("")),
+            r#""one.eml": Document 1: empty fileName"#,
         ),
         (
-            intake(json!([{"fileName": "label"}])),
-            "missing field `documentDate`",
+            "/intakes/0/documents/1",
+            "fileName",
+            Some(json!("private-attachment.pdf")),
+            r#""one.eml": Document 2: duplicate fileName"#,
         ),
         (
-            intake(json!([{"fileName": "label", "documentDate": "2026-02-29"}])),
-            "real calendar date",
-        ),
-        (
-            intake(json!([{"fileName": "label", "documentDate": "2024-2-29"}])),
-            "real calendar date",
-        ),
-        (
-            intake(json!([{"fileName": "label", "documentDate": "1900-02-29"}])),
-            "real calendar date",
-        ),
-        (
-            intake(json!([{"fileName": "label", "documentDate": "2026-04-31"}])),
-            "real calendar date",
-        ),
-        (intake(json!([document("")])), "empty fileName"),
-        (
-            intake(json!([document("dup"), document("dup")])),
-            "duplicate fileName",
-        ),
-        (
-            json!({"intakes": [empty["intakes"][0], empty["intakes"][0]]}),
+            "",
+            "intakes",
+            Some(json!([control["intakes"][0], control["intakes"][0]])),
             "duplicate file",
         ),
         (
-            json!({"intakes": [{"file": "../one.eml", "documents": []}]}),
+            intake,
+            "file",
+            Some(json!("../one.eml")),
             "plain .eml file name",
         ),
         (
-            json!({"intakes": [{"file": "sub\\one.eml", "documents": []}]}),
+            intake,
+            "file",
+            Some(json!("sub\\one.eml")),
             "plain .eml file name",
         ),
         (
-            json!({"intakes": [{"file": "one.txt", "documents": []}]}),
+            intake,
+            "file",
+            Some(json!("one.txt")),
             "plain .eml file name",
         ),
+        (intake, "file", Some(json!(".eml")), "plain .eml file name"),
         (
-            json!({"intakes": [{"file": "missing.eml", "documents": []}]}),
-            "missing.eml",
+            intake,
+            "file",
+            Some(json!("one\0.eml")),
+            r#"expected a plain .eml file name, got "one\0.eml""#,
         ),
-        (json!({"intakes": []}), "one.eml"),
-    ] {
-        labels(f.path(), value);
-        let output = eval(f.path()).arg(f.path()).output().unwrap();
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
-        assert!(output.stdout.is_empty());
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(stderr.contains("expected.json"), "{stderr}");
+        (intake, "file", Some(json!("missing.eml")), "missing.eml"),
+        ("", "intakes", Some(json!([])), "one.eml"),
+    ]
+    .into_iter()
+    .chain(
+        [
+            "2026-02-29",
+            "2024-2-29",
+            "1900-02-29",
+            "2026-04-31",
+            "2024/02/29",
+            "2024-02-2x",
+            "0000-02-29",
+            "2024-00-29",
+            "2024-02-00",
+            "2024-13-29",
+        ]
+        .map(|date| (doc, "documentDate", Some(json!(date)), invalid)),
+    ) {
+        let mut labels_json = control.clone();
+        let object = labels_json
+            .pointer_mut(parent)
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        if let Some(value) = value {
+            object.insert(key.into(), value);
+        } else {
+            assert!(object.remove(key).is_some());
+        }
+        labels(f.path(), labels_json);
+        let stderr = fixture_refusal(f.path(), cwd.path());
+        for secret in [
+            "private-attachment.pdf",
+            "extra-intake",
+            "extra-document",
+            "[31mname",
+        ] {
+            assert!(!stderr.contains(secret), "{stderr:?}");
+        }
         assert!(
-            stderr.contains(diagnostic),
-            "expected {diagnostic} in {stderr}"
+            stderr.contains("expected.json") && stderr.contains(diagnostic),
+            "{parent}/{key}: {stderr}"
         );
-        assert!(!f.path().join("eval-results").exists());
+        if diagnostic == invalid {
+            assert!(stderr.contains("line 1 column "), "{stderr}");
+        }
     }
 }
 
@@ -309,7 +428,7 @@ fn refuses_missing_malformed_or_nonregular_fixture_files() {
     };
     fail("No such file");
     fs::write(f.path().join("expected.json"), "{").unwrap();
-    fail("EOF");
+    fail("invalid labels JSON at line 1 column ");
     labels(
         f.path(),
         json!({"intakes": [{"file": "symlink.EML", "documents": []}]}),
@@ -320,27 +439,60 @@ fn refuses_missing_malformed_or_nonregular_fixture_files() {
 }
 
 #[test]
-fn rejects_a_label_shared_by_multiple_candidates_even_if_only_one_is_eligible() {
+fn refuses_symlinked_expected_json() {
     let f = tempfile::tempdir().unwrap();
-    fs::write(
-        f.path().join("ambiguous.eml"),
-        multipart(&[("application/pdf", "same"), ("image/png", "same")]),
-    )
-    .unwrap();
-    labels(
-        f.path(),
-        json!({"intakes": [{"file": "ambiguous.eml", "documents": [document("same")]}]}),
+    let cwd = tempfile::tempdir().unwrap();
+    let valid_cwd = tempfile::tempdir().unwrap();
+    labels(f.path(), json!({"intakes": []}));
+    reports(
+        valid_cwd.path(),
+        eval(valid_cwd.path()).arg(f.path()).output().unwrap(),
     );
-    let output = eval(f.path()).arg(f.path()).output().unwrap();
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let stderr = String::from_utf8(output.stderr).unwrap();
+    let expected = f.path().join("expected.json");
+    fs::rename(&expected, f.path().join("target")).unwrap();
+    symlink("target", expected).unwrap();
+    let stderr = fixture_refusal(f.path(), cwd.path());
     assert!(
-        stderr.contains("ambiguous.eml")
-            && stderr.contains("ambiguous label")
-            && stderr.contains("same"),
+        stderr.contains("expected.json") && stderr.contains("not a regular file"),
         "{stderr}"
     );
-    assert!(!f.path().join("eval-results").exists());
+}
+
+#[test]
+fn rejects_a_label_shared_by_multiple_candidates_even_if_only_one_is_eligible() {
+    let f = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let valid_cwd = tempfile::tempdir().unwrap();
+    let name = "private-ambiguous.pdf";
+    let eml = f.path().join("ambiguous.eml");
+    labels(
+        f.path(),
+        json!({"intakes": [{"file": "ambiguous.eml", "documents": [
+            document("other.pdf"), document(name)
+        ]}]}),
+    );
+    fs::write(
+        &eml,
+        multipart(&[("application/pdf", name), ("image/png", "tiny.png")]),
+    )
+    .unwrap();
+    reports(
+        valid_cwd.path(),
+        eval(valid_cwd.path()).arg(f.path()).output().unwrap(),
+    );
+
+    fs::write(
+        &eml,
+        multipart(&[("application/pdf", name), ("image/png", name)]),
+    )
+    .unwrap();
+    let stderr = fixture_refusal(f.path(), cwd.path());
+    assert!(!stderr.contains(name), "{stderr}");
+    assert!(
+        stderr.contains("ambiguous.eml")
+            && stderr.contains("Document 2: ambiguous label: multiple MIME candidates"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -365,8 +517,34 @@ fn refuses_to_write_through_a_symlink_or_without_its_ignore_guard() {
     fs::remove_file(&results).unwrap();
     fs::create_dir(&results).unwrap();
     let ignore = results.join(".gitignore");
-    fs::write(&ignore, "keep this\n").unwrap();
+    fs::set_permissions(&results, fs::Permissions::from_mode(0o775)).unwrap();
     refused();
-    assert_eq!(fs::read_to_string(ignore).unwrap(), "keep this\n");
-    assert_eq!(fs::read_dir(results).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&results).unwrap().count(), 0);
+    assert_eq!(
+        fs::metadata(&results).unwrap().permissions().mode() & 0o777,
+        0o775
+    );
+    fs::set_permissions(&results, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let target = other.path().join("guard");
+    fs::write(&target, "*\n").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+    symlink(&target, &ignore).unwrap();
+    refused();
+    assert_eq!(fs::read_link(&ignore).unwrap(), target);
+    assert_eq!(fs::read_to_string(target).unwrap(), "*\n");
+    assert_eq!(fs::read_dir(&results).unwrap().count(), 1);
+    fs::remove_file(&ignore).unwrap();
+
+    for (mode, content) in [(0o664, "*\n"), (0o644, "keep this\n"), (0o644, "x\n")] {
+        fs::write(&ignore, content).unwrap();
+        fs::set_permissions(&ignore, fs::Permissions::from_mode(mode)).unwrap();
+        refused();
+        assert_eq!(fs::read_to_string(&ignore).unwrap(), content);
+        assert_eq!(
+            fs::metadata(&ignore).unwrap().permissions().mode() & 0o777,
+            mode
+        );
+        assert_eq!(fs::read_dir(&results).unwrap().count(), 1);
+    }
 }

@@ -90,19 +90,21 @@ fn score(mime: &MimeEmail, raw: Vec<u8>, expected: ExpectedIntake) -> Result<Row
             ..
         } => ("unreadable email", HashSet::new()),
     };
-    let mut labels: HashMap<_, Option<bool>> = expected
+    let mut labels: HashMap<_, _> = expected
         .documents
         .iter()
-        .map(|doc| (doc.file_name.as_str(), None))
+        .enumerate()
+        .map(|(index, doc)| (doc.file_name.as_str(), (index, None)))
         .collect();
     let mut true_positives = 0;
     let mut false_positives = Vec::new();
     for (position, name) in email.names.into_inner() {
         let hit = detected.contains(&DocumentId::derive(intake.id, position));
-        if let Some(label) = labels.get_mut(name.as_str()) {
+        if let Some((index, label)) = labels.get_mut(name.as_str()) {
             if label.replace(hit).is_some() {
                 return Err(format!(
-                    "ambiguous label {name:?}: multiple MIME candidates"
+                    "Document {}: ambiguous label: multiple MIME candidates",
+                    *index + 1
                 ));
             }
             true_positives += usize::from(hit);
@@ -113,7 +115,7 @@ fn score(mime: &MimeEmail, raw: Vec<u8>, expected: ExpectedIntake) -> Result<Row
     let misses = expected
         .documents
         .iter()
-        .filter(|doc| labels[doc.file_name.as_str()] != Some(true))
+        .filter(|doc| labels[doc.file_name.as_str()].1 != Some(true))
         .map(|doc| doc.file_name.clone())
         .collect();
     Ok(Row {
