@@ -418,6 +418,28 @@ enum Status {
 struct Line {
     line: Vec<u8>,
     literals: Vec<(usize, Vec<u8>)>,
+    fetch: Option<Fetch>,
+}
+
+#[derive(Clone, Copy)]
+struct Fetch {
+    uid: Option<u64>,
+    size: Option<u64>,
+    body: Option<usize>,
+}
+
+impl Fetch {
+    fn parse(line: &[u8], literals: &[(usize, Vec<u8>)]) -> Option<Self> {
+        let pairs = fetch_pairs(line, literals, false)?;
+        Some(Self {
+            uid: number(item(&pairs, "UID")),
+            size: number(item(&pairs, "RFC822.SIZE")),
+            body: match item(&pairs, "BODY[]") {
+                Some(&Value::Literal(index)) => Some(index),
+                _ => None,
+            },
+        })
+    }
 }
 
 /// A command's untagged lines and tagged status.
@@ -573,15 +595,15 @@ impl Conn<'_> {
         loop {
             if let Some(end) = self.buf[searched..].windows(2).position(|w| w == b"\r\n") {
                 let end = searched + end;
-                let line = self.buf[..end].to_vec();
-                self.buf.drain(..end + 2);
-                if line.iter().any(|b| matches!(b, b'\r' | b'\n')) {
+                if end > MAX_LINE || self.buf[..end].iter().any(|b| matches!(b, b'\r' | b'\n')) {
                     self.broken = true;
                     return Err(connection(during, ConnectionCause::Protocol));
                 }
+                let line = self.buf[..end].to_vec();
+                self.buf.drain(..end + 2);
                 return Ok(line);
             }
-            if self.buf.len() > MAX_LINE {
+            if self.buf.strip_suffix(b"\r").unwrap_or(&self.buf).len() > MAX_LINE {
                 self.broken = true;
                 return Err(connection(during, ConnectionCause::Protocol));
             }
@@ -603,8 +625,9 @@ impl Conn<'_> {
         room: u64,
     ) -> Result<Line, MailError> {
         let mut line = self.line(during)?;
-        let has_literals = carries_literals(&line);
+        let data = is_untagged_data(&line);
         let mut literals = Vec::new();
+        let mut list_literal = false;
         let mut held = RECORD + line.len() as u64;
         let mut segment_start = 0;
         loop {
@@ -612,7 +635,7 @@ impl Conn<'_> {
                 self.broken = true;
                 return Err(connection(during, ConnectionCause::Protocol));
             }
-            if !has_literals {
+            if !data {
                 break;
             }
             let Ok(size) = literal_size(&line[segment_start..]) else {
@@ -622,11 +645,25 @@ impl Conn<'_> {
             let Some(size) = size else {
                 break;
             };
+            if literals.is_empty() {
+                // A misplaced literal could swallow a UIDVALIDITY notice; a wrong size at a legal position is undetectable.
+                list_literal = list_announces_mailbox(&line);
+                let fetch = line.get(2).is_some_and(|b| matches!(b, b'1'..=b'9'))
+                    && fetch_items(&line).is_some();
+                if !list_literal && !fetch {
+                    self.broken = true;
+                    return Err(connection(during, ConnectionCause::Protocol));
+                }
+            }
             literals.push((line.len(), Vec::new()));
             held = held.saturating_add(RECORD + size);
             if size > limit || held > room {
                 self.broken = true;
-                let partial = Line { line, literals };
+                let partial = Line {
+                    line,
+                    literals,
+                    fetch: None,
+                };
                 return Err(
                     if size > limit && body.is_some_and(|uid| partial.announces_body(uid)) {
                         MailError::TooLarge { size }
@@ -647,12 +684,36 @@ impl Conn<'_> {
             literal.shrink_to_fit();
             literals.last_mut().expect("pushed").1 = literal;
             let more = self.line(during)?;
+            if list_literal {
+                if !more.is_empty() {
+                    self.broken = true;
+                    return Err(connection(during, ConnectionCause::Protocol));
+                }
+                break;
+            }
+            if !matches!(more.first(), Some(b' ' | b')')) {
+                self.broken = true;
+                return Err(connection(during, ConnectionCause::Protocol));
+            }
             held += more.len() as u64;
             segment_start = line.len();
             line.extend_from_slice(&more);
         }
+        let fetch = if literals.is_empty() || list_literal {
+            None
+        } else {
+            let Some(fetch) = Fetch::parse(&line, &literals) else {
+                self.broken = true;
+                return Err(connection(during, ConnectionCause::Protocol));
+            };
+            Some(fetch)
+        };
         self.in_literal = false;
-        Ok(Line { line, literals })
+        Ok(Line {
+            line,
+            literals,
+            fetch,
+        })
     }
 }
 
@@ -669,15 +730,8 @@ impl Line {
 
     /// The index of this FETCH line's `BODY[]` literal, if the line is for `uid`.
     fn body(&self, uid: Uid) -> Option<usize> {
-        let pairs = fetch_pairs(&self.line, &self.literals, false)?;
-        match item(&pairs, "BODY[]") {
-            Some(&Value::Literal(index))
-                if number(item(&pairs, "UID")) == Some(uid.get().into()) =>
-            {
-                Some(index)
-            }
-            _ => None,
-        }
+        let fetch = self.fetch.as_ref()?;
+        (fetch.uid == Some(u64::from(uid.get()))).then_some(fetch.body)?
     }
 
     /// Whether this FETCH line, cut at its last literal, says that literal is the `BODY[]`
@@ -694,9 +748,8 @@ impl Line {
     }
 }
 
-/// Whether a response whose first line is `line` may announce literals: only untagged data.
-/// Status text may end in `{n}` too, which is no literal (RFC 3501 §9).
-fn carries_literals(line: &[u8]) -> bool {
+/// Status and other non-data lines treat a trailing `{n}` as text (RFC 3501 §9).
+fn is_untagged_data(line: &[u8]) -> bool {
     let Some(rest) = line.strip_prefix(b"*") else {
         return false;
     };
@@ -708,6 +761,45 @@ fn carries_literals(line: &[u8]) -> bool {
         && ![&b"OK"[..], b"NO", b"BAD", b"BYE", b"PREAUTH"]
             .iter()
             .any(|status| word.eq_ignore_ascii_case(status))
+}
+
+/// A LIST literal can only be the mailbox name, after flags and a hierarchy delimiter.
+fn list_announces_mailbox(line: &[u8]) -> bool {
+    let Some(rest) = line
+        .strip_prefix(b"* ")
+        .and_then(|line| keyword(line, b"LIST"))
+        .and_then(|rest| rest.strip_prefix(b"("))
+    else {
+        return false;
+    };
+    let Some(close) = rest.iter().position(|&b| b == b')') else {
+        return false;
+    };
+    let flags = &rest[..close];
+    let rest = &rest[close + 1..];
+    if flags.iter().any(|b| matches!(b, b'(' | b'"')) {
+        return false;
+    }
+    let mailbox = match rest {
+        [b' ', b'"', b'\\', b'\\' | b'"', b'"', b' ', mailbox @ ..] => mailbox,
+        [b' ', b'"', c, b'"', b' ', mailbox @ ..]
+            if c.is_ascii() && !matches!(c, 0 | b'"' | b'\\') =>
+        {
+            mailbox
+        }
+        _ => match rest
+            .strip_prefix(b" ")
+            .and_then(|rest| keyword(rest, b"NIL"))
+        {
+            Some(mailbox) => mailbox,
+            None => return false,
+        },
+    };
+    is_literal_marker(mailbox)
+}
+
+fn is_literal_marker(token: &[u8]) -> bool {
+    matches!(token, [b'{', digits @ .., b'}'] if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit))
 }
 
 /// The size of a literal announced at the end of `line` (`{n}`), if any; `Err` for a size
@@ -922,7 +1014,7 @@ enum Value<'a> {
 }
 
 /// The FETCH items of `line` as `(name, value)` pairs. A value is a literal only where
-/// `literals` places one, so a `{…}` atom or a literal inside a list never shifts the others.
+/// `literals` places one. With literals, all must belong to top-level BODY section items.
 /// Quoted strings are not expected in the items hex requests and end the parse. With `open`,
 /// the line may end after any whole pair instead of with `)`.
 fn fetch_pairs<'a>(
@@ -934,31 +1026,37 @@ fn fetch_pairs<'a>(
     let base = line.len() - items.len();
     let mut pairs = Vec::new();
     let mut i = 0;
+    let strict = !literals.is_empty();
+    let mut literal = 0;
     let token = |i: &mut usize| -> Option<&[u8]> {
         while items.get(*i) == Some(&b' ') {
             *i += 1;
         }
         let start = *i;
-        let mut depth = 0;
+        let mut depth = 0usize;
         while let Some(&b) = items.get(*i) {
             match b {
                 b'[' => depth += 1,
-                b']' => depth -= 1,
+                b']' => depth = depth.checked_sub(1)?,
                 b' ' | b')' | b'(' if depth == 0 => break,
                 _ => {}
             }
             *i += 1;
         }
-        (*i > start).then(|| &items[start..*i])
+        (*i > start && (!strict || depth == 0)).then(|| &items[start..*i])
     };
     loop {
         while items.get(i) == Some(&b' ') {
             i += 1;
         }
         if items.get(i) == Some(&b')') || (open && i == items.len()) {
-            return Some(pairs);
+            return (!strict || (literal == literals.len() && items.len() - i <= 1))
+                .then_some(pairs);
         }
         let name = token(&mut i)?;
+        if strict && items.get(i) != Some(&b' ') {
+            return None;
+        }
         while items.get(i) == Some(&b' ') {
             i += 1;
         }
@@ -982,12 +1080,30 @@ fn fetch_pairs<'a>(
             b'"' => return None,
             _ => {
                 let atom = token(&mut i)?;
-                match literals.iter().position(|&(end, _)| end == base + i) {
-                    Some(index) => Value::Literal(index),
-                    None => Value::Atom(atom),
+                if literals
+                    .get(literal)
+                    .is_some_and(|&(end, _)| end == base + i)
+                {
+                    if !name.get(..5)?.eq_ignore_ascii_case(b"BODY[")
+                        || !name.ends_with(b"]")
+                        || name[5..name.len() - 1]
+                            .iter()
+                            .any(|b| matches!(b, b'[' | b']'))
+                        || !is_literal_marker(atom)
+                    {
+                        return None;
+                    }
+                    let index = literal;
+                    literal += 1;
+                    Value::Literal(index)
+                } else {
+                    Value::Atom(atom)
                 }
             }
         };
+        if strict && !matches!(items.get(i), Some(b' ' | b')') | None) {
+            return None;
+        }
         pairs.push((name, value));
     }
 }
@@ -1030,9 +1146,11 @@ impl InboxSession for ImapSession<'_> {
             .fetched
             .iter()
             .filter_map(|response| {
-                let pairs = fetch_pairs(&response.line, &response.literals, false)?;
-                let uid = u32::try_from(number(item(&pairs, "UID"))?).ok()?;
-                let size = number(item(&pairs, "RFC822.SIZE"))?;
+                let fetch = response
+                    .fetch
+                    .or_else(|| Fetch::parse(&response.line, &[]))?;
+                let uid = u32::try_from(fetch.uid?).ok()?;
+                let size = fetch.size?;
                 Some(Listed {
                     delivery: MailDelivery {
                         validity,
@@ -1142,7 +1260,11 @@ mod tests {
                 literals.push((line.len(), format!("literal {i}").into_bytes()));
             }
         }
-        Line { line, literals }
+        Line {
+            line,
+            literals,
+            fetch: None,
+        }
     }
 
     #[test]
@@ -1174,7 +1296,7 @@ mod tests {
     }
 
     #[test]
-    fn only_untagged_data_lines_carry_literals() {
+    fn status_and_non_data_lines_treat_literal_markers_as_text() {
         for line in [
             &b"* OK progress {1}"[..],
             b"* NO progress {1}",
@@ -1195,7 +1317,7 @@ mod tests {
             b"",
         ] {
             assert!(
-                !carries_literals(line),
+                !is_untagged_data(line),
                 "{:?}",
                 String::from_utf8_lossy(line)
             );
@@ -1207,7 +1329,7 @@ mod tests {
             b"* OKAY {1}",
         ] {
             assert!(
-                carries_literals(line),
+                is_untagged_data(line),
                 "{:?}",
                 String::from_utf8_lossy(line)
             );
@@ -1221,17 +1343,11 @@ mod tests {
         let pairs = fetch_pairs(&atom.line, &atom.literals, false).unwrap();
         assert_eq!(item(&pairs, "X"), Some(&Value::Atom(b"{foo}")));
         assert_eq!(item(&pairs, "BODY[]"), Some(&Value::Literal(0)));
-        // A literal inside a list comes first, yet BODY[] keeps its own.
-        let nested = joined(&[b"* 1 FETCH (UID 7 X ({3}", b") BODY[] {5}", b")"]);
-        let pairs = fetch_pairs(&nested.line, &nested.literals, false).unwrap();
-        assert_eq!(item(&pairs, "X"), Some(&Value::List));
-        assert_eq!(item(&pairs, "BODY[]"), Some(&Value::Literal(1)));
-        assert_eq!(nested.literals[1].1, b"literal 1");
-        // `{5}` mid-line is no literal, so BODY[] has none.
-        let inline = joined(&[b"* 1 FETCH (UID 7 BODY[] {5} X {3}", b")"]);
+        // `{5}` mid-line is an atom, not the following BODY[TEXT] literal.
+        let inline = joined(&[b"* 1 FETCH (UID 7 BODY[] {5} BODY[TEXT] {3}", b")"]);
         let pairs = fetch_pairs(&inline.line, &inline.literals, false).unwrap();
         assert_eq!(item(&pairs, "BODY[]"), Some(&Value::Atom(b"{5}")));
-        assert_eq!(item(&pairs, "X"), Some(&Value::Literal(0)));
+        assert_eq!(item(&pairs, "BODY[TEXT]"), Some(&Value::Literal(0)));
     }
 
     #[test]
@@ -1240,6 +1356,7 @@ mod tests {
         let cut = |line: &[u8]| Line {
             line: line.to_vec(),
             literals: vec![(line.len(), Vec::new())],
+            fetch: None,
         };
         assert!(cut(b"* 1 FETCH (UID 7 BODY[] {9999}").announces_body(uid));
         assert!(cut(b"* 1 FETCH (uid 7 FLAGS (\\Seen) body[] {9999}").announces_body(uid));
@@ -1669,10 +1786,139 @@ mod tests {
     }
 
     #[test]
+    fn response_line_limit_includes_a_split_terminator() {
+        for (len, split, accepted) in [
+            (MAX_LINE + 1, false, false),
+            (MAX_LINE, false, true),
+            (MAX_LINE, true, true),
+        ] {
+            let (port, _) = peer(|tag, command| match tag {
+                "h99" => "\n".to_owned(),
+                _ => session(tag, command),
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let settings = settings(port, dir.path());
+            let stop = Stop::new();
+            let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+            let mut session = mailbox.open().unwrap();
+            if split {
+                session
+                    .conn
+                    .send("test", b"h99 UID SEARCH ALL\r\n")
+                    .unwrap();
+            }
+            session.conn.buf.resize(len, b'x');
+            session.conn.buf.push(b'\r');
+            if !split {
+                session.conn.buf.push(b'\n');
+            }
+            let result = session.conn.line("test");
+            if accepted {
+                assert_eq!(result.unwrap().len(), len);
+                session.list().unwrap();
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(MailError::Connection {
+                        cause: ConnectionCause::Protocol,
+                        ..
+                    })
+                ));
+                assert!(session.list().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_literal_responses_end_the_session() {
+        for response in [
+            "* 1 EXISTS {1}\r\nx\r\n",
+            "* 1 RECENT {1}\r\nx\r\n",
+            "* 1 EXPUNGE {1}\r\nx\r\n",
+            "* SEARCH 1 {1}\r\nx\r\n",
+            "* CAPABILITY X {1}\r\nx\r\n",
+            "* FLAGS () {1}\r\nx\r\n",
+            "* XFOO {1}\r\nx\r\n",
+            "* LIST () \"/\" foo {1}\r\nx\r\n",
+            "* LIST () \"/\" {1}\r\nx extra\r\n",
+            "* 1 FETCH (FLAGS () {1}\r\nx)\r\n",
+            "* 1 FETCH (UID {1}\r\nx)\r\n",
+            "* 1 FETCH (X {1}\r\nx)\r\n",
+            "* 1 FETCH (X ({1}\r\nx))\r\n",
+            "* 1 FETCH ({1}\r\nx UID)\r\n",
+            "* 1 FETCH (UID 1) {1}\r\nx\r\n",
+            "* 1 FETCH (BODY[] {1}\r\nx\r\n",
+            "* 1 FETCH (BODY[] {1}\r\nx) extra\r\n",
+            "* 1 FETCH (BODY[] {1}\r\nxUID 1)\r\n",
+        ] {
+            let (port, received, peer) = peer_with_write_hook(
+                move |tag, command| match command {
+                    "UID SEARCH ALL" => format!("{response}* SEARCH\r\n{tag} OK\r\n"),
+                    _ => session(tag, command),
+                },
+                |_, _| {},
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let settings = settings(port, dir.path());
+            let stop = Stop::new();
+            let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+            let mut session = mailbox.open().unwrap();
+            let result = session.list();
+            let next = session.list();
+            drop(session);
+            peer.join().unwrap();
+            assert!(
+                matches!(
+                    result,
+                    Err(MailError::Connection {
+                        cause: ConnectionCause::Protocol,
+                        ..
+                    })
+                ),
+                "{response:?}: {result:?}"
+            );
+            assert!(next.is_err());
+            assert_eq!(
+                received
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|command| command.ends_with(" UID SEARCH ALL"))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn valid_literal_responses_keep_the_session() {
+        let body = "* OK [UIDVALIDITY 2] x\r\n";
+        let (port, _) = peer(move |tag, command| match command {
+            "UID SEARCH ALL" => format!(
+                "* LIST () \"/\" {{1}}\r\nx\r\n\
+                 * list (\\Noselect) NIL {{1}}\r\nx\r\n\
+                 * LIST () \"\\\\\" {{1}}\r\nx\r\n\
+                 * 1 FETCH (BODY[TEXT] {{1}}\r\na BODY[] {{2}}\r\nbc)\r\n\
+                 * 1 FETCH (BODY[] {{{}}}\r\n{body})\r\n\
+                 * SEARCH\r\n{tag} OK\r\n",
+                body.len()
+            ),
+            _ => session(tag, command),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(port, dir.path());
+        let stop = Stop::new();
+        let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+        let mut session = mailbox.open().unwrap();
+        assert!(session.list().unwrap().is_empty());
+        assert!(session.list().unwrap().is_empty());
+    }
+
+    #[test]
     fn kept_literals_hold_only_their_own_bytes() {
         // Many FETCH lines with 1-byte literals arrive together, so each literal is cut from
         // a buffer holding far more.
-        let flood = "* 1 FETCH (UID 1 X {1}\r\na)\r\n".repeat(2000);
+        let flood = "* 1 FETCH (UID 1 BODY[TEXT] {1}\r\na)\r\n".repeat(2000);
         let (port, _) = peer(move |tag, command| match command {
             "UID SEARCH ALL" => format!("{flood}* SEARCH\r\n{tag} OK\r\n"),
             _ => session(tag, command),
@@ -1702,7 +1948,7 @@ mod tests {
     fn a_fetch_response_keeps_both_literals_in_order() {
         let (port, _) = peer(|tag, command| match command {
             "UID SEARCH ALL" => format!(
-                "* 1 FETCH (UID 1 X {{1}}\r\na BODY[] {{2}}\r\nbc)\r\n* SEARCH\r\n{tag} OK\r\n"
+                "* 1 FETCH (UID 1 BODY[TEXT] {{1}}\r\na BODY[] {{2}}\r\nbc)\r\n* SEARCH\r\n{tag} OK\r\n"
             ),
             _ => session(tag, command),
         });
@@ -1726,10 +1972,10 @@ mod tests {
     }
 
     #[test]
-    fn a_final_fetch_literal_leaves_the_next_response_intact() {
+    fn a_list_literal_leaves_the_next_response_intact() {
         let (port, _) = peer(|tag, command| match command {
             "UID SEARCH ALL" => {
-                format!("* 1 FETCH (UID 1 X {{1}}\r\na\r\n* SEARCH 1\r\n{tag} OK\r\n")
+                format!("* LIST () \"/\" {{1}}\r\na\r\n* SEARCH 1\r\n{tag} OK\r\n")
             }
             _ => session(tag, command),
         });
@@ -1741,12 +1987,10 @@ mod tests {
         let reply = session
             .command("list INBOX", "UID SEARCH ALL", MAX_LITERAL, None)
             .unwrap();
-        let [line] = reply.fetched.as_slice() else {
-            panic!("expected one FETCH response");
-        };
-        assert_eq!(line.literals.len(), 1);
-        assert_eq!(line.literals[0].1, b"a");
-        assert_eq!(reply.untagged, [b"* SEARCH 1"]);
+        assert_eq!(
+            reply.untagged,
+            [b"* LIST () \"/\" {1}".as_slice(), b"* SEARCH 1"]
+        );
         reply.ok("list INBOX").unwrap();
     }
 
@@ -1755,7 +1999,7 @@ mod tests {
         let (port, received) = peer(|tag, command| match command {
             // A complete literal read before the IDLE must not count as one cut short.
             "UID SEARCH ALL" => {
-                format!("* 1 FETCH (UID 1 X {{1}}\r\na)\r\n* SEARCH\r\n{tag} OK\r\n")
+                format!("* 1 FETCH (UID 1 BODY[TEXT] {{1}}\r\na)\r\n* SEARCH\r\n{tag} OK\r\n")
             }
             "IDLE" => "+ idling\r\n".to_owned(),
             "DONE" => format!("{tag} OK idle done\r\n"),
@@ -1785,7 +2029,10 @@ mod tests {
     #[test]
     fn a_renewal_due_inside_a_literal_ends_the_session_without_done() {
         // Cut inside the literal, then inside the rest of its line.
-        for during in ["* 1 FETCH (X {10}\r\nabc", "* 1 FETCH (X {3}\r\nabc"] {
+        for during in [
+            "* 1 FETCH (BODY[TEXT] {10}\r\nabc",
+            "* 1 FETCH (BODY[TEXT] {3}\r\nabc",
+        ] {
             let (port, received) = peer(move |tag, command| match command {
                 "IDLE" => format!("+ idling\r\n{during}"),
                 _ => session(tag, command),

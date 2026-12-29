@@ -1837,7 +1837,7 @@ fn a_body_announced_at_the_largest_mailbox_size_is_refused_as_too_large() {
 #[test]
 fn literals_too_large_only_together_refuse_nothing() {
     // Each literal within the 100000-byte limit, both together beyond it plus 64 KiB.
-    let mut prelude = b"* 1 FETCH (UID 1 X {90000}\r\n".to_vec();
+    let mut prelude = b"* 1 FETCH (UID 1 BODY[TEXT] {90000}\r\n".to_vec();
     prelude.resize(prelude.len() + 90_000, b'x');
     prelude.extend_from_slice(b" BODY[] {90000}\r\n");
     refuses_nothing(prelude);
