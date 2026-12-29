@@ -37,8 +37,10 @@ impl ReadEmail for MimeEmail {
             return Err(UnreadableEmail);
         }
         if root.parts().any(|part| {
-            part.flags()
-                .intersects(PartFlags::UNTERMINATED | PartFlags::MISSING_DELIMITER)
+            !headers_are_well_formed(part.raw_headers())
+                || part
+                    .flags()
+                    .intersects(PartFlags::UNTERMINATED | PartFlags::MISSING_DELIMITER)
                 || (part
                     .content_type()
                     .is_some_and(|ty| ty.ctype().eq_ignore_ascii_case("multipart"))
@@ -98,6 +100,40 @@ impl ReadEmail for MimeEmail {
         }
         Ok(candidates)
     }
+}
+
+// The parser can skip malformed header lines and then store a truncated Document.
+fn headers_are_well_formed(headers: &[u8]) -> bool {
+    let mut field_seen = false;
+    for mut line in headers.split(|&byte| byte == b'\n') {
+        while let Some(rest) = line.strip_suffix(b"\r") {
+            line = rest;
+        }
+        if line.contains(&b'\r') {
+            return false;
+        }
+        if line.iter().all(|byte| matches!(byte, b' ' | b'\t')) {
+            continue;
+        }
+        if matches!(line.first(), Some(b' ' | b'\t')) {
+            if !field_seen {
+                return false;
+            }
+            continue;
+        }
+        let Some(colon) = line.iter().position(|&byte| byte == b':') else {
+            return false;
+        };
+        let mut name = &line[..colon];
+        while matches!(name.last(), Some(b' ' | b'\t')) {
+            name = &name[..name.len() - 1];
+        }
+        if name.is_empty() || !name.iter().all(|byte| (33..=126).contains(byte)) {
+            return false;
+        }
+        field_seen = true;
+    }
+    true
 }
 
 // Every opening line in a multipart's raw body must have started one child;

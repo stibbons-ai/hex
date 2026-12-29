@@ -678,6 +678,56 @@ fn root_headers_without_a_separator_are_unreadable() {
 }
 
 #[test]
+fn malformed_pdf_headers_are_unreadable() {
+    for raw in [
+        b"Content-Type: application/pdf\r\n%PDF-1.7\r\n\r\npayload".as_slice(),
+        b"Content-Type: application/pdf\r\n%PDF-1.7\r1 0 obj\r<</A:b>>\r\n\r\npayload",
+        b"Content-Type: application/pdf\r%PDF-1.7\r\n\r\npayload",
+        b"Content-Type: application/pdf\r\nContent-Transfer-Encoding: base64\r\nJVBERi0x\r\n\r\nLjc=",
+    ] {
+        assert_unreadable_without_storing(raw);
+    }
+}
+
+#[test]
+fn malformed_headers_anywhere_in_the_email_prevent_all_storage() {
+    for raw in [
+        b"Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+          --b\r\nContent-Type: application/pdf\r\n\r\n%PDF-valid\r\n\
+          --b\r\nContent-Type: application/pdf\r\n%PDF-1.7\r\n\r\npayload\r\n--b--\r\n".as_slice(),
+        b"Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+          --b\r\nContent-Type: application/pdf\r\n\r\n%PDF-valid\r\n\
+          --b\r\nContent-Type: text/plain\r\nNot a header\r\n\r\ntext\r\n--b--\r\n",
+        b"Content-Type: multipart/mixed; boundary=b\r\nNot a header\r\n\r\n\
+          --b\r\nContent-Type: application/pdf\r\n\r\n%PDF-valid\r\n--b--\r\n",
+        b" Subject: orphan continuation\r\nContent-Type: application/pdf\r\n\r\n%PDF-valid",
+        b"Bad Name: value\r\nContent-Type: application/pdf\r\n\r\n%PDF-valid",
+    ] {
+        assert_unreadable_without_storing(raw);
+    }
+}
+
+#[test]
+fn valid_header_forms_keep_exact_pdf_bytes() {
+    for raw in [
+        b"Content-Type:\r\n application/pdf\r\n\r\n%PDF-data".as_slice(),
+        b"Content-Type:\r\n\tapplication/pdf\r\n\r\n%PDF-data",
+        b"Subject: example\r\n folded without a colon\r\nContent-Type: application/pdf\r\n\r\n%PDF-data",
+        b"Content-Type : application/pdf\r\n\r\n%PDF-data",
+        b"Content-Type: application/pdf\n\n%PDF-data",
+        b"Content-Type: application/pdf\r\nX-Empty:\r\n\r\n%PDF-data",
+    ] {
+        assert_stored(raw, &[(0, b"%PDF-data")]);
+    }
+    assert_stored(
+        b"Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+          --b\r\n\r\ntext\r\n\
+          --b\r\nContent-Type: application/pdf\r\n\r\n%PDF-data\r\n--b--\r\n",
+        &[(2, b"%PDF-data")],
+    );
+}
+
+#[test]
 fn boundaryless_multipart_beside_a_document_is_unreadable() {
     assert_unreadable_without_storing(
         b"Content-Type: multipart/mixed; boundary=b\r\n\r\n\
