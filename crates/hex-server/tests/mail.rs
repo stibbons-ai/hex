@@ -2153,6 +2153,26 @@ fn select_uidvalidity_with_nondigits_before_a_valid_code_ends_the_session() {
     );
 }
 
+#[test]
+fn select_uidvalidity_with_quote_after_code_name_ends_the_session() {
+    reused_uid_after_select(
+        Some(format!(
+            "* OK [uidvalidity {VALIDITY}]\r\n* OK [UIDVALIDITY\" {RECREATED_VALIDITY}]\r\n"
+        )),
+        true,
+    );
+}
+
+#[test]
+fn select_uidvalidity_with_backslash_after_code_name_ends_the_session() {
+    reused_uid_after_select(
+        Some(format!(
+            "* OK [uidvalidity {VALIDITY}]\r\n* OK [UIDVALIDITY\\ {RECREATED_VALIDITY}]\r\n"
+        )),
+        true,
+    );
+}
+
 fn reused_uid_after_select(validity_reply: Option<String>, rejected: bool) {
     let old = email("old", 5);
     let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(7, vec![], old.clone())]);

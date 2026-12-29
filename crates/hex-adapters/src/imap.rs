@@ -359,22 +359,18 @@ fn quoted(text: &str) -> String {
 /// An untagged UIDVALIDITY code, distinguished from unrelated lines even when malformed.
 fn uid_validity(line: &[u8]) -> Option<Result<UidValidity, ()>> {
     const CODE: &[u8] = b"[UIDVALIDITY";
-    let blank = |b| matches!(b, b' ' | b'\t');
-    let line = line.strip_prefix(b"* ")?;
-    let (status, rest) = line.split_at(line.iter().position(|&b| blank(b))?);
-    if status.is_empty() {
-        return None;
-    }
-    let code = &rest[rest.iter().position(|&b| !blank(b))?..];
+    let line = line.strip_prefix(b"*")?;
+    let (status, code) = line.split_at(line.iter().position(|&b| b == b'[')?);
     let (name, value) = code.split_at_checked(CODE.len())?;
-    // RFC 3501 atom characters (excluding list wildcards and response specials).
-    let atom = |b: u8| b.is_ascii_graphic() && !b"(){%*]".contains(&b);
-    if !name.eq_ignore_ascii_case(CODE) || value.first().copied().is_some_and(atom) {
+    if !name.eq_ignore_ascii_case(CODE) {
         return None;
     }
-
-    if !status.eq_ignore_ascii_case(b"OK") || rest.len() != code.len() + 1 || rest[0] != b' ' {
-        return Some(Err(()));
+    if !status.eq_ignore_ascii_case(b" OK ") {
+        let mut words = status
+            .split(|&b| matches!(b, b' ' | b'\t'))
+            .filter(|word| !word.is_empty());
+        // More than one word puts the bracket in response text or data.
+        return words.nth(1).is_none().then_some(Err(()));
     }
     let parsed = (|| {
         let value = value.strip_prefix(b" ")?;
@@ -1567,8 +1563,13 @@ mod tests {
             (b"* NO [UIDVALIDITY 5]", Some(Err(()))),
             (b"* BYE [UIDVALIDITY 5]", Some(Err(()))),
             (b"* OTHER [UIDVALIDITY 5]", Some(Err(()))),
-            (b"* OK [UIDVALIDITYX 1]", None),
-            (b"* OK [UIDVALIDITY-OTHER 1]", None),
+            (b"* OK [UIDVALIDITYX 1]", Some(Err(()))),
+            (b"* OK [UIDVALIDITY-OTHER 1]", Some(Err(()))),
+            (b"* OK [UIDVALIDITY\" 5]", Some(Err(()))),
+            (b"* OK [UIDVALIDITY\\ 5]", Some(Err(()))),
+            (b"*  OK [UIDVALIDITY 5]", Some(Err(()))),
+            (b"* [UIDVALIDITY 5]", Some(Err(()))),
+            (b"* OK[UIDVALIDITY 5]", Some(Err(()))),
             (b"* OK [UIDNEXT 4]", None),
             (b"* OK see [UIDVALIDITY 5]", None),
             (b"* 1 EXISTS", None),
