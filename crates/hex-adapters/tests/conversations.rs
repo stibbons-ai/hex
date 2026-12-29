@@ -88,6 +88,26 @@ fn reopening_keeps_first_text_root_and_processing_order() {
             & 0o777,
         0o600
     );
+
+    drop(store);
+    let db = Connection::open_with_flags(
+        dir.path().join(FILE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let coordinates: (String, String, String, String) = db
+        .query_row(
+            "SELECT c.adapter, c.workspace, c.channel, c.root
+             FROM messages m JOIN conversations c ON c.id = m.conversation
+             WHERE m.id = ?1",
+            [root.id().to_bytes()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        coordinates,
+        ("slack".into(), "T1".into(), "D1".into(), "2.1".into())
+    );
 }
 
 #[test]

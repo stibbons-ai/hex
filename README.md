@@ -277,7 +277,7 @@ extension; without `MOVE` nothing is moved and the service keeps reporting why.
   no mail is accepted, though none is lost. Move part of INBOX into another folder on the
   server, and back in smaller batches once hex has accepted the rest.
 - Diagnostics name deliveries by UIDVALIDITY and UID, never mail content, server text or the
-  password. Only one service may use a state directory at a time.
+  password. Only one service can hold each store file at a time.
 - Trust: the password file is checked as opened (a regular file of yours, mode 600, not a
   symlink). `state` must be yours with mode 700, and every directory above it yours or root's
   and writable by no one else, unless sticky like `/tmp`, so no other account can redirect

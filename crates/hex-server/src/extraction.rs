@@ -151,6 +151,7 @@ mod tests {
     use std::cell::Cell;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+    use std::process::{Child, Command, Stdio};
     use std::sync::mpsc::{channel, sync_channel};
     use std::thread;
 
@@ -393,42 +394,95 @@ mod tests {
 
     #[test]
     fn timed_retry_reopens_an_unavailable_document_store_without_a_wake() {
+        const CHILD_STATE: &str = "HEX_TEST_DOCUMENT_RETRY_STATE";
+        const CHILD_INTAKE: &str = "HEX_TEST_DOCUMENT_RETRY_INTAKE";
+        if let Some(state) = std::env::var_os(CHILD_STATE) {
+            let intake = std::env::var(CHILD_INTAKE).unwrap().parse().unwrap();
+            let attempt = RunId::generate();
+            let stop = Stop::new();
+            let (_wake, woken) = sync_channel(1);
+            let work = Work {
+                last: || Ok(1),
+                scan: |after| Ok((after == 0).then_some((1, Ok(intake)))),
+                load: |_| Ok(Some((attempt, PDF.to_vec()))),
+                finish: |id, run| {
+                    assert_eq!((id, run), (intake, attempt));
+                    stop.trigger();
+                },
+            };
+            run(
+                state.as_ref(),
+                &work,
+                woken,
+                &stop,
+                Duration::from_millis(5),
+            );
+            assert!(
+                stop.is_stopped(),
+                "worker exited without recording extraction"
+            );
+            return;
+        }
+
+        // A broken retry can leave the child blocked even when the parent panics.
+        struct Running(Child);
+        impl Drop for Running {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
         let dir = state();
         let unavailable = dir.path().join(hex_adapters::documents::FILE);
         fs::create_dir(&unavailable).unwrap();
-        let retry = Duration::from_millis(5);
-        let (started, running) = channel();
         let intake = IntakeId::generate();
-        let attempt = RunId::generate();
-        let (wake, woken) = sync_channel(1);
-        let (done, completed) = channel();
-        let result = thread::scope(|scope| {
-            let path = dir.path();
-            scope.spawn(move || {
-                let pending = Cell::new(true);
-                let work = Work {
-                    last: || Ok(i64::from(pending.get())),
-                    scan: |after| Ok((pending.get() && after == 0).then_some((1, Ok(intake)))),
-                    load: |_| Ok(Some((attempt, PDF.to_vec()))),
-                    finish: |id, run| {
-                        pending.set(false);
-                        done.send((id, run)).unwrap();
-                    },
-                };
-                started.send(()).unwrap();
-                run(path, &work, woken, &Stop::new(), retry);
-            });
-            running.recv_timeout(BOUND).unwrap();
-            assert_eq!(
-                completed.recv_timeout(retry * 10),
-                Err(RecvTimeoutError::Timeout)
+        let stderr = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        let mut child = Running(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "extraction::tests::timed_retry_reopens_an_unavailable_document_store_without_a_wake",
+                    "--nocapture",
+                ])
+                .env(CHILD_STATE, dir.path())
+                .env(CHILD_INTAKE, intake.to_string())
+                .stdout(Stdio::null())
+                .stderr(stderr.reopen().unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + BOUND;
+        loop {
+            let log = fs::read_to_string(stderr.path()).unwrap();
+            if log.contains("hex-server: cannot open Document store; extraction stays pending:") {
+                break;
+            }
+            assert!(child.0.try_wait().unwrap().is_none(), "child exited: {log}");
+            assert!(
+                Instant::now() < deadline,
+                "no failed Document store open: {log}"
             );
-            fs::remove_dir(unavailable).unwrap();
-            let result = completed.recv_timeout(BOUND);
-            drop(wake);
-            result
-        });
-        assert_eq!(result.unwrap(), (intake, attempt));
+            thread::sleep(Duration::from_millis(5));
+        }
+        fs::remove_dir(unavailable).unwrap();
+        let deadline = Instant::now() + BOUND;
+        let status = loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "worker did not finish without a wake"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(
+            status.success(),
+            "worker exited with {status}: {}",
+            fs::read_to_string(stderr.path()).unwrap()
+        );
+
         let store = SqliteDocumentStore::open(dir.path()).unwrap();
         let id = DocumentId::derive(intake, PartPosition::new(0));
         assert_eq!(
