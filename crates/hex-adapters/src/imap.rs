@@ -594,6 +594,7 @@ impl Conn<'_> {
         let has_literals = carries_literals(&line);
         let mut literals = Vec::new();
         let mut held = RECORD + line.len() as u64;
+        let mut segment_start = 0;
         loop {
             if held > room {
                 self.broken = true;
@@ -602,7 +603,7 @@ impl Conn<'_> {
             if !has_literals {
                 break;
             }
-            let Ok(size) = literal_size(&line) else {
+            let Ok(size) = literal_size(&line[segment_start..]) else {
                 self.broken = true;
                 return Err(connection(during, ConnectionCause::Protocol));
             };
@@ -635,6 +636,7 @@ impl Conn<'_> {
             literals.last_mut().expect("pushed").1 = literal;
             let more = self.line(during)?;
             held += more.len() as u64;
+            segment_start = line.len();
             line.extend_from_slice(&more);
         }
         self.in_literal = false;
@@ -1537,6 +1539,33 @@ mod tests {
                 literal.capacity()
             );
         }
+    }
+
+    #[test]
+    fn a_fetch_response_keeps_both_literals_in_order() {
+        let (port, _) = peer(|tag, command| match command {
+            "UID SEARCH ALL" => format!(
+                "* 1 FETCH (UID 1 X {{1}}\r\na BODY[] {{2}}\r\nbc)\r\n* SEARCH\r\n{tag} OK\r\n"
+            ),
+            _ => session(tag, command),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(port, dir.path());
+        let stop = Stop::new();
+        let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+        let mut session = mailbox.open().unwrap();
+        let reply = session
+            .command("list INBOX", "UID SEARCH ALL", MAX_LITERAL, None)
+            .unwrap();
+        let [line] = reply.fetched.as_slice() else {
+            panic!("expected one FETCH response");
+        };
+        let [(_, first), (_, second)] = line.literals.as_slice() else {
+            panic!("expected two literals");
+        };
+        assert_eq!(first, b"a");
+        assert_eq!(second, b"bc");
+        assert_eq!(line.body(Uid::new(1).unwrap()), Some(1));
     }
 
     #[test]
