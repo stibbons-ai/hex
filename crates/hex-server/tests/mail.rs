@@ -2291,6 +2291,17 @@ fn select_status_text_ending_like_a_literal_hides_no_new_uidvalidity() {
 }
 
 #[test]
+fn select_data_ending_in_a_literal_hides_no_new_uidvalidity() {
+    reused_uid_after_select(
+        Some(format!(
+            "* OK [UIDVALIDITY {VALIDITY}] valid\r\n* LIST () \"/\" {{1}}\r\nx\r\n\
+             * OK [UIDVALIDITY {RECREATED_VALIDITY}] recreated\r\n"
+        )),
+        true,
+    );
+}
+
+#[test]
 fn select_uidvalidity_text_ending_like_a_literal_hides_no_new_uidvalidity() {
     reused_uid_after_select(
         Some(format!(

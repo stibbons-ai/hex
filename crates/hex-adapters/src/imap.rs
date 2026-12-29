@@ -1569,6 +1569,31 @@ mod tests {
     }
 
     #[test]
+    fn a_final_fetch_literal_leaves_the_next_response_intact() {
+        let (port, _) = peer(|tag, command| match command {
+            "UID SEARCH ALL" => {
+                format!("* 1 FETCH (UID 1 X {{1}}\r\na\r\n* SEARCH 1\r\n{tag} OK\r\n")
+            }
+            _ => session(tag, command),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(port, dir.path());
+        let stop = Stop::new();
+        let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+        let mut session = mailbox.open().unwrap();
+        let reply = session
+            .command("list INBOX", "UID SEARCH ALL", MAX_LITERAL, None)
+            .unwrap();
+        let [line] = reply.fetched.as_slice() else {
+            panic!("expected one FETCH response");
+        };
+        assert_eq!(line.literals.len(), 1);
+        assert_eq!(line.literals[0].1, b"a");
+        assert_eq!(reply.untagged, [b"* SEARCH 1"]);
+        reply.ok("list INBOX").unwrap();
+    }
+
+    #[test]
     fn a_due_idle_renewal_ends_the_idle_and_rescans_in_the_same_session() {
         let (port, received) = peer(|tag, command| match command {
             // A complete literal read before the IDLE must not count as one cut short.
