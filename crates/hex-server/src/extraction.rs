@@ -156,8 +156,12 @@ mod tests {
     use std::sync::mpsc::{channel, sync_channel};
     use std::thread;
 
+    use hex_adapters::intake::SqliteIntakeStore;
     use hex_application::{DocumentStore, PendingIntakeRow};
-    use hex_domain::{IntakeFailure, IntakeId, PartPosition, RunId};
+    use hex_domain::{
+        Category, EventId, IntakeFailure, IntakeId, IntakeState, OccurredAt, PartPosition, RunId,
+        Uid, UidValidity,
+    };
 
     use super::*;
 
@@ -209,6 +213,65 @@ mod tests {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         dir
+    }
+
+    fn assert_acceptance_does_not_wait_for_extraction(wake: SyncSender<()>) {
+        let dir = state();
+        let store = SqliteIntakeStore::open(dir.path()).unwrap();
+        let source = MailSource::new("hex", "example.test", 993);
+        let accepted = IntakeAccepted {
+            id: EventId::generate(),
+            intake: IntakeId::generate(),
+            run: RunId::generate(),
+            delivery: MailDelivery {
+                validity: UidValidity::new(1).unwrap(),
+                uid: Uid::new(1).unwrap(),
+            },
+            category: Category::Er,
+            at: OccurredAt::from_unix_millis(1),
+        };
+        let (returned, result) = channel();
+        let thread_source = source.clone();
+        thread::spawn(move || {
+            let result = WakeOnAcceptance {
+                store: &store,
+                wake,
+            }
+            .accept(&thread_source, &accepted, PDF);
+            drop(store);
+            let _ = returned.send(result);
+        });
+        assert_eq!(
+            result.recv_timeout(BOUND).unwrap().unwrap(),
+            Recorded::Accepted {
+                intake: accepted.intake,
+                run: accepted.run,
+                category: accepted.category,
+            }
+        );
+        let store = SqliteIntakeStore::open(dir.path()).unwrap();
+        let rows = store.intakes(&source).unwrap();
+        let [row] = rows.as_slice() else {
+            panic!("expected exactly one accepted Intake");
+        };
+        assert_eq!(row.id, accepted.intake);
+        assert_eq!(row.state, IntakeState::Pending);
+        assert_eq!(row.raw, PDF);
+    }
+
+    #[test]
+    fn acceptance_commits_when_extraction_wake_queue_is_full() {
+        let (wake, woken) = sync_channel(1);
+        wake.try_send(()).unwrap();
+        assert_acceptance_does_not_wait_for_extraction(wake);
+        drop(woken);
+    }
+
+    #[test]
+    fn acceptance_commits_when_extraction_wake_queue_is_disconnected() {
+        let (wake, woken) = sync_channel(1);
+        drop(woken);
+        assert_acceptance_does_not_wait_for_extraction(wake);
     }
 
     #[test]
