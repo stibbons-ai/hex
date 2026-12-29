@@ -159,10 +159,14 @@ impl DocumentStore for SqliteDocumentStore {
             .connection
             .unchecked_transaction()
             .map_err(storage(during))?;
+        // STRICT can coerce malformed values while rewriting a row.
         let purged = tx
             .execute(
                 "UPDATE documents SET bytes = NULL
-                 WHERE stored_at BETWEEN 0 AND ?1 AND bytes IS NOT NULL",
+                 WHERE stored_at BETWEEN 0 AND ?1
+                   AND typeof(stored_at) = 'integer'
+                   AND typeof(name) IN ('null', 'text')
+                   AND typeof(bytes) = 'blob'",
                 [millis(cutoff)?],
             )
             .map_err(storage(during))?;
