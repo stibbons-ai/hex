@@ -3,7 +3,10 @@
 use std::borrow::Cow;
 use std::path::Path;
 
-use hex_application::{Document, DocumentStore, DocumentStoreError, LedgerError, StoredDocument};
+use hex_application::{
+    Document, DocumentExpired, DocumentReadError, DocumentStore, DocumentStoreError, LedgerError,
+    StoredDocument,
+};
 use hex_domain::{DocumentId, DocumentType, OccurredAt};
 use rusqlite::{Connection, types::ValueRef};
 
@@ -12,7 +15,7 @@ use crate::ledger::{millis, open_exclusive, storage, text};
 use crate::private_state::private_file;
 
 pub const FILE: &str = "documents.sqlite";
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const SCHEMA: &str = "
 CREATE TABLE documents (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
@@ -25,6 +28,11 @@ CREATE TABLE documents (
 PRAGMA user_version = 1;
 ";
 
+const UPGRADE_V1: &str = "
+ALTER TABLE documents ALTER COLUMN bytes DROP NOT NULL;
+PRAGMA user_version = 2;
+";
+
 pub struct SqliteDocumentStore {
     connection: Connection,
 }
@@ -33,16 +41,19 @@ impl SqliteDocumentStore {
     /// Opens or creates the store with an exclusive lock in the private state directory.
     pub fn open(dir: &Path) -> Result<Self, LedgerError> {
         let path = private_file(dir, FILE, euid())?;
-        Ok(Self {
-            connection: open_exclusive(&path, SCHEMA, SCHEMA_VERSION, None)?,
-        })
+        let connection = open_exclusive(&path, SCHEMA, SCHEMA_VERSION, Some(UPGRADE_V1))?;
+        // Exclusive locking otherwise keeps the rollback journal, including old bytes.
+        connection
+            .execute_batch("PRAGMA journal_mode = TRUNCATE; PRAGMA secure_delete = ON;")
+            .map_err(storage("configure the Document store"))?;
+        Ok(Self { connection })
     }
 
     fn read<T>(
         &self,
         document_id: DocumentId,
         during: &'static str,
-        project: impl FnOnce(Document<'_>, OccurredAt) -> T,
+        project: impl FnOnce(DocumentType, Option<&str>, Option<&[u8]>, OccurredAt) -> T,
     ) -> Result<Option<T>, LedgerError> {
         let mut statement = self
             .connection
@@ -59,22 +70,22 @@ impl SqliteDocumentStore {
             .ok_or(LedgerError::Corrupt("Document type"))?;
         let name = match column(1)? {
             ValueRef::Null => None,
-            value => Some(Cow::Borrowed(text(value, "Document name")?)),
+            value => Some(text(value, "Document name")?),
         };
-        let bytes = column(2)?
-            .as_blob()
-            .map_err(|_| LedgerError::Corrupt("Document bytes"))?;
+        let bytes = match column(2)? {
+            ValueRef::Null => None,
+            ValueRef::Blob(bytes) => Some(bytes),
+            _ => return Err(LedgerError::Corrupt("Document bytes")),
+        };
         let at = column(3)?
             .as_i64()
             .ok()
             .and_then(|n| u64::try_from(n).ok())
             .ok_or(LedgerError::Corrupt("Document storage time"))?;
         Ok(Some(project(
-            Document {
-                kind,
-                name,
-                bytes: Cow::Borrowed(bytes),
-            },
+            kind,
+            name,
+            bytes,
             OccurredAt::from_unix_millis(at),
         )))
     }
@@ -93,23 +104,51 @@ impl DocumentStore for SqliteDocumentStore {
              ON CONFLICT(id) DO NOTHING",
             (id.to_bytes(), document.kind.as_mime(), document.name.as_deref(), document.bytes.as_ref(), millis(at)?),
         ).map_err(storage(during))?;
-        if inserted == 1 || self.read(id, during, |stored, _| stored == *document)? == Some(true) {
+        if inserted == 1
+            || self.read(id, during, |kind, name, bytes, _| {
+                kind == document.kind
+                    && name == document.name.as_deref()
+                    && bytes.is_none_or(|bytes| bytes == document.bytes.as_ref())
+            })? == Some(true)
+        {
             Ok(())
         } else {
             Err(DocumentStoreError::Conflict)
         }
     }
 
-    fn get(&self, id: DocumentId) -> Result<Option<StoredDocument>, LedgerError> {
-        self.read(id, "read the Document", |document, stored_at| {
-            StoredDocument {
+    fn get(&self, id: DocumentId) -> Result<Option<StoredDocument>, DocumentReadError> {
+        self.read(id, "read the Document", |kind, name, bytes, stored_at| {
+            let bytes = bytes.ok_or(DocumentReadError::Expired(DocumentExpired {
+                document: id,
+                stored_at,
+            }))?;
+            Ok(StoredDocument {
                 document: Document {
-                    kind: document.kind,
-                    name: document.name.map(|name| Cow::Owned(name.into_owned())),
-                    bytes: Cow::Owned(document.bytes.into_owned()),
+                    kind,
+                    name: name.map(|name| Cow::Owned(name.to_owned())),
+                    bytes: Cow::Owned(bytes.to_vec()),
                 },
                 stored_at,
-            }
+            })
         })
+        .map_err(DocumentReadError::Storage)?
+        .transpose()
+    }
+
+    fn purge_through(&self, cutoff: OccurredAt) -> Result<usize, LedgerError> {
+        let purged = self
+            .connection
+            .execute(
+                "UPDATE documents SET bytes = NULL WHERE stored_at <= ?1 AND bytes IS NOT NULL",
+                [millis(cutoff)?],
+            )
+            .map_err(storage("expire Document bytes"))?;
+
+        // SQLite returns a row per reclaimed page; execute_batch steps only once.
+        self.connection
+            .pragma_query(None, "incremental_vacuum", |_| Ok(()))
+            .map_err(storage("reclaim expired Document space"))?;
+        Ok(purged)
     }
 }

@@ -5,17 +5,18 @@ use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
 
-use hex_adapters::clock::SystemClock;
 use hex_adapters::diagnose;
 use hex_adapters::documents::SqliteDocumentStore;
 use hex_adapters::imap::Stop;
 use hex_adapters::mime::MimeEmail;
 use hex_application::{
-    ExtractDocuments, Extraction, IntakeStore, IntakeWork, LedgerError, Recorded,
+    Clock, ExpireDocuments, ExtractDocuments, Extraction, IntakeStore, IntakeWork, LedgerError,
+    Recorded,
 };
 use hex_domain::{AcceptanceFailed, DocumentId, IntakeAccepted, MailDelivery, MailSource};
 
 pub(crate) const RETRY: Duration = Duration::from_secs(5 * 60);
+const UTC_DAY_MILLIS: u64 = 86_400_000;
 
 pub(crate) fn run(
     state: &Path,
@@ -23,9 +24,12 @@ pub(crate) fn run(
     woken: Receiver<()>,
     stop: &Stop,
     retry: Duration,
+    clock: &dyn Clock,
+    retention: Duration,
 ) {
     let reader = MimeEmail::default();
     let mut documents = None;
+    let mut last_cleanup_day = None;
     while !stop.is_stopped() {
         let started = Instant::now();
         if documents.is_none() {
@@ -39,6 +43,22 @@ pub(crate) fn run(
         if let Some(store) = &documents
             && !stop.is_stopped()
         {
+            if last_cleanup_day != Some(clock.now().unix_millis() / UTC_DAY_MILLIS) {
+                match ExpireDocuments::new(store, clock, retention).expire() {
+                    Ok((at, purged)) => {
+                        last_cleanup_day = Some(at.unix_millis() / UTC_DAY_MILLIS);
+                        if purged > 0 {
+                            diagnose!("hex-server: expired {purged} Document(s)");
+                        }
+                    }
+                    Err(error) => {
+                        diagnose!("hex-server: cannot clean up expired Documents: {error}")
+                    }
+                }
+            }
+            if stop.is_stopped() {
+                return;
+            }
             let last = match intakes.last_pending() {
                 Ok(last) => last,
                 Err(error) => {
@@ -46,7 +66,7 @@ pub(crate) fn run(
                     0
                 }
             };
-            let extract = ExtractDocuments::new(intakes, &reader, store, &SystemClock);
+            let extract = ExtractDocuments::new(intakes, &reader, store, clock);
             let mut after = 0;
             while after < last && !stop.is_stopped() {
                 let (position, row) = match intakes.next_pending(after) {
@@ -155,6 +175,7 @@ mod tests {
     use std::sync::mpsc::{channel, sync_channel};
     use std::thread;
 
+    use hex_adapters::clock::SystemClock;
     use hex_adapters::intake::SqliteIntakeStore;
     use hex_application::{DocumentStore, PendingIntakeRow};
     use hex_domain::{
@@ -166,6 +187,7 @@ mod tests {
 
     const BOUND: Duration = Duration::from_secs(2);
     const PDF: &[u8] = b"Content-Type: application/pdf\r\n\r\n%PDF-test";
+    const RETENTION: Duration = Duration::from_secs(90 * 86_400);
 
     struct Work<H, P, L, R> {
         last: H,
@@ -312,7 +334,15 @@ mod tests {
                     },
                     finish: |id, run| done.send((id, run, failures.get())).unwrap(),
                 };
-                run(path, &work, woken, &Stop::new(), Duration::from_millis(5));
+                run(
+                    path,
+                    &work,
+                    woken,
+                    &Stop::new(),
+                    Duration::from_millis(5),
+                    &SystemClock,
+                    RETENTION,
+                );
             });
             let result = completed.recv_timeout(BOUND);
             drop(wake);
@@ -357,7 +387,15 @@ mod tests {
                 }
             },
         };
-        run(dir.path(), &work, woken, &stop, BOUND);
+        run(
+            dir.path(),
+            &work,
+            woken,
+            &stop,
+            BOUND,
+            &SystemClock,
+            RETENTION,
+        );
         let [bad, first, second, third] = ids;
         assert_eq!(attempts.into_inner(), [bad, first, bad, second, bad, third]);
     }
@@ -387,7 +425,15 @@ mod tests {
             },
             finish: |_, _| unreachable!(),
         };
-        run(dir.path(), &work, woken, &stop, retry);
+        run(
+            dir.path(),
+            &work,
+            woken,
+            &stop,
+            retry,
+            &SystemClock,
+            RETENTION,
+        );
         let gap = gap.get().unwrap();
         assert!(gap < retry.mul_f32(0.75), "second attempt waited {gap:?}");
     }
@@ -416,6 +462,8 @@ mod tests {
                 woken,
                 &stop,
                 Duration::from_millis(5),
+                &SystemClock,
+                RETENTION,
             );
             assert!(
                 stop.is_stopped(),
@@ -491,6 +539,129 @@ mod tests {
         );
     }
 
+    struct MovingClock(Cell<u64>);
+    impl hex_application::Clock for MovingClock {
+        fn now(&self) -> OccurredAt {
+            OccurredAt::from_unix_millis(self.0.get())
+        }
+    }
+
+    #[test]
+    fn cleanup_runs_on_a_later_utc_day_without_reopening_the_store() {
+        let dir = state();
+        let stop = Stop::new();
+        let day = Duration::from_secs(86_400);
+        let clock = MovingClock(Cell::new(172_800_000));
+        let id = DocumentId::derive(IntakeId::generate(), PartPosition::new(0));
+        let at = OccurredAt::from_unix_millis(86_400_001);
+        let store = SqliteDocumentStore::open(dir.path()).unwrap();
+        store
+            .put(
+                id,
+                &hex_application::Document {
+                    kind: hex_domain::DocumentType::Pdf,
+                    name: None,
+                    bytes: PDF.into(),
+                },
+                at,
+            )
+            .unwrap();
+        drop(store);
+
+        let (wake, woken) = sync_channel(1);
+        let work = Work {
+            last: || {
+                if clock.0.replace(259_200_000) == 172_800_000 {
+                    wake.try_send(()).unwrap();
+                } else {
+                    stop.trigger();
+                }
+                Err(LedgerError::InUse)
+            },
+            scan: |_| unreachable!(),
+            load: |_| unreachable!(),
+            finish: |_, _| unreachable!(),
+        };
+        run(dir.path(), &work, woken, &stop, BOUND, &clock, day);
+
+        let store = SqliteDocumentStore::open(dir.path()).unwrap();
+        assert!(matches!(store.get(id),
+            Err(hex_application::DocumentReadError::Expired(e)) if e.document == id && e.stored_at == at));
+    }
+
+    #[test]
+    fn failed_cleanup_does_not_stop_extraction_and_retries_the_same_day() {
+        let dir = state();
+        let stop = Stop::new();
+        let clock = MovingClock(Cell::new(172_800_000));
+        let pending = IntakeId::generate();
+        let attempt = RunId::generate();
+        let fresh = DocumentId::derive(pending, PartPosition::new(0));
+        let expired = DocumentId::derive(IntakeId::generate(), PartPosition::new(0));
+        let at = OccurredAt::from_unix_millis(12);
+        let store = SqliteDocumentStore::open(dir.path()).unwrap();
+        store
+            .put(
+                expired,
+                &hex_application::Document {
+                    kind: hex_domain::DocumentType::Pdf,
+                    name: None,
+                    bytes: PDF.into(),
+                },
+                at,
+            )
+            .unwrap();
+        drop(store);
+        // Reject cleanup until extraction has written a second Document.
+        let db =
+            rusqlite::Connection::open(dir.path().join(hex_adapters::documents::FILE)).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER refuse_cleanup BEFORE UPDATE OF bytes ON documents
+             WHEN (SELECT count(*) FROM documents) = 1
+             BEGIN SELECT RAISE(ABORT, 'private fixture'); END;",
+        )
+        .unwrap();
+        drop(db);
+
+        let (wake, woken) = sync_channel(1);
+        let extracted = Cell::new(false);
+        let work = Work {
+            last: || {
+                if extracted.get() {
+                    stop.trigger();
+                    Ok(0)
+                } else {
+                    Ok(1)
+                }
+            },
+            scan: |after| Ok((after == 0).then_some((1, Ok(pending)))),
+            load: |_| Ok(Some((attempt, PDF.to_vec()))),
+            finish: |id, run| {
+                assert_eq!((id, run), (pending, attempt));
+                extracted.set(true);
+                wake.try_send(()).unwrap();
+            },
+        };
+        run(
+            dir.path(),
+            &work,
+            woken,
+            &stop,
+            BOUND,
+            &clock,
+            Duration::from_secs(86_400),
+        );
+
+        let store = SqliteDocumentStore::open(dir.path()).unwrap();
+        assert!(
+            matches!(store.get(expired), Err(hex_application::DocumentReadError::Expired(e)) if e.stored_at == at)
+        );
+        assert_eq!(
+            store.get(fresh).unwrap().unwrap().document.bytes,
+            b"%PDF-test".as_slice()
+        );
+    }
+
     #[test]
     fn stop_during_a_scan_step_starts_no_extraction_or_further_step() {
         let dir = state();
@@ -508,7 +679,15 @@ mod tests {
             finish: |_, _| unreachable!(),
         };
         let (_wake, woken) = sync_channel(1);
-        run(dir.path(), &work, woken, &stop, BOUND);
+        run(
+            dir.path(),
+            &work,
+            woken,
+            &stop,
+            BOUND,
+            &SystemClock,
+            RETENTION,
+        );
         assert!(stepped.get());
     }
 
@@ -537,7 +716,15 @@ mod tests {
                     },
                     finish: |id, run| recorded.set(Some((id, run))),
                 };
-                run(path, &work, woken, &stop, Duration::from_millis(5));
+                run(
+                    path,
+                    &work,
+                    woken,
+                    &stop,
+                    Duration::from_millis(5),
+                    &SystemClock,
+                    RETENTION,
+                );
                 done.send(recorded.get()).unwrap();
             });
             let result = completed.recv_timeout(BOUND);

@@ -112,6 +112,16 @@ pub(crate) fn open_exclusive(
             )
         })
         .map_err(storage("configure the state file"))?;
+    // Auto-vacuum must be enabled before creating any tables.
+    if connection
+        .pragma_query_one::<i64>(None, "page_count")
+        .map_err(storage("read the state file size"))?
+        == 0
+    {
+        connection
+            .execute_batch("PRAGMA auto_vacuum = INCREMENTAL")
+            .map_err(storage("configure the state file"))?;
+    }
     // A write transaction takes the exclusive lock, which then stays held.
     let tx = connection
         .transaction_with_behavior(TransactionBehavior::Exclusive)

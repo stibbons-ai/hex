@@ -12,8 +12,9 @@ pub use assistant::{
     ConversationStore, FAILURE_REPLY, LanguageModel, ModelError, Role,
 };
 pub use extraction::{
-    CandidatePart, Document, DocumentStore, DocumentStoreError, ExtractDocuments, ExtractError,
-    Extraction, IntakeWork, PendingIntakeRow, ReadEmail, StoredDocument, UnreadableEmail,
+    CandidatePart, Document, DocumentExpired, DocumentReadError, DocumentStore, DocumentStoreError,
+    ExpireDocuments, ExtractDocuments, ExtractError, Extraction, IntakeWork, PendingIntakeRow,
+    ReadEmail, StoredDocument, UnreadableEmail,
 };
 pub use hex_domain::ServiceStatus;
 pub use mail::{

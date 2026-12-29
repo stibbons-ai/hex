@@ -17,12 +17,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
+use hex_adapters::clock::SystemClock;
 use hex_adapters::documents::{self, SqliteDocumentStore};
 use hex_adapters::intake::SqliteIntakeStore;
-use hex_application::{Document, DocumentStore, IntakeWork};
+use hex_application::{Clock, Document, DocumentReadError, DocumentStore, IntakeStore, IntakeWork};
 use hex_domain::{
-    Category, DocumentId, DocumentType, IntakeFailure, IntakeState, MailSource, OccurredAt,
-    PartPosition, Refusal,
+    Category, DocumentId, DocumentType, EventId, IntakeAccepted, IntakeFailure, IntakeId,
+    IntakeState, MailDelivery, MailSource, OccurredAt, PartPosition, Refusal, RunId, Uid,
+    UidValidity,
 };
 use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::pem::PemObject;
@@ -1029,7 +1031,7 @@ fn extraction_survives_restart_without_blocking_mail_and_wakes_on_new_acceptance
 
     // Reproduce a crash after a Document was written but before the Intake was recorded.
     let id = DocumentId::derive(before[2].id, PartPosition::new(3));
-    let first_storage = OccurredAt::from_unix_millis(1);
+    let first_storage = SystemClock.now();
     let store = SqliteDocumentStore::open(&state_dir).unwrap();
     store
         .put(
@@ -1114,6 +1116,120 @@ fn extraction_survives_restart_without_blocking_mail_and_wakes_on_new_acceptance
     let state = peer.state();
     assert_eq!(state.folder(ACCEPTED)[2].flags, ["\\Seen"]);
     assert!(state.folder(FAILED).is_empty());
+    assert!(state.violations.is_empty(), "{:?}", state.violations);
+}
+
+#[test]
+fn startup_expires_queued_and_failed_documents_without_refetching_mail() {
+    const NAME: &str = "private-retention-name.pdf";
+    const PDF: &[u8] = b"%PDF-1.7 private-retention-content";
+    let raw = [
+        b"Content-Type: application/pdf\r\nContent-Disposition: attachment; filename=".as_slice(),
+        NAME.as_bytes(),
+        b"\r\n\r\n",
+        PDF,
+    ]
+    .concat();
+    let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(1, vec![], raw.clone())]);
+    let home = Home::new(&peer, "");
+    let config = home.path("hex.toml");
+    let settings = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("document_retention_days = 3\n{settings}")).unwrap();
+    let (intakes, source) = home.store(&peer);
+    let state_dir = home.path("state");
+    let documents = SqliteDocumentStore::open(&state_dir).unwrap();
+    let now = SystemClock.now();
+    let old = OccurredAt::from_unix_millis(now.unix_millis() - 4 * 86_400_000);
+    let young = OccurredAt::from_unix_millis(now.unix_millis() - 2 * 86_400_000);
+    let document = Document {
+        kind: DocumentType::Pdf,
+        name: Some(NAME.into()),
+        bytes: PDF.into(),
+    };
+    let [(queued, queued_doc), (failed, failed_doc), (_, young_doc)] =
+        [(1, old), (2, old), (3, young)].map(|(uid, at)| {
+            let intake = IntakeId::generate();
+            let run = RunId::generate();
+            let accepted = IntakeAccepted {
+                id: EventId::generate(),
+                intake,
+                run,
+                delivery: MailDelivery {
+                    validity: UidValidity::new(VALIDITY).unwrap(),
+                    uid: Uid::new(uid).unwrap(),
+                },
+                category: Category::Er,
+                at,
+            };
+            intakes.accept(&source, &accepted, &raw).unwrap();
+            match uid {
+                2 => intakes
+                    .record_failed(intake, run, IntakeFailure::UnreadableEmail)
+                    .unwrap(),
+                3 => intakes.record_extracted(intake, run).unwrap(),
+                _ => {}
+            }
+            let id = DocumentId::derive(intake, PartPosition::new(0));
+            documents.put(id, &document, at).unwrap();
+            (intake, id)
+        });
+    drop(documents);
+    drop(intakes);
+
+    let log_path = home.path("expiry.log");
+    let server = Running(Some(
+        home.command()
+            .stderr(fs::File::create(&log_path).unwrap())
+            .spawn()
+            .unwrap(),
+    ));
+    let extracted = format!("Intake {queued} extracted 1 Document(s): {queued_doc}");
+    wait_for_log(&log_path, |log| log.contains(&extracted));
+    peer.wait_for("queued Intake moved without refetch", |s| {
+        s.folder(ACCEPTED).len() == 1
+    });
+    server.stop();
+    let log = fs::read_to_string(log_path).unwrap();
+    eprint!("{log}");
+    assert_eq!(log.matches("expired 2 Document(s)").count(), 1, "{log}");
+    let real_state = fs::canonicalize(&state_dir).unwrap();
+    for private in [
+        NAME,
+        "private-retention-content",
+        PASSWORD,
+        state_dir.to_str().unwrap(),
+        real_state.to_str().unwrap(),
+    ] {
+        assert!(!log.contains(private), "expiry leaked private data: {log}");
+    }
+    let documents = SqliteDocumentStore::open(&state_dir).unwrap();
+    for id in [queued_doc, failed_doc] {
+        assert!(
+            matches!(documents.get(id), Err(DocumentReadError::Expired(e)) if e.document == id && e.stored_at == old)
+        );
+    }
+    let stored = documents.get(young_doc).unwrap().unwrap();
+    assert!(stored.document == document);
+    assert_eq!(stored.stored_at, young);
+    let (intakes, source) = home.store(&peer);
+    let rows = intakes.intakes(&source).unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row.id == queued && row.state == IntakeState::Extracted && row.raw == raw)
+    );
+    assert!(
+        rows.iter().any(|row| row.id == failed
+            && row.state == IntakeState::Failed(IntakeFailure::UnreadableEmail))
+    );
+    let state = peer.state();
+    assert!(
+        state
+            .commands
+            .iter()
+            .all(|command| !command.contains("BODY")),
+        "{:?}",
+        state.commands
+    );
     assert!(state.violations.is_empty(), "{:?}", state.violations);
 }
 

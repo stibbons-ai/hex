@@ -1,9 +1,11 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::time::Duration;
 
 use hex_application::{
-    CandidatePart, Clock, Document, DocumentStore, DocumentStoreError, ExtractDocuments,
-    ExtractError, Extraction, IntakeWork, LedgerError, ReadEmail, StoredDocument, UnreadableEmail,
+    CandidatePart, Clock, Document, DocumentReadError, DocumentStore, DocumentStoreError,
+    ExtractDocuments, ExtractError, Extraction, IntakeWork, LedgerError, ReadEmail, StoredDocument,
+    UnreadableEmail,
 };
 use hex_domain::{
     DocumentId, DocumentType, IntakeFailure, IntakeId, IntakeState, OccurredAt, PartPosition, RunId,
@@ -99,6 +101,7 @@ impl ReadEmail for Reader {
 struct Store {
     documents: RefCell<HashMap<DocumentId, StoredDocument>>,
     fail: Cell<Option<DocumentId>>,
+    cutoff: Cell<Option<OccurredAt>>,
 }
 
 impl DocumentStore for Store {
@@ -128,8 +131,13 @@ impl DocumentStore for Store {
         Ok(())
     }
 
-    fn get(&self, id: DocumentId) -> Result<Option<StoredDocument>, LedgerError> {
+    fn get(&self, id: DocumentId) -> Result<Option<StoredDocument>, DocumentReadError> {
         Ok(self.documents.borrow().get(&id).cloned())
+    }
+
+    fn purge_through(&self, cutoff: OccurredAt) -> Result<usize, LedgerError> {
+        self.cutoff.set(Some(cutoff));
+        Ok(2)
     }
 }
 
@@ -137,6 +145,31 @@ struct Time;
 impl Clock for Time {
     fn now(&self) -> OccurredAt {
         OccurredAt::from_unix_millis(1)
+    }
+}
+
+#[test]
+fn expiry_subtracts_retention_without_expiring_epoch_documents_early() {
+    struct At(u64);
+    impl Clock for At {
+        fn now(&self) -> OccurredAt {
+            OccurredAt::from_unix_millis(self.0)
+        }
+    }
+
+    let store = Store::default();
+    let retention = Duration::from_millis(100);
+    for (now, count, cutoff) in [(99, 0, None), (100, 2, Some(0)), (123, 2, Some(23))] {
+        let clock = At(now);
+        let expiry = hex_application::ExpireDocuments::new(&store, &clock, retention);
+        assert_eq!(
+            expiry.expire().unwrap(),
+            (OccurredAt::from_unix_millis(now), count)
+        );
+        assert_eq!(
+            store.cutoff.take(),
+            cutoff.map(OccurredAt::from_unix_millis)
+        );
     }
 }
 

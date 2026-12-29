@@ -291,8 +291,8 @@ extension; without `MOVE` nothing is moved and the service keeps reporting why.
 
 After acceptance, a separate worker reads each pending Intake, including those left pending at
 restart. It stores eligible PDFs and raster images in `<state>/documents.sqlite` under stable
-Document IDs. A replay keeps the same IDs, bytes and original storage time. Raw accepted mail
-stays in `intake.sqlite`; existing accepted mail is left pending when the store is upgraded.
+Document IDs. A replay keeps the same IDs and original storage time, and never restores
+expired bytes. Existing accepted mail is left pending when the Intake store is upgraded.
 
 - Eligibility uses the declared media type, not the contents. A generic binary part named
   `*.pdf` counts as a PDF. PDFs are never decoration. Images below 10 KiB decoded or referenced
@@ -311,7 +311,15 @@ stays in `intake.sqlite`; existing accepted mail is left pending when the store 
   A storage failure instead leaves the Intake pending for another wake, a restart, or the
   worker's five-minute check. Neither outcome changes how other emails are accepted or moved.
 - Successful extraction logs the Intake ID and its Document IDs. The log does not include
-  sender-supplied names, headers or content. Filing, Forwarding and expiry are not available yet.
+  sender-supplied names, headers or content. Filing and Forwarding are not available yet.
+- Temporary Document bytes expire after 90 days from first storage by default. Set the top-level
+  `document_retention_days` to an integer from 1 to 3650. Cleanup runs at startup and daily (UTC)
+  while the service runs with `[mailbox]`, even for pending or failed work. Lowering retention
+  removes older bytes irreversibly at the next cleanup; metadata and deduplication history stay.
+  Expired input must be supplied again; hex does not refetch it. Raw accepted mail in
+  `intake.sqlite` (including attachments), the Outbox and the Archive are not covered.
+- A v1 Document store is upgraded in place. It reuses cleared space rather than shrinking;
+  an older build refuses the upgraded store.
 
 ## Development
 
