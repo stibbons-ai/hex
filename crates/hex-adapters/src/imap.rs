@@ -1456,7 +1456,11 @@ mod tests {
     }
 
     fn responses_behind_completion(tail: String, expected: Option<ConnectionCause>) {
+        use std::os::fd::AsRawFd;
+
+        let (listed, send_tail) = std::sync::mpsc::channel();
         let (sent, written) = std::sync::mpsc::channel();
+        let timeout = Duration::from_secs(5);
         let (port, received, thread) = peer_with_write_hook(
             |tag, command| match command {
                 "SELECT INBOX" => format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n{tag} OK\r\n"),
@@ -1464,11 +1468,17 @@ mod tests {
             },
             move |command, stream| {
                 if command == "UID SEARCH ALL" {
-                    // Start a separate TLS record after the tagged completion.
                     stream.flush().unwrap();
-                    stream.write_all(tail.as_bytes()).unwrap();
-                    stream.flush().unwrap();
-                    sent.send(()).unwrap();
+                    send_tail
+                        .recv_timeout(timeout)
+                        .expect("list did not finish");
+                    stream.conn.writer().write_all(tail.as_bytes()).unwrap();
+                    let mut wire = Vec::new();
+                    while stream.conn.wants_write() {
+                        stream.conn.write_tls(&mut wire).unwrap();
+                    }
+                    stream.sock.write_all(&wire).unwrap();
+                    sent.send(wire.len()).unwrap();
                 }
             },
         );
@@ -1480,7 +1490,45 @@ mod tests {
         let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
         let mut session = mailbox.open().unwrap();
         session.list().unwrap();
-        written.recv_timeout(Duration::from_secs(5)).unwrap();
+        listed.send(()).unwrap();
+        let wire_len = written
+            .recv_timeout(timeout)
+            .expect("peer did not send tail");
+        let socket = &session.conn.stream.sock;
+        let mut peek = vec![0u8; wire_len];
+        let deadline = Instant::now() + timeout;
+        // A peer flush only queues bytes for sending; wait for the full tail at the client.
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "client did not receive the full tail"
+            );
+            // SAFETY: socket owns the fd and peek is writable for its full length.
+            let n = unsafe {
+                libc::recv(
+                    socket.as_raw_fd(),
+                    peek.as_mut_ptr().cast(),
+                    peek.len(),
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if n == wire_len as isize {
+                break;
+            }
+            if n < 0 {
+                let error = io::Error::last_os_error();
+                assert!(
+                    matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ),
+                    "peeking for peer tail: {error}"
+                );
+            } else {
+                assert!(n > 0, "peer closed before sending the full tail");
+            }
+            std::thread::yield_now();
+        }
         let result = session
             .command("probe", "NOOP", MAX_LITERAL, None)
             .and_then(|reply| reply.ok("probe"));
