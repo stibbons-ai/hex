@@ -37,12 +37,13 @@ CREATE TABLE documents_v2 (
     mime TEXT NOT NULL CHECK (mime IN ('application/pdf', 'image/jpeg', 'image/png',
         'image/gif', 'image/webp', 'image/heic', 'image/heif', 'image/tiff', 'image/bmp')),
     name TEXT,
-    bytes BLOB, -- NULL once expired
+    bytes BLOB NOT NULL,
     stored_at INTEGER NOT NULL CHECK (stored_at >= 0)
 ) STRICT;
 INSERT INTO documents_v2 SELECT id, mime, name, bytes, stored_at FROM documents;
 DROP TABLE documents;
 ALTER TABLE documents_v2 RENAME TO documents;
+ALTER TABLE documents ALTER COLUMN bytes DROP NOT NULL; -- NULL once expired
 PRAGMA user_version = 2;
 ";
 

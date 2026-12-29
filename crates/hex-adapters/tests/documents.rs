@@ -395,7 +395,6 @@ fn v1_documents_survive_the_upgrade_and_expiry_scrubs_stale_cells() {
 #[test]
 fn a_constraint_violation_refuses_the_v1_upgrade_without_changing_the_file() {
     let dir = private_dir();
-    let path = dir.path().join(FILE);
     let db = open_v1(dir.path());
     db.execute(
         "INSERT INTO documents VALUES (?1, 'application/pdf', 'healthy', X'01', 42)",
@@ -410,8 +409,48 @@ fn a_constraint_violation_refuses_the_v1_upgrade_without_changing_the_file() {
     )
     .unwrap();
     drop(db);
+    assert_v1_upgrade_refused(dir.path());
+}
+
+#[test]
+fn null_bytes_refuse_the_v1_upgrade_without_changing_the_file() {
+    let dir = private_dir();
+    let db = open_v1(dir.path());
+    db.execute_batch(
+        "PRAGMA writable_schema = ON;
+         UPDATE sqlite_schema SET sql = replace(sql, 'bytes BLOB NOT NULL', 'bytes BLOB')
+         WHERE name = 'documents';
+         PRAGMA writable_schema = RESET;",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO documents VALUES
+         (?1, 'application/pdf', 'healthy', X'01', 42),
+         (?2, 'application/pdf', 'corrupt', NULL, 42)",
+        (document_id(0).to_bytes(), document_id(1).to_bytes()),
+    )
+    .unwrap();
+    db.execute_batch(
+        "PRAGMA writable_schema = ON;
+         UPDATE sqlite_schema SET sql = replace(sql, 'bytes BLOB,', 'bytes BLOB NOT NULL,')
+         WHERE name = 'documents';
+         PRAGMA writable_schema = RESET;",
+    )
+    .unwrap();
+    assert_eq!(db.pragma_query_one::<i64>(None, "user_version").unwrap(), 1);
+    assert_eq!(
+        db.pragma_query_one::<String>(None, "integrity_check")
+            .unwrap(),
+        "NULL value in documents.bytes"
+    );
+    drop(db);
+    assert_v1_upgrade_refused(dir.path());
+}
+
+fn assert_v1_upgrade_refused(dir: &std::path::Path) {
+    let path = dir.join(FILE);
     let before = fs::read(&path).unwrap();
-    let error = SqliteDocumentStore::open(dir.path())
+    let error = SqliteDocumentStore::open(dir)
         .err()
         .expect("invalid v1 row was accepted");
     assert_eq!(
