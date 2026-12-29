@@ -178,3 +178,43 @@ impl DocumentStore for SqliteDocumentStore {
         Ok(purged)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use hex_application::StorageCause;
+    use hex_domain::{IntakeId, PartPosition};
+
+    use super::*;
+
+    #[test]
+    fn a_refused_begin_keeps_due_bytes_and_retry_reports_the_purge() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(SCHEMA).unwrap();
+        connection.execute_batch(UPGRADE_V1).unwrap();
+        let store = SqliteDocumentStore { connection };
+        let id = DocumentId::derive(IntakeId::generate(), PartPosition::new(0));
+        let at = OccurredAt::from_unix_millis(42);
+        let document = Document {
+            kind: DocumentType::Pdf,
+            name: None,
+            bytes: b"due Document bytes".as_slice().into(),
+        };
+        store.put(id, &document, at).unwrap();
+        let transaction = store.connection.unchecked_transaction().unwrap();
+        let error = store.purge_through(at).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                LedgerError::Storage {
+                    during: "expire Document bytes",
+                    cause: StorageCause::Other,
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(store.get(id).unwrap().unwrap().document == document);
+        transaction.rollback().unwrap();
+        assert_eq!(store.purge_through(at).unwrap(), 1);
+        assert!(matches!(store.get(id), Err(DocumentReadError::Expired(_))));
+    }
+}

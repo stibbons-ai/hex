@@ -12,7 +12,8 @@ socket = "/Users/you/.local/state/hex/hex.sock"
 # Every directory above it must belong to you or root and be writable by no one else (sticky
 # directories such as /tmp excepted).
 # state = "/Users/you/.local/state/hex"
-# document_retention_days = 90               # optional; 1–3650 days from first storage; cleaned daily with [mailbox]
+# Retention is counted from first storage; cleanup runs daily with [mailbox].
+# document_retention_days = 90               # optional, default 90; 1–3650 days
 
 # Optional: mail intake (README "Accept mail").
 # [mailbox]

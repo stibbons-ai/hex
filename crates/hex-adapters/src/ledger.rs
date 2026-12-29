@@ -83,11 +83,11 @@ pub(crate) fn storage(during: &'static str) -> impl FnOnce(rusqlite::Error) -> L
 }
 
 /// Opens or creates the SQLite file at `path` and holds its exclusive lock for the connection's
-/// lifetime. Creates `schema` in an empty version-zero file, then applies `upgrade_v1` if
-/// supplied. Upgrades version one when an upgrade is supplied, otherwise opens the expected
-/// `version`. Refuses nonempty version-zero files and all other versions. Refusal writes
-/// no database or WAL bytes, though SQLite can roll back an interrupted rollback-journal
-/// transaction while opening the file.
+/// lifetime. Creates `schema` in a version-zero file with no schema entries, then applies
+/// `upgrade_v1` if supplied. Upgrades version one when an upgrade is supplied, otherwise
+/// opens the expected `version`. Refuses version-zero files with schema entries and all
+/// other versions. Refusal writes no database or WAL bytes, though SQLite can roll back
+/// an interrupted rollback-journal transaction while opening the file.
 pub(crate) fn open_exclusive(
     path: &Path,
     schema: &str,

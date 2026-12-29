@@ -1,5 +1,6 @@
 //! Extracting one accepted Intake. Separate durable writes leave a replayable gap: the Intake
-//! stays pending until every Document is stored. A replay writes identical Documents by ID.
+//! stays pending until every Document is stored. Document IDs are stable; a replay never restores
+//! expired bytes.
 
 use std::borrow::Cow;
 use std::time::Duration;

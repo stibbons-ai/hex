@@ -1064,6 +1064,7 @@ fn extraction_survives_restart_without_blocking_mail_and_wakes_on_new_acceptance
     let first_log = fs::read_to_string(&first_log_path).unwrap();
     let log = fs::read_to_string(&log_path).unwrap();
     eprint!("{first_log}{log}");
+    assert!(!log.contains("expired 0 Document(s)"), "{log}");
     let real_state = fs::canonicalize(&state_dir).unwrap();
     for (phase, log) in [("failed open", &first_log), ("restart", &log)] {
         for private in [

@@ -548,15 +548,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn cleanup_runs_on_a_utc_midnight_crossing_of_one_millisecond() {
-        let dir = state();
-        let stop = Stop::new();
-        let day = Duration::from_secs(86_400);
-        let clock = MovingClock(Cell::new(172_799_999));
+    fn seed_pdf(state: &Path, at: OccurredAt) -> DocumentId {
         let id = DocumentId::derive(IntakeId::generate(), PartPosition::new(0));
-        let at = OccurredAt::from_unix_millis(86_400_000);
-        let store = SqliteDocumentStore::open(dir.path()).unwrap();
+        let store = SqliteDocumentStore::open(state).unwrap();
         store
             .put(
                 id,
@@ -568,7 +562,59 @@ mod tests {
                 at,
             )
             .unwrap();
-        drop(store);
+        id
+    }
+
+    #[test]
+    fn stop_during_cleanup_skips_the_pending_scan() {
+        struct StopOnCleanup<'a>(&'a Stop, Cell<u32>);
+
+        impl Clock for StopOnCleanup<'_> {
+            fn now(&self) -> OccurredAt {
+                let reads = self.1.get() + 1;
+                self.1.set(reads);
+                if reads == 2 {
+                    self.0.trigger();
+                }
+                OccurredAt::from_unix_millis(86_400_042)
+            }
+        }
+
+        let dir = state();
+        let stop = Stop::new();
+        let clock = StopOnCleanup(&stop, Cell::new(0));
+        let at = OccurredAt::from_unix_millis(42);
+        let id = seed_pdf(dir.path(), at);
+        let (_wake, woken) = sync_channel(1);
+        let work = Work {
+            last: || panic!("scanned pending Intakes after stop during cleanup"),
+            scan: |_| unreachable!(),
+            load: |_| unreachable!(),
+            finish: |_, _| unreachable!(),
+        };
+        run(
+            dir.path(),
+            &work,
+            woken,
+            &stop,
+            BOUND,
+            &clock,
+            Duration::from_secs(86_400),
+        );
+
+        let store = SqliteDocumentStore::open(dir.path()).unwrap();
+        assert!(matches!(store.get(id),
+            Err(hex_application::DocumentReadError::Expired(e)) if e.document == id && e.stored_at == at));
+    }
+
+    #[test]
+    fn cleanup_runs_on_a_utc_midnight_crossing_of_one_millisecond() {
+        let dir = state();
+        let stop = Stop::new();
+        let day = Duration::from_secs(86_400);
+        let clock = MovingClock(Cell::new(172_799_999));
+        let at = OccurredAt::from_unix_millis(86_400_000);
+        let id = seed_pdf(dir.path(), at);
 
         let (wake, woken) = sync_channel(1);
         let work = Work {
@@ -596,21 +642,7 @@ mod tests {
         let dir = state();
         let stop = Stop::new();
         let clock = MovingClock(Cell::new(172_800_000));
-        let id = DocumentId::derive(IntakeId::generate(), PartPosition::new(0));
-        let at = OccurredAt::from_unix_millis(86_400_001);
-        let store = SqliteDocumentStore::open(dir.path()).unwrap();
-        store
-            .put(
-                id,
-                &hex_application::Document {
-                    kind: hex_domain::DocumentType::Pdf,
-                    name: None,
-                    bytes: PDF.into(),
-                },
-                at,
-            )
-            .unwrap();
-        drop(store);
+        let id = seed_pdf(dir.path(), OccurredAt::from_unix_millis(86_400_001));
 
         let (wake, woken) = sync_channel(1);
         let work = Work {
@@ -657,21 +689,8 @@ mod tests {
         let pending = IntakeId::generate();
         let attempt = RunId::generate();
         let fresh = DocumentId::derive(pending, PartPosition::new(0));
-        let expired = DocumentId::derive(IntakeId::generate(), PartPosition::new(0));
         let at = OccurredAt::from_unix_millis(86_400_001);
-        let store = SqliteDocumentStore::open(dir.path()).unwrap();
-        store
-            .put(
-                expired,
-                &hex_application::Document {
-                    kind: hex_domain::DocumentType::Pdf,
-                    name: None,
-                    bytes: PDF.into(),
-                },
-                at,
-            )
-            .unwrap();
-        drop(store);
+        let expired = seed_pdf(dir.path(), at);
         // Reject cleanup until extraction has written a second Document.
         let db =
             rusqlite::Connection::open(dir.path().join(hex_adapters::documents::FILE)).unwrap();

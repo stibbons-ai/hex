@@ -201,7 +201,7 @@ fn purge_scrubs_database_and_journal_and_reclaims_all_pages_while_open() {
 }
 
 #[test]
-fn cleanup_reclaims_space_left_by_a_committed_purge_even_if_nothing_more_expires() {
+fn cleanup_reclaims_existing_free_pages_even_if_nothing_more_expires() {
     let dir = private_dir();
     let path = dir.path().join(FILE);
     let store = SqliteDocumentStore::open(dir.path()).unwrap();
@@ -220,7 +220,7 @@ fn cleanup_reclaims_space_left_by_a_committed_purge_even_if_nothing_more_expires
         )
         .unwrap();
     drop(store);
-    // Model an interruption after the purge commit but before the vacuum.
+    // Create free pages before running cleanup, which should reclaim them even without new expiry.
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute_batch("PRAGMA secure_delete = ON; UPDATE documents SET bytes = NULL")
         .unwrap();
@@ -301,6 +301,74 @@ fn a_failed_vacuum_leaves_due_bytes_readable_and_retry_reports_the_purge() {
     assert_eq!(store.purge_through(at).unwrap(), 1);
     assert!(matches!(store.get(old), Err(DocumentReadError::Expired(_))));
     assert_scrubbed(dir.path(), sentinel);
+}
+
+#[test]
+fn a_refused_commit_keeps_due_bytes_and_retry_reports_the_purge() {
+    let dir = private_dir();
+    let at = OccurredAt::from_unix_millis(42);
+    let id = document_id(0);
+    let document = Document {
+        kind: DocumentType::Pdf,
+        name: None,
+        bytes: b"due Document bytes".repeat(1024).into(),
+    };
+    let store = SqliteDocumentStore::open(dir.path()).unwrap();
+    store.put(id, &document, at).unwrap();
+    drop(store);
+
+    rusqlite::Connection::open(dir.path().join(FILE))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE permit(id INTEGER PRIMARY KEY);
+             CREATE TABLE audit(permit INTEGER REFERENCES permit(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER reject_commit AFTER UPDATE OF bytes ON documents
+             WHEN (SELECT count(*) FROM documents) = 1
+             BEGIN INSERT INTO audit VALUES (1); END;",
+        )
+        .unwrap();
+
+    let store = SqliteDocumentStore::open(dir.path()).unwrap();
+    let error = store.purge_through(at).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            LedgerError::Storage {
+                during: "expire Document bytes",
+                cause: StorageCause::Constraint,
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(store.get(id).unwrap().unwrap().document == document);
+    let young = document_id(1);
+    store
+        .put(young, &document, OccurredAt::from_unix_millis(43))
+        .unwrap();
+    assert_eq!(store.purge_through(at).unwrap(), 1);
+    assert!(matches!(store.get(id), Err(DocumentReadError::Expired(_))));
+    assert!(store.get(young).unwrap().unwrap().document == document);
+}
+
+#[test]
+fn an_out_of_range_cutoff_keeps_due_bytes_and_retry_reports_the_purge() {
+    let dir = private_dir();
+    let at = OccurredAt::from_unix_millis(42);
+    let id = document_id(0);
+    let document = Document {
+        kind: DocumentType::Pdf,
+        name: None,
+        bytes: b"due Document bytes".as_slice().into(),
+    };
+    let store = SqliteDocumentStore::open(dir.path()).unwrap();
+    store.put(id, &document, at).unwrap();
+    assert!(matches!(
+        store.purge_through(OccurredAt::from_unix_millis(u64::MAX)),
+        Err(LedgerError::Corrupt("occurrence time"))
+    ));
+    assert!(store.get(id).unwrap().unwrap().document == document);
+    assert_eq!(store.purge_through(at).unwrap(), 1);
+    assert!(matches!(store.get(id), Err(DocumentReadError::Expired(_))));
 }
 
 fn assert_scrubbed(dir: &std::path::Path, sentinel: &[u8]) {
@@ -764,6 +832,71 @@ fn malformed_names_and_negative_times_are_corrupt_and_not_overwritten() {
             assert_eq!(bytes, document.bytes.as_ref());
         }
     }
+}
+
+#[test]
+fn a_non_database_is_refused_when_configuring_the_state_file() {
+    let dir = private_dir();
+    let path = dir.path().join(FILE);
+    fs::write(&path, [b'x'; 512]).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let error = SqliteDocumentStore::open(dir.path()).err().unwrap();
+    assert_eq!(
+        error.to_string(),
+        "cannot configure the state file: damaged"
+    );
+}
+
+#[test]
+fn a_refused_auto_vacuum_pragma_is_reported_without_sqlite_text_or_path() {
+    let dir = private_dir();
+    let path = dir.path().join(FILE);
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    // An empty file only needs a rollback journal once auto-vacuum is set.
+    block_rollback_journal(dir.path());
+
+    let error = SqliteDocumentStore::open(dir.path()).err().unwrap();
+    assert_eq!(
+        error.to_string(),
+        "cannot configure the state file: cannot open"
+    );
+}
+
+fn block_rollback_journal(dir: &std::path::Path) {
+    symlink(
+        dir.join("missing/journal"),
+        dir.join(format!("{FILE}-journal")),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_refused_wal_transition_is_reported_without_sqlite_text_or_path() {
+    let dir = private_dir();
+    drop(SqliteDocumentStore::open(dir.path()).unwrap());
+    let path = dir.path().join(FILE);
+    let db = rusqlite::Connection::open(path).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA journal_mode = WAL", [], |row| row
+            .get::<_, String>(0))
+            .unwrap(),
+        "wal"
+    );
+    drop(db);
+    // Opening the v2 schema in WAL needs no rollback journal, but leaving WAL does.
+    block_rollback_journal(dir.path());
+
+    let error = SqliteDocumentStore::open(dir.path()).err().unwrap();
+    assert_eq!(
+        error.to_string(),
+        "cannot configure the Document store: cannot open"
+    );
 }
 
 #[test]

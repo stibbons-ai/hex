@@ -1,11 +1,12 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::error::Error;
 use std::time::Duration;
 
 use hex_application::{
-    CandidatePart, Clock, Document, DocumentReadError, DocumentStore, DocumentStoreError,
-    ExtractDocuments, ExtractError, Extraction, IntakeWork, LedgerError, ReadEmail, StoredDocument,
-    UnreadableEmail,
+    CandidatePart, Clock, Document, DocumentExpired, DocumentReadError, DocumentStore,
+    DocumentStoreError, ExtractDocuments, ExtractError, Extraction, IntakeWork, LedgerError,
+    ReadEmail, StoredDocument, UnreadableEmail,
 };
 use hex_domain::{
     DocumentId, DocumentType, IntakeFailure, IntakeId, IntakeState, OccurredAt, PartPosition, RunId,
@@ -146,6 +147,36 @@ impl Clock for Time {
     fn now(&self) -> OccurredAt {
         OccurredAt::from_unix_millis(1)
     }
+}
+
+#[test]
+fn document_read_errors_expose_expiry_guidance_and_typed_sources() {
+    let expired = DocumentExpired {
+        document: DocumentId::derive(IntakeId::generate(), PartPosition::new(0)),
+        stored_at: OccurredAt::from_unix_millis(42),
+    };
+    let error = DocumentReadError::Expired(expired);
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Document {} expired and must be supplied again",
+            expired.document
+        )
+    );
+    assert_eq!(
+        error
+            .source()
+            .and_then(|source| source.downcast_ref::<DocumentExpired>()),
+        Some(&expired)
+    );
+
+    let error = DocumentReadError::Storage(LedgerError::InUse);
+    assert!(matches!(
+        error
+            .source()
+            .and_then(|source| source.downcast_ref::<LedgerError>()),
+        Some(LedgerError::InUse)
+    ));
 }
 
 #[test]
