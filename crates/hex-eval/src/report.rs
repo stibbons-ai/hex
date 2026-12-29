@@ -98,9 +98,15 @@ impl Report {
         writeln!(json)?;
         json.flush()?;
 
-        let mut markdown = BufWriter::new(private_file(&run.join("report.md"))?);
-        self.markdown(&mut markdown)?;
-        markdown.flush()?;
+        let temporary = run.join("report.md.tmp");
+        let written = {
+            let mut markdown = BufWriter::new(private_file(&temporary)?);
+            self.markdown(&mut markdown).and_then(|()| markdown.flush())
+        };
+        if let Err(error) = written.and_then(|()| fs::rename(&temporary, run.join("report.md"))) {
+            let _ = fs::remove_file(temporary);
+            return Err(error);
+        }
 
         let mut stdout = io::stdout().lock();
         writeln!(stdout, "Intakes: {}", self.intakes.len())?;
