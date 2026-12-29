@@ -595,6 +595,7 @@ fn uninterpretable_content_types_prevent_all_storage() {
         "application/pdf name=bill.pdf",
         "application/pdf (c) x",
         "appli\r\n cation/pdf",
+        "appli@cation/pdf",
         "(a\r\n b) application/pdf",
     ] {
         assert_uninterpretable_part(&format!("Content-Type: {value}"), "%PDF-data");
