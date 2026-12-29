@@ -2,11 +2,15 @@
 
 use std::time::Duration;
 
+mod chat;
 mod document;
 mod id;
 mod mail;
 mod operation;
 
+pub use chat::{
+    ChatId, Conversation, InvalidChatRef, InvalidMessageText, MAX_TEXT, MessageText, MessageTs,
+};
 pub use document::{DocumentType, IntakeFailure, IntakeState, PartPosition};
 pub use id::{DocumentId, EventId, IdError, IntakeId, OperationId, PREFIXES, RunId};
 pub use mail::{

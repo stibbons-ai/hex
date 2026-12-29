@@ -2,10 +2,15 @@
 
 use std::time::Instant;
 
+mod assistant;
 mod extraction;
 mod mail;
 mod operations;
 
+pub use assistant::{
+    AnswerChat, Answered, ChannelError, ChatChannel, ChatRequest, FAILURE_REPLY, LanguageModel,
+    ModelError,
+};
 pub use extraction::{
     CandidatePart, Document, DocumentStore, DocumentStoreError, ExtractDocuments, ExtractError,
     Extraction, IntakeWork, PendingIntakeRow, ReadEmail, StoredDocument, UnreadableEmail,
