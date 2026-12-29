@@ -96,6 +96,7 @@ pub(crate) fn open_exclusive(
 ) -> Result<Connection, LedgerError> {
     let mut connection = Connection::open(path).map_err(storage("open the state file"))?;
     // Refusing a file with an uncheckpointed WAL must not checkpoint it on close.
+    // Even after a clean close, a WAL can contain committed data needed for backups.
     connection
         .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
         .map_err(storage("configure the state file"))?;

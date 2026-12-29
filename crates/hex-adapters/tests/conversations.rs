@@ -172,6 +172,11 @@ fn equal_timestamps_in_other_channels_workspaces_and_adapters_do_not_share_histo
 fn corrupt_text_or_message_id_refuses_history_without_taking_the_question() {
     for (corruption, repair, column) in [
         ("question = ' '", "question = 'first'", "question text"),
+        (
+            "question = CAST(X'FF' AS TEXT)",
+            "question = 'first'",
+            "question text",
+        ),
         ("answer = ' '", "answer = NULL", "answer text"),
         ("id = zeroblob(16)", "id = ?1", "message id"),
     ] {
@@ -187,7 +192,10 @@ fn corrupt_text_or_message_id_refuses_history_without_taking_the_question() {
         drop(db);
         let next = request("1.1", "1.2", "next");
         let store = SqliteConversationStore::open(dir.path()).unwrap();
-        assert!(matches!(store.take(&next), Err(LedgerError::Corrupt(found)) if found == column));
+        assert!(
+            matches!(store.take(&next), Err(LedgerError::Corrupt(found)) if found == column),
+            "{corruption} should be refused as corrupt {column}"
+        );
         drop(store);
         let db = Connection::open(&path).unwrap();
         let bytes = root.id().to_bytes();
@@ -405,7 +413,7 @@ fn a_fifo_at_the_state_file_is_refused_without_blocking() {
             matches!(
                 refusal,
                 Some(LedgerError::Storage {
-                    during: "use the state file (it must be yours, mode 600)",
+                    during: "use the state file (it must be a regular file that you own and can write)",
                     cause: StorageCause::CannotOpen,
                 })
             ),

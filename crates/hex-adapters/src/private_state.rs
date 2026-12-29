@@ -60,7 +60,7 @@ fn state_file(path: &Path, owner: u32) -> Result<(), LedgerError> {
             Ok(())
         }
         _ => Err(LedgerError::Storage {
-            during: "use the state file (it must be yours, mode 600)",
+            during: "use the state file (it must be a regular file that you own and can write)",
             cause: StorageCause::CannotOpen,
         }),
     }
@@ -97,7 +97,7 @@ mod tests {
         assert!(matches!(
             state_file(&path, euid().wrapping_add(1)),
             Err(LedgerError::Storage {
-                during: "use the state file (it must be yours, mode 600)",
+                during: "use the state file (it must be a regular file that you own and can write)",
                 cause: StorageCause::CannotOpen,
             })
         ));

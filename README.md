@@ -192,6 +192,8 @@ redeliveries of recorded questions. Tool use and message recovery are not availa
   If that history grows too long for the model, hex posts the apology; start a new Conversation
   ([#99](https://github.com/stibbons-ai/hex/issues/99)). Denied or dropped events are not stored.
   The log never holds message text, answers, tokens, the Socket Mode URL or provider error bodies.
+  If any store was switched to SQLite's WAL mode, stop hex and back up the store with its `-wal`
+  file, or use SQLite's `.backup` command.
 - While answering, the service asks Slack to show "is thinking…" in the thread
   (`assistant.threads.setStatus`), at most 3 seconds. Refusal or timeout does not stop the
   model call or reply attempt. If storage or the model fails, hex attempts to post a fixed

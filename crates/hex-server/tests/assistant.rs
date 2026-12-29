@@ -545,13 +545,15 @@ fn unusable_assistant_settings_fail_closed() {
 
 /// While the model is busy, every envelope is still acknowledged at once (`Slack::send` waits
 /// at most 10 s for each). Past 16 waiting requests, further ones are dropped and logged; the
-/// rest are answered once each, in their own threads.
+/// rest are answered once each, in their own threads. A dropped request is new on redelivery
+/// after restart, with no history from the dropped delivery.
 #[test]
 fn a_busy_model_never_holds_acknowledgements_and_overflow_is_dropped() {
     let ws = WsPeer::start();
     let peer = HttpPeer::start(ws.port);
     let home = Home::new();
-    let service = home.spawn(&home.configure(peer.port, |c| c), &TOKENS);
+    let config = home.configure(peer.port, |c| c);
+    let service = home.spawn(&config, &TOKENS);
     let mut slack = ws.next();
     peer.set(Typing::Unsupported, Model::Stalled);
     let ts = |n: usize| format!("{}.000100", 600 + n);
@@ -597,6 +599,29 @@ fn a_busy_model_never_holds_acknowledgements_and_overflow_is_dropped() {
         "{log}"
     );
     assert_eq!(log.matches("reply posted").count(), 17, "{log}");
+
+    let service = home.spawn(&config, &TOKENS);
+    let mut slack = ws.next();
+    let text = "QUESTION-17 redelivered";
+    slack.dm(USER, text, &ts(17), None);
+    let posts = peer.wait_for("/api/chat.postMessage", 18);
+    assert_eq!(posts.len(), 18);
+    assert_eq!(posts[17].body["thread_ts"], ts(17));
+    let asked = peer.seen("/v1/messages");
+    assert_eq!(asked.len(), 18);
+    assert_eq!(
+        asked[17].body["messages"],
+        json!([{"role": "user", "content": text}])
+    );
+
+    // SAFETY: plain kill(2) on our own child's pid.
+    assert_eq!(unsafe { libc::kill(service.pid(), libc::SIGTERM) }, 0);
+    assert_eq!(service.exit_code(), Some(0));
+    assert_eq!(peer.seen("/v1/messages").len(), 18);
+    assert_eq!(peer.seen("/api/chat.postMessage").len(), 18);
+    let log = home.stderr();
+    assert_clean(&log);
+    assert!(!log.contains("duplicate message ignored"), "{log}");
 }
 
 /// SIGTERM ends the wait between refused connection attempts at once, not after the backoff.
@@ -762,7 +787,6 @@ fn only_the_allowed_user_gets_one_answer_in_the_originating_thread() {
             {"role": "user", "content": "QUESTION-2 and next month?"},
         ]})
     );
-    eprintln!("Observed provider body: {}", asked[1].body);
 
     // A failing model is explained once in its own thread, with nothing from the provider.
     peer.set(Typing::Unsupported, Model::Down);
@@ -1062,7 +1086,6 @@ fn history_and_deduplication_survive_sigkill_and_stay_scoped_to_workspace_and_ch
         log.contains("event ignored: an edit, deletion or system message"),
         "{log}"
     );
-    eprintln!("{duplicate}");
 
     for (count, team) in [(4, TEAM), (5, "T0OTHER")] {
         let channel = "D0OTHER";

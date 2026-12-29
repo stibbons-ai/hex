@@ -189,7 +189,7 @@ fn the_store_needs_a_real_directory_and_follows_no_symlink() {
     std::os::unix::fs::symlink(&target, state.join(FILE)).unwrap();
     assert_eq!(
         open(&state),
-        "cannot use the state file (it must be yours, mode 600): cannot open"
+        "cannot use the state file (it must be a regular file that you own and can write): cannot open"
     );
     assert_eq!(fs::read(&target).unwrap(), b"");
     assert_eq!(fs::read_dir(&state).unwrap().count(), 1);
@@ -206,7 +206,7 @@ fn an_unwritable_state_file_is_reported_as_a_file_problem() {
     let err = SqliteIntakeStore::open(dir.path()).err().unwrap();
     assert_eq!(
         err.to_string(),
-        "cannot use the state file (it must be yours, mode 600): cannot open"
+        "cannot use the state file (it must be a regular file that you own and can write): cannot open"
     );
 }
 
