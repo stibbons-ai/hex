@@ -667,6 +667,35 @@ impl Home {
         Running(Some(self.command().spawn().unwrap()))
     }
 
+    fn spawn_logged(&self, path: &Path) -> Running {
+        Running(Some(
+            self.command()
+                .stderr(fs::File::create(path).unwrap())
+                .spawn()
+                .unwrap(),
+        ))
+    }
+
+    fn assert_private_log(&self, log: &str, extra: &[&str]) {
+        let state = self.path("state");
+        let canonical = fs::canonicalize(&state).unwrap();
+        for private in [
+            PASSWORD,
+            SECRET,
+            documents::FILE,
+            state.to_str().unwrap(),
+            canonical.to_str().unwrap(),
+        ]
+        .into_iter()
+        .chain(extra.iter().copied())
+        {
+            assert!(
+                !log.contains(private),
+                "leaked private value {private}: {log}"
+            );
+        }
+    }
+
     fn command(&self) -> Command {
         let mut command = Command::new(SERVER);
         command
@@ -725,6 +754,30 @@ impl Home {
         let store = SqliteIntakeStore::open(&self.path("state")).unwrap();
         (store, MailSource::new(USER, "127.0.0.1", peer.port))
     }
+}
+
+fn seed_intake(
+    store: &SqliteIntakeStore,
+    source: &MailSource,
+    uid: u32,
+    at: OccurredAt,
+    raw: &[u8],
+) -> (IntakeId, RunId) {
+    let intake = IntakeId::generate();
+    let run = RunId::generate();
+    let accepted = IntakeAccepted {
+        id: EventId::generate(),
+        intake,
+        run,
+        delivery: MailDelivery {
+            validity: UidValidity::new(VALIDITY).unwrap(),
+            uid: Uid::new(uid).unwrap(),
+        },
+        category: Category::Er,
+        at,
+    };
+    store.accept(source, &accepted, raw).unwrap();
+    (intake, run)
 }
 
 struct Running(Option<Child>);
@@ -999,15 +1052,7 @@ fn extraction_survives_restart_without_blocking_mail_and_wakes_on_new_acceptance
     fs::create_dir(&document_file).unwrap();
     let first_log_path = home.path("extraction-first.log");
     let log_path = home.path("extraction-restarted.log");
-    let spawn = |path: &std::path::Path| {
-        Running(Some(
-            home.command()
-                .stderr(fs::File::create(path).unwrap())
-                .spawn()
-                .unwrap(),
-        ))
-    };
-    let first = spawn(&first_log_path);
+    let first = home.spawn_logged(&first_log_path);
     assert!(home.status().starts_with("status running"));
     peer.wait_for("all mail moved despite unavailable Document storage", |s| {
         s.folder(ACCEPTED).len() == 3 && s.idling == 1
@@ -1046,7 +1091,7 @@ fn extraction_survives_restart_without_blocking_mail_and_wakes_on_new_acceptance
         .unwrap();
     drop(store);
 
-    let restarted = spawn(&log_path);
+    let restarted = home.spawn_logged(&log_path);
     assert!(home.status().starts_with("status running"));
     let recovered = format!("Intake {} extracted 1 Document(s): {id}", before[2].id);
     wait_for_log(&log_path, |log| log.contains(&recovered));
@@ -1065,22 +1110,11 @@ fn extraction_survives_restart_without_blocking_mail_and_wakes_on_new_acceptance
     let log = fs::read_to_string(&log_path).unwrap();
     eprint!("{first_log}{log}");
     assert!(!log.contains("expired 0 Document(s)"), "{log}");
-    let real_state = fs::canonicalize(&state_dir).unwrap();
-    for (phase, log) in [("failed open", &first_log), ("restart", &log)] {
-        for private in [
-            NAME,
-            "SENTINEL-document-6342",
-            "supplier@example.test",
-            SECRET,
-            PASSWORD,
-            state_dir.to_str().unwrap(),
-            real_state.to_str().unwrap(),
-        ] {
-            assert!(
-                !log.contains(private),
-                "{phase} leaked a private value: {log}"
-            );
-        }
+    for log in [&first_log, &log] {
+        home.assert_private_log(
+            log,
+            &[NAME, "SENTINEL-document-6342", "supplier@example.test"],
+        );
     }
     let (intake, source) = home.store(&peer);
     let after = intake.intakes(&source).unwrap();
@@ -1149,20 +1183,7 @@ fn startup_expires_queued_and_failed_documents_without_refetching_mail() {
     };
     let [(queued, queued_doc), (failed, failed_doc), (_, young_doc)] =
         [(1, old), (2, old), (3, young)].map(|(uid, at)| {
-            let intake = IntakeId::generate();
-            let run = RunId::generate();
-            let accepted = IntakeAccepted {
-                id: EventId::generate(),
-                intake,
-                run,
-                delivery: MailDelivery {
-                    validity: UidValidity::new(VALIDITY).unwrap(),
-                    uid: Uid::new(uid).unwrap(),
-                },
-                category: Category::Er,
-                at,
-            };
-            intakes.accept(&source, &accepted, &raw).unwrap();
+            let (intake, run) = seed_intake(&intakes, &source, uid, at, &raw);
             match uid {
                 2 => intakes
                     .record_failed(intake, run, IntakeFailure::UnreadableEmail)
@@ -1178,12 +1199,7 @@ fn startup_expires_queued_and_failed_documents_without_refetching_mail() {
     drop(intakes);
 
     let log_path = home.path("expiry.log");
-    let server = Running(Some(
-        home.command()
-            .stderr(fs::File::create(&log_path).unwrap())
-            .spawn()
-            .unwrap(),
-    ));
+    let server = home.spawn_logged(&log_path);
     let extracted = format!("Intake {queued} extracted 1 Document(s): {queued_doc}");
     wait_for_log(&log_path, |log| log.contains(&extracted));
     peer.wait_for("queued Intake moved without refetch", |s| {
@@ -1193,16 +1209,7 @@ fn startup_expires_queued_and_failed_documents_without_refetching_mail() {
     let log = fs::read_to_string(log_path).unwrap();
     eprint!("{log}");
     assert_eq!(log.matches("expired 2 Document(s)").count(), 1, "{log}");
-    let real_state = fs::canonicalize(&state_dir).unwrap();
-    for private in [
-        NAME,
-        "private-retention-content",
-        PASSWORD,
-        state_dir.to_str().unwrap(),
-        real_state.to_str().unwrap(),
-    ] {
-        assert!(!log.contains(private), "expiry leaked private data: {log}");
-    }
+    home.assert_private_log(&log, &[NAME, "private-retention-content"]);
     let documents = SqliteDocumentStore::open(&state_dir).unwrap();
     for id in [queued_doc, failed_doc] {
         assert!(
@@ -1243,19 +1250,7 @@ fn a_failed_cleanup_is_logged_safely_and_does_not_stop_extraction() {
     let home = Home::new(&peer, "");
     let state_dir = home.path("state");
     let (intakes, source) = home.store(&peer);
-    let queued = IntakeId::generate();
-    let accepted = IntakeAccepted {
-        id: EventId::generate(),
-        intake: queued,
-        run: RunId::generate(),
-        delivery: MailDelivery {
-            validity: UidValidity::new(VALIDITY).unwrap(),
-            uid: Uid::new(1).unwrap(),
-        },
-        category: Category::Er,
-        at: SystemClock.now(),
-    };
-    intakes.accept(&source, &accepted, &raw).unwrap();
+    let (queued, _) = seed_intake(&intakes, &source, 1, SystemClock.now(), &raw);
     drop(intakes);
     let due = DocumentId::derive(IntakeId::generate(), PartPosition::new(0));
     let document = Document {
@@ -1278,12 +1273,7 @@ fn a_failed_cleanup_is_logged_safely_and_does_not_stop_extraction() {
         .unwrap();
 
     let log_path = home.path("cleanup.log");
-    let server = Running(Some(
-        home.command()
-            .stderr(fs::File::create(&log_path).unwrap())
-            .spawn()
-            .unwrap(),
-    ));
+    let server = home.spawn_logged(&log_path);
     let extracted = format!("Intake {queued} extracted 1 Document(s)");
     wait_for_log(&log_path, |log| log.contains(&extracted));
     server.stop();
@@ -1293,17 +1283,10 @@ fn a_failed_cleanup_is_logged_safely_and_does_not_stop_extraction() {
         log.contains("cannot clean up expired Documents: cannot expire Document bytes"),
         "{log}"
     );
-    let real_state = fs::canonicalize(&state_dir).unwrap();
-    for private in [
-        "private-trigger-text",
-        NAME,
-        "private-cleanup-content",
-        documents::FILE,
-        state_dir.to_str().unwrap(),
-        real_state.to_str().unwrap(),
-    ] {
-        assert!(!log.contains(private), "cleanup leaked private data: {log}");
-    }
+    home.assert_private_log(
+        &log,
+        &["private-trigger-text", NAME, "private-cleanup-content"],
+    );
     let documents = SqliteDocumentStore::open(&state_dir).unwrap();
     assert!(documents.get(due).unwrap().unwrap().document == document);
     let (intakes, source) = home.store(&peer);
