@@ -60,6 +60,7 @@ impl SqliteDocumentStore {
         let path = private_file(dir, FILE, euid())?;
         let connection = open_exclusive(&path, SCHEMA, SCHEMA_VERSION, Some(UPGRADE_V1))?;
         // Truncate the rollback journal and keep SQLite's temporary data off disk.
+        // Clearing stale cell copies in live pages with secure_delete requires SQLite 3.55.0.
         connection
             .execute_batch(
                 "PRAGMA journal_mode = TRUNCATE;

@@ -183,6 +183,90 @@ fn purge_scrubs_database_and_journal_and_reclaims_all_pages_while_open() {
 }
 
 #[test]
+fn rolling_expiry_scrubs_stale_cells_on_live_pages() {
+    const PREFIX: &[u8] = b"HEX-DOC:";
+    let mut leaks = Vec::new();
+    for seed in [6_u32, 27, 81] {
+        let dir = private_dir();
+        let store = SqliteDocumentStore::open(dir.path()).unwrap();
+        let mut state = seed;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        let mut inserted = Vec::new();
+        let mut first_leak = None;
+        for day in 0..6 {
+            for _ in 0..12 {
+                let part = inserted.len() as u32;
+                let at = day + u64::from(next() % 4);
+                let size = if next().is_multiple_of(8) {
+                    20_000 + next() % 40_000
+                } else {
+                    200 + next() % 1600
+                };
+                let marker = [PREFIX, &part.to_be_bytes()].concat();
+                let document = Document {
+                    kind: DocumentType::Pdf,
+                    name: None,
+                    bytes: marker.repeat((size as usize).div_ceil(marker.len())).into(),
+                };
+                store
+                    .put(
+                        document_id(part),
+                        &document,
+                        OccurredAt::from_unix_millis(at),
+                    )
+                    .unwrap();
+                inserted.push((at, document));
+            }
+
+            assert_eq!(
+                store
+                    .purge_through(OccurredAt::from_unix_millis(day))
+                    .unwrap(),
+                inserted.iter().filter(|(at, _)| *at == day).count(),
+                "seed {seed}, day {day}"
+            );
+            for (part, (at, document)) in
+                inserted.iter().enumerate().filter(|(_, (at, _))| *at > day)
+            {
+                let stored = store.get(document_id(part as u32)).unwrap().unwrap();
+                assert!(
+                    stored.document == *document,
+                    "seed {seed}, day {day}, Document {part}"
+                );
+                assert_eq!(stored.stored_at, OccurredAt::from_unix_millis(*at));
+            }
+            for file in [FILE, &format!("{FILE}-journal")] {
+                let bytes = match fs::read(dir.path().join(file)) {
+                    Ok(bytes) => bytes,
+                    Err(error) if file != FILE && error.kind() == std::io::ErrorKind::NotFound => {
+                        continue;
+                    }
+                    Err(error) => panic!("read {file}: {error}"),
+                };
+                if let Some(part) = bytes.windows(PREFIX.len() + 4).find_map(|window| {
+                    let suffix = window.strip_prefix(PREFIX)?;
+                    let part = u32::from_be_bytes(suffix.try_into().unwrap()) as usize;
+                    inserted.get(part).filter(|(at, _)| *at <= day)?;
+                    Some(part)
+                }) {
+                    first_leak.get_or_insert((seed, day, file.to_owned(), part));
+                }
+            }
+        }
+        leaks.extend(first_leak);
+    }
+    assert!(
+        leaks.is_empty(),
+        "expired sentinel remains (seed, day, file, Document): {leaks:?}"
+    );
+}
+
+#[test]
 fn repeated_purges_pack_small_documents_and_keep_metadata() {
     let dir = private_dir();
     let path = dir.path().join(FILE);
