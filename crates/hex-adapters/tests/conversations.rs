@@ -10,9 +10,11 @@ use std::time::{Duration, Instant};
 
 use hex_adapters::conversations::SqliteConversationStore;
 use hex_application::{
-    ChatMessage, ChatRequest, ConversationStore, LedgerError, Role, StorageCause,
+    ChatMessage, ChatRequest, ChatState, ClaimedMessage, Continuation, ConversationStore,
+    LedgerError, ModelTurn, StorageCause, ToolCall, ToolCalls, ToolOutcome, Turn,
+    UNRECORDED_OUTCOME,
 };
-use hex_domain::{ChatAdapter, ChatId, Conversation, MessageText, MessageTs};
+use hex_domain::{ChatAdapter, ChatId, Conversation, ConversationId, MessageText, MessageTs};
 use rusqlite::Connection;
 use tempfile::TempDir;
 
@@ -39,11 +41,44 @@ fn request(root: &str, ts: &str, text: &str) -> ChatRequest {
     }
 }
 
-fn visible(history: &[ChatMessage]) -> Vec<(Role, &str)> {
+fn visible(history: &[ChatMessage]) -> Vec<(&str, &str)> {
     history
         .iter()
-        .map(|message| (message.role, message.text.as_str()))
+        .map(|message| match message {
+            ChatMessage::Question(text) => ("user", text.as_str()),
+            ChatMessage::Turn(Turn::Answer { text, .. }) => ("assistant", text.as_str()),
+            _ => panic!("expected a text exchange"),
+        })
         .collect()
+}
+
+fn answer(text: &str) -> ModelTurn {
+    Turn::Answer {
+        text: MessageText::parse(text).unwrap(),
+        continuation: None,
+    }
+}
+
+fn claim(
+    store: &SqliteConversationStore,
+    conversation: &Conversation,
+    busy: &[ConversationId],
+) -> Option<ClaimedMessage> {
+    store
+        .claim(
+            conversation.adapter,
+            &conversation.workspace,
+            &conversation.channel,
+            busy,
+        )
+        .unwrap()
+}
+
+fn frozen_v1(dir: &TempDir) {
+    let path = dir.path().join(FILE);
+    // Written by a3a113b7d; never regenerate it.
+    fs::write(&path, include_bytes!("fixtures/conversations-v1.sqlite")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 #[test]
@@ -52,33 +87,35 @@ fn reopening_keeps_first_text_root_and_processing_order() {
     let root = request("2.1", "2.1", "first <&>\n");
     {
         let store = SqliteConversationStore::open(dir.path()).unwrap();
+        assert!(store.accept(&root).unwrap());
         assert_eq!(
-            visible(&store.take(&root).unwrap().unwrap()),
-            [(Role::User, "first <&>\n")]
+            visible(&store.history(root.id()).unwrap()),
+            [("user", "first <&>\n")]
         );
-        store
-            .record_answer(root.id(), &MessageText::parse("answer").unwrap())
-            .unwrap();
+        store.record_turn(root.id(), 0, &answer("answer")).unwrap();
+        store.close(root.id()).unwrap();
         let older = request("2.1", "1.1", "second, unanswered");
-        store.take(&older).unwrap().unwrap();
+        assert!(store.accept(&older).unwrap());
     }
     let store = SqliteConversationStore::open(dir.path()).unwrap();
-    assert_eq!(store.take(&request("2.1", "2.1", "edited")).unwrap(), None);
-    assert_eq!(store.take(&request("3.1", "2.1", "moved")).unwrap(), None);
+    assert!(!store.accept(&request("2.1", "2.1", "edited")).unwrap());
+    assert!(!store.accept(&request("3.1", "2.1", "moved")).unwrap());
     let more = request("2.1", "4.1", "third");
+    assert!(store.accept(&more).unwrap());
     assert_eq!(
-        visible(&store.take(&more).unwrap().unwrap()),
+        visible(&store.history(more.id()).unwrap()),
         [
-            (Role::User, "first <&>\n"),
-            (Role::Assistant, "answer"),
-            (Role::User, "second, unanswered"),
-            (Role::User, "third"),
+            ("user", "first <&>\n"),
+            ("assistant", "answer"),
+            ("user", "second, unanswered"),
+            ("user", "third"),
         ]
     );
     let moved_to = request("3.1", "3.1", "other root");
+    assert!(store.accept(&moved_to).unwrap());
     assert_eq!(
-        visible(&store.take(&moved_to).unwrap().unwrap()),
-        [(Role::User, "other root")]
+        visible(&store.history(moved_to.id()).unwrap()),
+        [("user", "other root")]
     );
     assert_eq!(
         fs::metadata(dir.path().join(FILE))
@@ -113,30 +150,36 @@ fn reopening_keeps_first_text_root_and_processing_order() {
 #[test]
 fn a_frozen_version_one_database_resumes_its_history_and_deduplication() {
     let dir = private_dir();
-    let path = dir.path().join(FILE);
-    // Written by a3a113b7d; never regenerate it. A new schema version adds a fixture and an upgrade.
-    fs::write(&path, include_bytes!("fixtures/conversations-v1.sqlite")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
-
+    frozen_v1(&dir);
+    drop(SqliteConversationStore::open(dir.path()).unwrap());
     let store = SqliteConversationStore::open(dir.path()).unwrap();
+    assert_eq!(
+        claim(&store, &request("1.1", "1.1", "ignored").conversation, &[]),
+        None
+    );
     for (root, ts, text) in [
         ("1.1", "1.1", "frozen root question"),
         ("1.1", "1.2", "frozen unanswered reply"),
         ("2.1", "2.1", "frozen separate question"),
     ] {
         for text in [text, "changed text"] {
-            assert_eq!(store.take(&request(root, ts, text)).unwrap(), None, "{ts}");
+            assert!(!store.accept(&request(root, ts, text)).unwrap(), "{ts}");
         }
     }
 
     let next = request("1.1", "1.3", "new reply");
+    assert!(store.accept(&next).unwrap());
     assert_eq!(
-        visible(&store.take(&next).unwrap().unwrap()),
+        claim(&store, &next.conversation, &[]).unwrap().id,
+        next.id()
+    );
+    assert_eq!(
+        visible(&store.history(next.id()).unwrap()),
         [
-            (Role::User, "frozen root question"),
-            (Role::Assistant, "frozen root answer"),
-            (Role::User, "frozen unanswered reply"),
-            (Role::User, "new reply"),
+            ("user", "frozen root question"),
+            ("assistant", "frozen root answer"),
+            ("user", "frozen unanswered reply"),
+            ("user", "new reply"),
         ]
     );
 }
@@ -147,10 +190,11 @@ fn equal_timestamps_in_other_channels_workspaces_and_adapters_do_not_share_histo
     let root = request("1.1", "1.1", "private");
     {
         let store = SqliteConversationStore::open(dir.path()).unwrap();
-        store.take(&root).unwrap().unwrap();
+        store.accept(&root).unwrap();
         store
-            .record_answer(root.id(), &MessageText::parse("private answer").unwrap())
+            .record_turn(root.id(), 0, &answer("private answer"))
             .unwrap();
+        store.close(root.id()).unwrap();
     }
     let store = SqliteConversationStore::open(dir.path()).unwrap();
     let blank = request("1.1", "1.1", "independent");
@@ -160,57 +204,54 @@ fn equal_timestamps_in_other_channels_workspaces_and_adapters_do_not_share_histo
     other_workspace.conversation.workspace = ChatId::parse("T2").unwrap();
     let mut other_adapter = blank;
     other_adapter.conversation.adapter = OTHER;
+    assert_eq!(claim(&store, &root.conversation, &[]), None);
+    for separate in [&other_channel, &other_workspace, &other_adapter] {
+        assert!(store.accept(separate).unwrap());
+    }
+    assert_eq!(claim(&store, &root.conversation, &[]), None);
     for separate in [other_channel, other_workspace, other_adapter] {
         assert_eq!(
-            visible(&store.take(&separate).unwrap().unwrap()),
-            [(Role::User, "independent")]
+            claim(&store, &separate.conversation, &[]).unwrap().id,
+            separate.id()
+        );
+        assert_eq!(
+            visible(&store.history(separate.id()).unwrap()),
+            [("user", "independent")]
         );
     }
 }
 
 #[test]
-fn corrupt_text_or_message_id_refuses_history_without_taking_the_question() {
-    for (corruption, repair, column) in [
-        ("question = ' '", "question = 'first'", "question text"),
+fn corrupt_text_or_message_id_refuses_model_history() {
+    for (corruption, column) in [
+        ("UPDATE messages SET question = ' '", "question text"),
         (
-            "question = CAST(X'FF' AS TEXT)",
-            "question = 'first'",
+            "UPDATE messages SET question = CAST(X'FF' AS TEXT)",
             "question text",
         ),
-        ("answer = ' '", "answer = NULL", "answer text"),
-        ("id = zeroblob(16)", "id = ?1", "message id"),
+        ("UPDATE turns SET text = ' '", "answer text"),
+        (
+            "UPDATE messages SET id = zeroblob(16) WHERE position = 1",
+            "message id",
+        ),
     ] {
         let dir = private_dir();
         let root = request("1.1", "1.1", "first");
-        let store = SqliteConversationStore::open(dir.path()).unwrap();
-        store.take(&root).unwrap().unwrap();
-        drop(store);
-        let path = dir.path().join(FILE);
-        let db = Connection::open(&path).unwrap();
-        db.execute(&format!("UPDATE messages SET {corruption}"), [])
-            .unwrap();
-        drop(db);
         let next = request("1.1", "1.2", "next");
         let store = SqliteConversationStore::open(dir.path()).unwrap();
-        assert!(
-            matches!(store.take(&next), Err(LedgerError::Corrupt(found)) if found == column),
-            "{corruption} should be refused as corrupt {column}"
-        );
+        store.accept(&root).unwrap();
+        store.record_turn(root.id(), 0, &answer("answer")).unwrap();
+        store.close(root.id()).unwrap();
+        store.accept(&next).unwrap();
         drop(store);
-        let db = Connection::open(&path).unwrap();
-        let bytes = root.id().to_bytes();
-        let params: &[&dyn rusqlite::ToSql] = if repair.contains("?1") {
-            &[&bytes]
-        } else {
-            &[]
-        };
-        db.execute(&format!("UPDATE messages SET {repair}"), params)
-            .unwrap();
+        let db = Connection::open(dir.path().join(FILE)).unwrap();
+        db.pragma_update(None, "foreign_keys", false).unwrap();
+        db.execute(corruption, []).unwrap();
         drop(db);
         let store = SqliteConversationStore::open(dir.path()).unwrap();
-        assert_eq!(
-            visible(&store.take(&next).unwrap().unwrap()),
-            [(Role::User, "first"), (Role::User, "next")]
+        assert!(
+            matches!(store.history(next.id()), Err(LedgerError::Corrupt(found)) if found == column),
+            "{corruption} should be refused as corrupt {column}"
         );
     }
 }
@@ -228,7 +269,7 @@ fn another_schema_version_is_refused_unchanged() {
         SqliteConversationStore::open(dir.path()),
         Err(LedgerError::UnsupportedSchema {
             found: 42,
-            expected: 1
+            expected: 2
         })
     ));
     assert_eq!(fs::read(path).unwrap(), before);
@@ -250,7 +291,7 @@ fn a_nonempty_version_zero_database_is_refused_unchanged() {
         result,
         Err(LedgerError::UnsupportedSchema {
             found: 0,
-            expected: 1
+            expected: 2
         })
     ));
     assert_eq!(fs::read(path).unwrap(), before);
@@ -269,7 +310,7 @@ fn a_version_zero_database_with_only_an_application_id_is_refused_unchanged() {
     let error = SqliteConversationStore::open(dir.path()).err().unwrap();
     assert_eq!(
         error.to_string(),
-        "stored schema version 0 is not supported (this build reads 1)"
+        "stored schema version 0 is not supported (this build reads 2)"
     );
     assert!(
         fs::read(path).unwrap() == before,
@@ -285,14 +326,11 @@ fn a_preexisting_empty_state_file_accepts_a_question() {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
 
     let store = SqliteConversationStore::open(dir.path()).unwrap();
+    let first = request("1.1", "1.1", "first");
+    assert!(store.accept(&first).unwrap());
     assert_eq!(
-        visible(
-            &store
-                .take(&request("1.1", "1.1", "first"))
-                .unwrap()
-                .unwrap()
-        ),
-        [(Role::User, "first")]
+        visible(&store.history(first.id()).unwrap()),
+        [("user", "first")]
     );
 }
 
@@ -324,7 +362,7 @@ fn a_foreign_version_one_database_is_refused_unchanged() {
 #[test]
 fn a_version_one_database_with_a_question_skipping_trigger_is_refused_unchanged() {
     let dir = private_dir();
-    drop(SqliteConversationStore::open(dir.path()).unwrap());
+    frozen_v1(&dir);
     assert_foreign_schema_is_refused(
         &dir,
         "CREATE TRIGGER skipped BEFORE INSERT ON messages BEGIN SELECT RAISE(IGNORE); END;",
@@ -334,7 +372,7 @@ fn a_version_one_database_with_a_question_skipping_trigger_is_refused_unchanged(
 #[test]
 fn a_version_one_database_without_a_unique_message_id_is_refused_unchanged() {
     let dir = private_dir();
-    drop(SqliteConversationStore::open(dir.path()).unwrap());
+    frozen_v1(&dir);
     assert_foreign_schema_is_refused(
         &dir,
         "DROP TABLE messages;
@@ -376,12 +414,12 @@ fn assert_refusal_preserves_uncheckpointed_wal(version: i64) {
     assert!(
         matches!(
             (version, &refused),
-            (1, Err(LedgerError::Corrupt("conversation schema")))
+            (1 | 2, Err(LedgerError::Corrupt("conversation schema")))
                 | (
                     42,
                     Err(LedgerError::UnsupportedSchema {
                         found: 42,
-                        expected: 1
+                        expected: 2
                     })
                 )
         ),
@@ -407,6 +445,11 @@ fn another_version_is_refused_without_checkpointing_its_wal() {
 #[test]
 fn a_foreign_version_one_database_is_refused_without_checkpointing_its_wal() {
     assert_refusal_preserves_uncheckpointed_wal(1);
+}
+
+#[test]
+fn a_foreign_version_two_database_is_refused_without_checkpointing_its_wal() {
+    assert_refusal_preserves_uncheckpointed_wal(2);
 }
 
 #[test]
@@ -453,30 +496,165 @@ fn a_fifo_at_the_state_file_is_refused_without_blocking() {
 }
 
 #[test]
-fn only_a_taken_unanswered_message_accepts_an_answer() {
+fn only_an_accepted_working_message_accepts_an_answer() {
     let dir = private_dir();
     let root = request("1.1", "1.1", "question");
     let next = request("1.1", "1.2", "next");
     let store = SqliteConversationStore::open(dir.path()).unwrap();
-    let first = MessageText::parse("first answer").unwrap();
-    let other = MessageText::parse("not recorded").unwrap();
-
-    let not_taken = store.record_answer(next.id(), &other);
-    store.take(&root).unwrap().unwrap();
-    store.record_answer(root.id(), &first).unwrap();
-    let already_answered = store.record_answer(root.id(), &other);
-
-    assert!(matches!(not_taken, Err(LedgerError::Corrupt(_))));
-    assert!(matches!(already_answered, Err(LedgerError::Corrupt(_))));
+    assert!(matches!(
+        store.record_turn(next.id(), 0, &answer("unrecorded")),
+        Err(LedgerError::Corrupt(_))
+    ));
+    assert!(store.accept(&root).unwrap());
+    store
+        .record_turn(root.id(), 0, &answer("first answer"))
+        .unwrap();
+    assert!(matches!(
+        store.record_turn(root.id(), 1, &answer("unrecorded")),
+        Err(LedgerError::Corrupt(_))
+    ));
     drop(store);
     let store = SqliteConversationStore::open(dir.path()).unwrap();
+    assert!(store.accept(&next).unwrap());
     assert_eq!(
-        visible(&store.take(&next).unwrap().unwrap()),
+        visible(&store.history(next.id()).unwrap()),
         [
-            (Role::User, "question"),
-            (Role::Assistant, "first answer"),
-            (Role::User, "next"),
+            ("user", "question"),
+            ("assistant", "first answer"),
+            ("user", "next"),
         ]
+    );
+}
+
+#[test]
+fn claim_skips_busy_conversations_and_history_excludes_later_messages() {
+    let dir = private_dir();
+    let first = request("1.1", "1.1", "first");
+    let second = request("1.1", "1.2", "second");
+    let other = request("2.1", "2.1", "other");
+    let store = SqliteConversationStore::open(dir.path()).unwrap();
+    for request in [&first, &second, &other] {
+        assert!(store.accept(request).unwrap());
+    }
+    let busy = ConversationId::derive(&first.conversation);
+    assert_eq!(
+        claim(&store, &first.conversation, &[]).unwrap().id,
+        first.id()
+    );
+    assert_eq!(
+        claim(&store, &first.conversation, &[busy]).unwrap().id,
+        other.id()
+    );
+    assert_eq!(
+        visible(&store.history(first.id()).unwrap()),
+        [("user", "first")]
+    );
+    store.record_failure(first.id()).unwrap();
+    store.close(first.id()).unwrap();
+    assert_eq!(
+        claim(&store, &first.conversation, &[]).unwrap().id,
+        second.id()
+    );
+}
+
+#[test]
+fn checkpoints_round_trip_and_terminal_failure_completes_only_pending_calls() {
+    let dir = private_dir();
+    let first = request("1.1", "1.1", "first");
+    let continuation = Continuation {
+        format: "anthropic:m".into(),
+        data: r#"[{"type":"thinking","signature":"sample"}]"#.into(),
+    };
+    let calls = [
+        ToolCall {
+            provider_id: "one".into(),
+            name: "test".into(),
+            arguments: r#"{"c":1}"#.into(),
+        },
+        ToolCall {
+            provider_id: "two".into(),
+            name: "test".into(),
+            arguments: r#"{"c":2}"#.into(),
+        },
+    ];
+    {
+        let store = SqliteConversationStore::open(dir.path()).unwrap();
+        assert!(store.accept(&first).unwrap());
+        store
+            .record_turn(
+                first.id(),
+                0,
+                &Turn::Tools {
+                    text: Some(MessageText::parse("before tools").unwrap()),
+                    calls: ToolCalls::new(calls.to_vec()).unwrap(),
+                    continuation: Some(continuation.clone()),
+                },
+            )
+            .unwrap();
+        store
+            .record_outcome(first.id(), 0, 0, &ToolOutcome::Succeeded("effect".into()))
+            .unwrap();
+        for _ in 0..4 {
+            store.count_attempt(first.id()).unwrap();
+        }
+    }
+    let store = SqliteConversationStore::open(dir.path()).unwrap();
+    let progress = store.load(first.id()).unwrap();
+    assert_eq!(progress.attempts, 4);
+    assert!(matches!(
+        store.count_attempt(first.id()),
+        Err(LedgerError::Corrupt(_))
+    ));
+    let ChatState::Working(turns) = progress.state else {
+        panic!("expected working")
+    };
+    let [
+        Turn::Tools {
+            text,
+            calls: recorded,
+            continuation: opaque,
+        },
+    ] = turns.as_slice()
+    else {
+        panic!("expected tools")
+    };
+    assert_eq!(text.as_ref().unwrap().as_str(), "before tools");
+    assert_eq!(*opaque, Some(continuation));
+    assert_eq!(recorded.as_slice()[0].call, calls[0]);
+    assert_eq!(recorded.as_slice()[1].call, calls[1]);
+    assert_eq!(
+        recorded.as_slice()[0].outcome,
+        Some(ToolOutcome::Succeeded("effect".into()))
+    );
+    assert_eq!(recorded.as_slice()[1].outcome, None);
+    assert!(matches!(
+        store.record_outcome(first.id(), 0, 0, &ToolOutcome::Failed("late".into())),
+        Err(LedgerError::Corrupt(_))
+    ));
+    assert_eq!(store.record_failure(first.id()).unwrap(), 0);
+    assert_eq!(
+        store.load(first.id()).unwrap().state,
+        ChatState::Replying(None)
+    );
+    store.close(first.id()).unwrap();
+    let next = request("1.1", "1.2", "next");
+    store.accept(&next).unwrap();
+    let history = store.history(next.id()).unwrap();
+    let [
+        ChatMessage::Question(_),
+        ChatMessage::Turn(Turn::Tools { calls, .. }),
+        ChatMessage::Question(_),
+    ] = history.as_slice()
+    else {
+        panic!("expected completed exchange and no apology")
+    };
+    assert_eq!(
+        calls.as_slice()[0].outcome,
+        Some(ToolOutcome::Succeeded("effect".into()))
+    );
+    assert_eq!(
+        calls.as_slice()[1].outcome,
+        Some(ToolOutcome::Failed(UNRECORDED_OUTCOME.into()))
     );
 }
 

@@ -1,26 +1,29 @@
-//! Private Conversation history. Each taken question has at most one answer; a duplicate
-//! changes neither its original text nor the Conversation it belongs to.
+//! Private Conversation state. Questions and model, tool and reply checkpoints commit separately.
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use hex_application::{
-    ChatMessage, ChatRequest, ConversationStore, LedgerError, Role, StorageCause,
+    ChatMessage, ChatProgress, ChatRequest, ChatState, ClaimedMessage, Continuation,
+    ConversationStore, LedgerError, ModelTurn, RecordedCall, RecordedTurn, StorageCause, ToolCall,
+    ToolCalls, ToolOutcome, Turn, UNRECORDED_OUTCOME,
 };
-use hex_domain::{ConversationId, MessageId, MessageText};
-use rusqlite::Connection;
+use hex_domain::{
+    ChatAdapter, ChatId, Conversation, ConversationId, MessageId, MessageText, MessageTs,
+};
 use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OptionalExtension, Row};
 
 use crate::control::euid;
-use crate::ledger::{id, open_exclusive, storage, text};
+use crate::ledger::{id, open_exclusive_checked, storage, text};
 use crate::private_state::private_file;
 
 const FILE: &str = "conversations.sqlite";
-const SCHEMA_VERSION: i64 = 1;
-// Startup compares SQLite's stored SQL verbatim: even whitespace changes need a new version and upgrade.
-const SCHEMA: &str = "
+const SCHEMA_VERSION: i64 = 2;
+// Stored SQL is compared verbatim. Keep the frozen v1 text, including whitespace.
+const CONVERSATIONS_SCHEMA: &str = "
 CREATE TABLE conversations (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     adapter TEXT NOT NULL,
@@ -28,6 +31,8 @@ CREATE TABLE conversations (
     channel TEXT NOT NULL,
     root TEXT NOT NULL
 ) STRICT;
+";
+const WORK_V1: &str = "
 CREATE TABLE messages (
     position INTEGER PRIMARY KEY,
     id BLOB NOT NULL UNIQUE CHECK (length(id) = 16),
@@ -36,18 +41,54 @@ CREATE TABLE messages (
     answer TEXT
 ) STRICT;
 CREATE INDEX messages_by_conversation ON messages (conversation);
-PRAGMA user_version = 1;
+";
+const WORK_V2: &str = "
+CREATE TABLE messages (
+    position INTEGER PRIMARY KEY,
+    id BLOB NOT NULL UNIQUE CHECK (length(id) = 16),
+    conversation BLOB NOT NULL REFERENCES conversations (id),
+    question TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'working' CHECK (state IN ('working', 'replying', 'closed')),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 4),
+    failed INTEGER NOT NULL DEFAULT 0 CHECK (failed IN (0, 1)),
+    CHECK (state != 'working' OR failed = 0)
+) STRICT;
+CREATE INDEX messages_by_conversation ON messages (conversation, position);
+CREATE INDEX open_messages_by_conversation ON messages (conversation, position) WHERE state != 'closed';
+CREATE TABLE turns (
+    message BLOB NOT NULL REFERENCES messages (id),
+    position INTEGER NOT NULL CHECK (position BETWEEN 0 AND 7),
+    kind TEXT NOT NULL CHECK (kind IN ('answer', 'tools')),
+    text TEXT,
+    format TEXT,
+    continuation TEXT,
+    CHECK (kind != 'answer' OR text IS NOT NULL),
+    CHECK ((format IS NULL) = (continuation IS NULL)),
+    PRIMARY KEY (message, position)
+) STRICT;
+CREATE TABLE calls (
+    message BLOB NOT NULL,
+    turn INTEGER NOT NULL,
+    position INTEGER NOT NULL CHECK (position BETWEEN 0 AND 4294967295),
+    provider_id TEXT NOT NULL CHECK (length(provider_id) > 0),
+    name TEXT NOT NULL,
+    arguments TEXT NOT NULL,
+    outcome_kind TEXT CHECK (outcome_kind IN ('succeeded', 'failed')),
+    outcome TEXT,
+    CHECK ((outcome_kind IS NULL) = (outcome IS NULL)),
+    UNIQUE (message, turn, provider_id),
+    PRIMARY KEY (message, turn, position),
+    FOREIGN KEY (message, turn) REFERENCES turns (message, position)
+) STRICT;
 ";
 
-const CHECK_DUPLICATE: &str = "SELECT EXISTS (SELECT 1 FROM messages WHERE id = ?1)";
-const INSERT_CONVERSATION: &str =
-    "INSERT INTO conversations (id, adapter, workspace, channel, root)
-    VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (id) DO NOTHING";
-const INSERT_QUESTION: &str =
-    "INSERT INTO messages (id, conversation, question) VALUES (?1, ?2, ?3)";
-const UPDATE_ANSWER: &str = "UPDATE messages SET answer = ?2 WHERE id = ?1 AND answer IS NULL";
-const SELECT_HISTORY: &str =
-    "SELECT id, question, answer FROM messages WHERE conversation = ?1 ORDER BY position";
+const CLAIM: &str = "SELECT m.id, c.id, c.root
+    FROM messages m JOIN conversations c ON m.conversation = c.id
+    WHERE c.adapter = ?1 AND c.workspace = ?2 AND c.channel = ?3 AND m.state != 'closed'
+        AND NOT EXISTS (SELECT 1 FROM messages earlier
+            WHERE earlier.conversation = m.conversation AND earlier.state != 'closed'
+                AND earlier.position < m.position)
+    ORDER BY m.position";
 
 pub struct SqliteConversationStore {
     connection: Mutex<Connection>,
@@ -65,50 +106,62 @@ impl SqliteConversationStore {
         if metadata.mode() & 0o777 != 0o600 {
             return Err(private(StorageCause::PermissionDenied));
         }
-        let connection = open_exclusive(&path, SCHEMA, SCHEMA_VERSION, None)?;
-        let during = "check the conversation schema";
-        let expected = Connection::open_in_memory().map_err(storage(during))?;
-        expected.execute_batch(SCHEMA).map_err(storage(during))?;
-        if schema_sql(&connection).map_err(storage(during))?
-            != schema_sql(&expected).map_err(storage(during))?
-        {
-            return Err(LedgerError::Corrupt("conversation schema"));
-        }
+        let schema = format!("{CONVERSATIONS_SCHEMA}{WORK_V2}PRAGMA user_version = 2;");
+        let connection =
+            open_exclusive_checked(&path, &schema, SCHEMA_VERSION, true, |tx, found| {
+                if found == 1 {
+                    check_schema(tx, &format!("{CONVERSATIONS_SCHEMA}{WORK_V1}"))?;
+                    tx.execute_batch(&format!(
+                        "
+                    ALTER TABLE messages RENAME TO messages_v1;
+                    DROP INDEX messages_by_conversation;
+                    {WORK_V2}
+                    INSERT INTO messages (position, id, conversation, question, state)
+                        SELECT position, id, conversation, question, 'closed' FROM messages_v1;
+                    INSERT INTO turns (message, position, kind, text)
+                        SELECT id, 0, 'answer', answer FROM messages_v1 WHERE answer IS NOT NULL;
+                    DROP TABLE messages_v1;
+                    PRAGMA user_version = 2;"
+                    ))
+                    .map_err(storage("upgrade the conversation schema"))?;
+                }
+                check_schema(tx, &schema)
+            })?;
         Ok(Self {
             connection: Mutex::new(connection),
         })
     }
-}
 
-fn schema_sql(connection: &Connection) -> rusqlite::Result<Vec<Option<String>>> {
-    let mut statement = connection
-        .prepare("SELECT sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY name")?;
-    statement.query_map([], |row| row.get(0))?.collect()
-}
-
-impl ConversationStore for SqliteConversationStore {
-    fn take(&self, request: &ChatRequest) -> Result<Option<Vec<ChatMessage>>, LedgerError> {
-        let mut connection = self
-            .connection
+    fn connection(&self) -> MutexGuard<'_, Connection> {
+        self.connection
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Commits a new question, returning false if the message ID already exists.
+    pub fn accept(&self, request: &ChatRequest) -> Result<bool, LedgerError> {
+        let mut connection = self.connection();
         let tx = connection
             .transaction()
-            .map_err(storage("start taking a message"))?;
+            .map_err(storage("start accepting a message"))?;
         let message = request.id().to_bytes();
         let duplicate: bool = tx
-            .query_row(CHECK_DUPLICATE, [message], |row| row.get(0))
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM messages WHERE id = ?1)",
+                [message],
+                |row| row.get(0),
+            )
             .map_err(storage("check for a duplicate message"))?;
         if duplicate {
-            return Ok(None);
+            return Ok(false);
         }
-
         let conversation = &request.conversation;
-        let key = ConversationId::derive(conversation);
+        let key = ConversationId::derive(conversation).to_bytes();
         tx.execute(
-            INSERT_CONVERSATION,
+            "INSERT INTO conversations (id, adapter, workspace, channel, root)
+             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (id) DO NOTHING",
             (
-                key.to_bytes(),
+                key,
                 conversation.adapter.as_str(),
                 conversation.workspace.as_str(),
                 conversation.channel.as_str(),
@@ -117,50 +170,386 @@ impl ConversationStore for SqliteConversationStore {
         )
         .map_err(storage("record a conversation"))?;
         tx.execute(
-            INSERT_QUESTION,
-            (message, key.to_bytes(), request.text.as_str()),
+            "INSERT INTO messages (id, conversation, question) VALUES (?1, ?2, ?3)",
+            (message, key, request.text.as_str()),
         )
         .map_err(storage("record a question"))?;
-        let messages = history(&tx, key)?;
         tx.commit().map_err(storage("commit the question"))?;
-        Ok(Some(messages))
+        Ok(true)
     }
 
-    fn record_answer(&self, id: MessageId, text: &MessageText) -> Result<(), LedgerError> {
-        let connection = self
-            .connection
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let updated = connection
-            .execute(UPDATE_ANSWER, (id.to_bytes(), text.as_str()))
-            .map_err(storage("record an answer"))?;
-        if updated == 0 {
-            return Err(LedgerError::Corrupt("unanswered message"));
+    /// Finds the oldest claimable message. The scheduler serializes this with changes to `busy`.
+    pub fn claim(
+        &self,
+        adapter: ChatAdapter,
+        workspace: &ChatId,
+        channel: &ChatId,
+        busy: &[ConversationId],
+    ) -> Result<Option<ClaimedMessage>, LedgerError> {
+        let connection = self.connection();
+        let during = "find pending messages";
+        let mut statement = connection.prepare(CLAIM).map_err(storage(during))?;
+        let mut rows = statement
+            .query((adapter.as_str(), workspace.as_str(), channel.as_str()))
+            .map_err(storage(during))?;
+        while let Some(row) = rows.next().map_err(storage(during))? {
+            let key = id(
+                column(row, 1, during)?,
+                ConversationId::from_bytes,
+                "conversation id",
+            )?;
+            if busy.contains(&key) {
+                continue;
+            }
+            let root = MessageTs::parse(text(column(row, 2, during)?, "conversation root")?)
+                .map_err(|_| LedgerError::Corrupt("conversation root"))?;
+            let conversation = Conversation {
+                adapter,
+                workspace: workspace.clone(),
+                channel: channel.clone(),
+                root,
+            };
+            if ConversationId::derive(&conversation) != key {
+                return Err(LedgerError::Corrupt("conversation id"));
+            }
+            let id = id(column(row, 0, during)?, MessageId::from_bytes, "message id")?;
+            return Ok(Some(ClaimedMessage { id, conversation }));
         }
-        Ok(())
+        Ok(None)
     }
 }
 
-fn history(connection: &Connection, key: ConversationId) -> Result<Vec<ChatMessage>, LedgerError> {
-    let during = "read conversation history";
-    let mut statement = connection
-        .prepare(SELECT_HISTORY)
+type SchemaEntry = (String, String, String, Option<String>);
+
+fn check_schema(connection: &Connection, schema: &str) -> Result<(), LedgerError> {
+    let during = "check the conversation schema";
+    fn schema_sql(connection: &Connection) -> rusqlite::Result<Vec<SchemaEntry>> {
+        connection
+            .prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name")?
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect()
+    }
+    let expected = Connection::open_in_memory().map_err(storage(during))?;
+    expected.execute_batch(schema).map_err(storage(during))?;
+    if schema_sql(connection).map_err(storage(during))?
+        != schema_sql(&expected).map_err(storage(during))?
+    {
+        return Err(LedgerError::Corrupt("conversation schema"));
+    }
+    Ok(())
+}
+
+impl ConversationStore for SqliteConversationStore {
+    fn load(&self, message: MessageId) -> Result<ChatProgress, LedgerError> {
+        let connection = self.connection();
+        let during = "load message progress";
+        let message = message.to_bytes();
+        let (state, attempts, failed): (String, u32, bool) = connection
+            .query_row(
+                "SELECT state, attempts, failed FROM messages WHERE id = ?1 AND state != 'closed'",
+                [message],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(storage(during))?
+            .ok_or(LedgerError::Corrupt("open message"))?;
+        let state = match (state.as_str(), failed) {
+            ("working", false) => ChatState::Working(turns(&connection, message)?),
+            ("replying", true) => ChatState::Replying(None),
+            ("replying", false) => {
+                let mut statement = connection.prepare(
+                    "SELECT kind, text FROM turns WHERE message = ?1 ORDER BY position DESC LIMIT 1",
+                ).map_err(storage(during))?;
+                let mut rows = statement.query([message]).map_err(storage(during))?;
+                let row = rows
+                    .next()
+                    .map_err(storage(during))?
+                    .ok_or(LedgerError::Corrupt("answer turn"))?;
+                if text(column(row, 0, during)?, "turn kind")? != "answer" {
+                    return Err(LedgerError::Corrupt("answer turn"));
+                }
+                ChatState::Replying(Some(message_text(column(row, 1, during)?, "answer text")?))
+            }
+            _ => return Err(LedgerError::Corrupt("message state")),
+        };
+        Ok(ChatProgress { attempts, state })
+    }
+
+    fn history(&self, through: MessageId) -> Result<Vec<ChatMessage>, LedgerError> {
+        let connection = self.connection();
+        let during = "read conversation history";
+        let mut statement = connection
+            .prepare(
+                "SELECT m.id, m.question FROM messages m JOIN messages target
+             ON m.conversation = target.conversation AND m.position <= target.position
+             WHERE target.id = ?1 ORDER BY m.position",
+            )
+            .map_err(storage(during))?;
+        let mut rows = statement
+            .query([through.to_bytes()])
+            .map_err(storage(during))?;
+        let mut messages = Vec::new();
+        while let Some(row) = rows.next().map_err(storage(during))? {
+            let message = id(column(row, 0, during)?, MessageId::from_bytes, "message id")?;
+            messages.push(ChatMessage::Question(message_text(
+                column(row, 1, during)?,
+                "question text",
+            )?));
+            messages.extend(
+                turns(&connection, message.to_bytes())?
+                    .into_iter()
+                    .map(ChatMessage::Turn),
+            );
+        }
+        if messages.is_empty() {
+            return Err(LedgerError::Corrupt("message history"));
+        }
+        Ok(messages)
+    }
+
+    fn count_attempt(&self, id: MessageId) -> Result<(), LedgerError> {
+        changed(self.connection().execute(
+            "UPDATE messages SET attempts = attempts + 1 WHERE id = ?1 AND state != 'closed' AND attempts < 4",
+            [id.to_bytes()],
+        ), "count a chat attempt", "attemptable message")
+    }
+
+    fn record_turn(
+        &self,
+        id: MessageId,
+        position: u32,
+        turn: &ModelTurn,
+    ) -> Result<(), LedgerError> {
+        let during = "record a model turn";
+        let mut connection = self.connection();
+        let tx = connection.transaction().map_err(storage(during))?;
+        let message = id.to_bytes();
+        let (kind, body, calls, continuation) = match turn {
+            Turn::Answer { text, continuation } => ("answer", Some(text), &[][..], continuation),
+            Turn::Tools {
+                text,
+                calls,
+                continuation,
+            } => ("tools", text.as_ref(), calls.as_slice(), continuation),
+        };
+        let (format, data) = continuation.as_ref().map_or((None, None), |value| {
+            (Some(value.format.as_str()), Some(value.data.as_str()))
+        });
+        changed(
+            tx.execute(
+                "INSERT INTO turns (message, position, kind, text, format, continuation)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6 FROM messages WHERE id = ?1 AND state = 'working'
+               AND ?2 = coalesce((SELECT max(position) + 1 FROM turns WHERE message = ?1), 0)
+               AND NOT EXISTS (SELECT 1 FROM calls WHERE message = ?1 AND outcome IS NULL)",
+                (
+                    message,
+                    position,
+                    kind,
+                    body.map(MessageText::as_str),
+                    format,
+                    data,
+                ),
+            ),
+            during,
+            "next model turn",
+        )?;
+        if !calls.is_empty() {
+            let mut insert = tx
+                .prepare(
+                    "INSERT INTO calls (message, turn, position, provider_id, name, arguments)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .map_err(storage(during))?;
+            for (index, call) in calls.iter().enumerate() {
+                let index =
+                    u32::try_from(index).map_err(|_| LedgerError::Corrupt("call position"))?;
+                insert
+                    .execute((
+                        message,
+                        position,
+                        index,
+                        &call.provider_id,
+                        &call.name,
+                        &call.arguments,
+                    ))
+                    .map_err(storage(during))?;
+            }
+        }
+        let state = if kind == "answer" {
+            "replying"
+        } else {
+            "working"
+        };
+        tx.execute(
+            "UPDATE messages SET state = ?2, attempts = 0 WHERE id = ?1",
+            (message, state),
+        )
         .map_err(storage(during))?;
-    let mut rows = statement.query([key.to_bytes()]).map_err(storage(during))?;
-    let mut messages = Vec::new();
-    while let Some(row) = rows.next().map_err(storage(during))? {
-        let column = |i| row.get_ref(i).map_err(storage(during));
-        id(column(0)?, MessageId::from_bytes, "message id")?;
-        messages.push(turn(Role::User, column(1)?, "question text")?);
-        let answer = column(2)?;
-        if answer != ValueRef::Null {
-            messages.push(turn(Role::Assistant, answer, "answer text")?);
-        }
+        tx.commit().map_err(storage(during))
     }
-    Ok(messages)
+
+    fn record_outcome(
+        &self,
+        id: MessageId,
+        turn: u32,
+        call: u32,
+        outcome: &ToolOutcome,
+    ) -> Result<(), LedgerError> {
+        let during = "record a tool outcome";
+        let mut connection = self.connection();
+        let tx = connection.transaction().map_err(storage(during))?;
+        let message = id.to_bytes();
+        let (kind, body) = match outcome {
+            ToolOutcome::Succeeded(body) => ("succeeded", body),
+            ToolOutcome::Failed(body) => ("failed", body),
+        };
+        changed(
+            tx.execute(
+                "UPDATE calls SET outcome_kind = ?4, outcome = ?5
+             WHERE message = ?1 AND turn = ?2 AND position = ?3 AND outcome IS NULL
+                AND (SELECT state FROM messages WHERE id = ?1) = 'working'",
+                (message, turn, call, kind, body),
+            ),
+            during,
+            "pending tool call",
+        )?;
+        tx.execute("UPDATE messages SET attempts = 0 WHERE id = ?1", [message])
+            .map_err(storage(during))?;
+        tx.commit().map_err(storage(during))
+    }
+
+    fn record_failure(&self, id: MessageId) -> Result<u32, LedgerError> {
+        let during = "record a chat failure";
+        let mut connection = self.connection();
+        let tx = connection.transaction().map_err(storage(during))?;
+        let message = id.to_bytes();
+        let attempts = tx.query_row(
+            "UPDATE messages SET state = 'replying', attempts = CASE WHEN failed THEN attempts ELSE 0 END, failed = 1
+             WHERE id = ?1 AND state != 'closed' RETURNING attempts",
+            [message], |row| row.get(0),
+        ).optional().map_err(storage(during))?.ok_or(LedgerError::Corrupt("open message"))?;
+        tx.execute(
+            "UPDATE calls SET outcome_kind = 'failed', outcome = ?2 WHERE message = ?1 AND outcome IS NULL",
+            (message, UNRECORDED_OUTCOME),
+        ).map_err(storage(during))?;
+        tx.commit().map_err(storage(during))?;
+        Ok(attempts)
+    }
+
+    fn close(&self, id: MessageId) -> Result<(), LedgerError> {
+        changed(self.connection().execute(
+            "UPDATE messages SET state = 'closed', attempts = 0 WHERE id = ?1 AND state = 'replying'",
+            [id.to_bytes()],
+        ), "close a chat message", "replying message")
+    }
 }
 
-fn turn(role: Role, value: ValueRef<'_>, what: &'static str) -> Result<ChatMessage, LedgerError> {
-    let text = MessageText::parse(text(value, what)?).map_err(|_| LedgerError::Corrupt(what))?;
-    Ok(ChatMessage { role, text })
+fn changed(
+    rows: rusqlite::Result<usize>,
+    during: &'static str,
+    what: &'static str,
+) -> Result<(), LedgerError> {
+    if rows.map_err(storage(during))? == 1 {
+        Ok(())
+    } else {
+        Err(LedgerError::Corrupt(what))
+    }
+}
+
+fn column<'a>(
+    row: &'a Row<'_>,
+    index: usize,
+    during: &'static str,
+) -> Result<ValueRef<'a>, LedgerError> {
+    row.get_ref(index).map_err(storage(during))
+}
+
+fn message_text(value: ValueRef<'_>, what: &'static str) -> Result<MessageText, LedgerError> {
+    MessageText::parse(text(value, what)?).map_err(|_| LedgerError::Corrupt(what))
+}
+
+fn turns(connection: &Connection, message: [u8; 16]) -> Result<Vec<RecordedTurn>, LedgerError> {
+    let during = "read model turns";
+    let mut statement = connection.prepare(
+        "SELECT position, kind, text, format, continuation FROM turns WHERE message = ?1 ORDER BY position",
+    ).map_err(storage(during))?;
+    let mut rows = statement.query([message]).map_err(storage(during))?;
+    let mut turns = Vec::new();
+    while let Some(row) = rows.next().map_err(storage(during))? {
+        let value = |i| column(row, i, during);
+        let position: u32 = row.get(0).map_err(storage(during))?;
+        if position as usize != turns.len() {
+            return Err(LedgerError::Corrupt("turn position"));
+        }
+        let continuation = match (value(3)?, value(4)?) {
+            (ValueRef::Null, ValueRef::Null) => None,
+            (format, data) => Some(Continuation {
+                format: text(format, "continuation format")?.into(),
+                data: text(data, "continuation data")?.into(),
+            }),
+        };
+        let body = value(2)?;
+        turns.push(match text(value(1)?, "turn kind")? {
+            "answer" => Turn::Answer {
+                text: message_text(body, "answer text")?,
+                continuation,
+            },
+            "tools" => Turn::Tools {
+                text: if body == ValueRef::Null {
+                    None
+                } else {
+                    Some(message_text(body, "turn text")?)
+                },
+                calls: calls(connection, message, position)?,
+                continuation,
+            },
+            _ => return Err(LedgerError::Corrupt("turn kind")),
+        });
+    }
+    Ok(turns)
+}
+
+fn calls(
+    connection: &Connection,
+    message: [u8; 16],
+    turn: u32,
+) -> Result<ToolCalls<RecordedCall>, LedgerError> {
+    let during = "read tool calls";
+    let mut statement = connection
+        .prepare(
+            "SELECT position, provider_id, name, arguments, outcome_kind, outcome
+         FROM calls WHERE message = ?1 AND turn = ?2 ORDER BY position",
+        )
+        .map_err(storage(during))?;
+    let mut rows = statement.query((message, turn)).map_err(storage(during))?;
+    let mut calls = Vec::new();
+    while let Some(row) = rows.next().map_err(storage(during))? {
+        let value = |i| column(row, i, during);
+        let position: u32 = row.get(0).map_err(storage(during))?;
+        if position as usize != calls.len() {
+            return Err(LedgerError::Corrupt("call position"));
+        }
+        let outcome = match (value(4)?, value(5)?) {
+            (ValueRef::Null, ValueRef::Null) => None,
+            (kind, body) => {
+                let body = text(body, "tool outcome")?.into();
+                Some(match text(kind, "tool outcome kind")? {
+                    "succeeded" => ToolOutcome::Succeeded(body),
+                    "failed" => ToolOutcome::Failed(body),
+                    _ => return Err(LedgerError::Corrupt("tool outcome kind")),
+                })
+            }
+        };
+        calls.push(RecordedCall {
+            call: ToolCall {
+                provider_id: text(value(1)?, "provider call id")?.into(),
+                name: text(value(2)?, "tool name")?.into(),
+                arguments: text(value(3)?, "tool arguments")?.into(),
+            },
+            outcome,
+        });
+    }
+    ToolCalls::new(calls).ok_or(LedgerError::Corrupt("tool turn without calls"))
 }

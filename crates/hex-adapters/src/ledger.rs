@@ -95,6 +95,25 @@ pub(crate) fn open_exclusive(
     version: i64,
     upgrade_v1: Option<SchemaUpgrade>,
 ) -> Result<Connection, LedgerError> {
+    open_exclusive_checked(path, schema, version, upgrade_v1.is_some(), |tx, found| {
+        if let Some(upgrade) = upgrade_v1.filter(|_| matches!(found, 0 | 1)) {
+            upgrade(tx)?;
+        }
+        Ok(())
+    })
+}
+
+/// Opens and locks the state file as in [`open_exclusive`]. Runs `prepare` inside
+/// the exclusive transaction for each accepted version, after creating `schema`
+/// when needed. Accepts version one in addition to the current and empty versions
+/// only when `accept_v1` is set.
+pub(crate) fn open_exclusive_checked(
+    path: &Path,
+    schema: &str,
+    version: i64,
+    accept_v1: bool,
+    prepare: impl FnOnce(&Transaction<'_>, i64) -> Result<(), LedgerError>,
+) -> Result<Connection, LedgerError> {
     let connection = Connection::open(path).map_err(storage("open the state file"))?;
     // Refusing a file with an uncheckpointed WAL must not checkpoint it on close.
     // Even after a clean close, a WAL can contain committed data needed for backups.
@@ -153,14 +172,13 @@ pub(crate) fn open_exclusive(
             .map_err(storage("create the schema"))?;
     }
     drop(auto_vacuum);
-    if let Some(upgrade) = upgrade_v1.filter(|_| matches!(found, 0 | 1)) {
-        upgrade(&tx)?;
-    } else if found != 0 && found != version {
+    if found != 0 && found != version && !(accept_v1 && found == 1) {
         return Err(LedgerError::UnsupportedSchema {
             found,
             expected: version,
         });
     }
+    prepare(&tx, found)?;
     tx.commit().map_err(storage("open the schema"))?;
     Ok(connection)
 }
