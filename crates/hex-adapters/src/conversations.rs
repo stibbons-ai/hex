@@ -152,8 +152,8 @@ impl SqliteConversationStore {
     }
 
     /// Commits a new question, returning false if the message ID already exists.
-    /// Refuses new questions if prior messages refer to a missing Conversation row
-    /// or the Conversation row is stored under a wrong ID.
+    /// Refuses new questions if an existing Conversation's row is missing, has the wrong ID,
+    /// or its ID points to a different thread.
     pub fn accept(&self, request: &ChatRequest) -> Result<bool, LedgerError> {
         let mut connection = self.connection()?;
         let tx = connection
@@ -202,6 +202,18 @@ impl SqliteConversationStore {
                     |row| row.get::<_, bool>(0),
                 )
                 .map_err(storage("check for a miskeyed conversation"))?
+        {
+            return Err(LedgerError::Corrupt("conversation id"));
+        }
+        if inserted == 0
+            && !tx
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM conversations
+                     WHERE id = ?1 AND adapter = ?2 AND workspace = ?3 AND channel = ?4 AND root = ?5)",
+                    coordinates,
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(storage("check the keyed conversation"))?
         {
             return Err(LedgerError::Corrupt("conversation id"));
         }

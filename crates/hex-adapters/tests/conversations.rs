@@ -83,10 +83,15 @@ fn frozen_v1(dir: &TempDir) {
 
 #[test]
 fn damaged_oldest_conversation_does_not_hide_healthy_work() {
-    for damaged_root in ["bad", "3.1"] {
+    for edit in [
+        "UPDATE conversations SET root = 'bad' WHERE root = '1.1'",
+        "UPDATE conversations SET root = '3.1' WHERE root = '1.1'",
+        "UPDATE conversations SET channel = 'D2' WHERE root = '1.1'",
+    ] {
         let dir = private_dir();
         let first = request("1.1", "1.1", "damaged");
         let later = request("1.1", "1.2", "blocked");
+        let new_reply = request("1.1", "1.3", "refused");
         let healthy = request("2.1", "2.1", "healthy");
         {
             let store = SqliteConversationStore::open(dir.path()).unwrap();
@@ -95,15 +100,14 @@ fn damaged_oldest_conversation_does_not_hide_healthy_work() {
             }
         }
         let path = dir.path().join(FILE);
-        Connection::open(&path)
-            .unwrap()
-            .execute(
-                "UPDATE conversations SET root = ?1 WHERE root = '1.1'",
-                [damaged_root],
-            )
-            .unwrap();
+        Connection::open(&path).unwrap().execute(edit, []).unwrap();
         let before = fs::read(&path).unwrap();
         let store = SqliteConversationStore::open(dir.path()).unwrap();
+        let admitted = store.accept(&new_reply);
+        assert!(
+            matches!(admitted, Err(LedgerError::Corrupt("conversation id"))),
+            "{edit}: {admitted:?}"
+        );
         assert_eq!(
             claim(&store, &healthy.conversation, &[]).unwrap().id,
             healthy.id()
@@ -115,14 +119,31 @@ fn damaged_oldest_conversation_does_not_hide_healthy_work() {
     }
 }
 
-fn move_parent(dir: &TempDir, key: [u8; 16]) {
+fn delete_parent(dir: &TempDir) {
     let db = Connection::open(dir.path().join(FILE)).unwrap();
     db.pragma_update(None, "foreign_keys", false).unwrap();
     assert_eq!(
-        db.execute("UPDATE conversations SET id = ?1 WHERE root = '1.1'", [key],)
+        db.execute("DELETE FROM conversations WHERE root = '1.1'", [])
             .unwrap(),
         1
     );
+}
+
+fn reinsert_parent(dir: &TempDir, conversation: &Conversation) {
+    Connection::open(dir.path().join(FILE))
+        .unwrap()
+        .execute(
+            "INSERT INTO conversations (id, adapter, workspace, channel, root)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            (
+                ConversationId::derive(conversation).to_bytes(),
+                conversation.adapter.as_str(),
+                conversation.workspace.as_str(),
+                conversation.channel.as_str(),
+                conversation.root.as_str(),
+            ),
+        )
+        .unwrap();
 }
 
 #[test]
@@ -136,7 +157,7 @@ fn a_missing_parent_is_not_recreated_and_pending_work_resumes_after_repair() {
         assert!(store.accept(&first).unwrap());
         assert!(store.accept(&healthy).unwrap());
     }
-    move_parent(&dir, [0; 16]);
+    delete_parent(&dir);
     let path = dir.path().join(FILE);
     let before = fs::read(&path).unwrap();
     for _ in 0..2 {
@@ -148,14 +169,14 @@ fn a_missing_parent_is_not_recreated_and_pending_work_resumes_after_repair() {
         assert!(!store.accept(&first).unwrap());
         let admitted = store.accept(&later);
         assert!(
-            matches!(admitted, Err(LedgerError::Corrupt(_))),
+            matches!(admitted, Err(LedgerError::Corrupt("missing conversation"))),
             "{admitted:?}"
         );
         drop(store);
         assert_eq!(fs::read(&path).unwrap(), before);
     }
 
-    move_parent(&dir, ConversationId::derive(&first.conversation).to_bytes());
+    reinsert_parent(&dir, &first.conversation);
     let store = SqliteConversationStore::open(dir.path()).unwrap();
     assert!(store.accept(&later).unwrap());
     assert_eq!(
@@ -177,23 +198,155 @@ fn a_missing_parent_is_not_recreated_and_pending_work_resumes_after_repair() {
 fn a_missing_parent_with_only_closed_messages_is_not_recreated() {
     let dir = private_dir();
     let first = request("1.1", "1.1", "closed orphan");
+    let later = request("1.1", "1.2", "later");
     {
         let store = SqliteConversationStore::open(dir.path()).unwrap();
         assert!(store.accept(&first).unwrap());
         store.record_turn(first.id(), 0, &answer("done")).unwrap();
         store.close(first.id()).unwrap();
     }
-    move_parent(&dir, [0; 16]);
+    delete_parent(&dir);
     let path = dir.path().join(FILE);
     let before = fs::read(&path).unwrap();
+    for _ in 0..2 {
+        let store = SqliteConversationStore::open(dir.path()).unwrap();
+        let admitted = store.accept(&later);
+        assert!(
+            matches!(admitted, Err(LedgerError::Corrupt("missing conversation"))),
+            "{admitted:?}"
+        );
+        drop(store);
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    reinsert_parent(&dir, &first.conversation);
     let store = SqliteConversationStore::open(dir.path()).unwrap();
-    let admitted = store.accept(&request("1.1", "1.2", "later"));
-    assert!(
-        matches!(admitted, Err(LedgerError::Corrupt(_))),
-        "{admitted:?}"
+    assert!(store.accept(&later).unwrap());
+    assert_eq!(
+        claim(&store, &later.conversation, &[]).unwrap().id,
+        later.id()
     );
-    drop(store);
-    assert_eq!(fs::read(path).unwrap(), before);
+    assert_eq!(
+        visible(&store.history(later.id()).unwrap()),
+        [
+            ("user", "closed orphan"),
+            ("assistant", "done"),
+            ("user", "later")
+        ]
+    );
+}
+
+fn move_conversation_key(db: &Connection, from: [u8; 16], to: [u8; 16]) {
+    assert_eq!(
+        db.execute("UPDATE conversations SET id = ?1 WHERE id = ?2", (to, from))
+            .unwrap(),
+        1
+    );
+    db.execute(
+        "UPDATE messages SET conversation = ?1 WHERE conversation = ?2",
+        (to, from),
+    )
+    .unwrap();
+}
+
+fn conversation_rows(db: &Connection, keys: ([u8; 16], [u8; 16])) -> (String, String) {
+    db.query_row(
+        "SELECT
+            (SELECT json_group_array(json_array(hex(id), adapter, workspace, channel, root)
+                                     ORDER BY id)
+             FROM conversations WHERE id IN (?1, ?2)),
+            (SELECT json_group_array(json_array(position, hex(id), hex(conversation),
+                                               question, state, attempts, failed)
+                                     ORDER BY position)
+             FROM messages WHERE conversation IN (?1, ?2))",
+        keys,
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn swapped_conversation_keys_refuse_new_questions_until_repaired() {
+    let dir = private_dir();
+    let first = request("1.1", "1.1", "first");
+    let second = request("2.1", "2.1", "second");
+    let first_reply = request("1.1", "1.2", "first reply");
+    let second_reply = request("2.1", "2.2", "second reply");
+    let healthy = request("3.1", "3.1", "healthy");
+    {
+        let store = SqliteConversationStore::open(dir.path()).unwrap();
+        for question in [&first, &second, &healthy] {
+            assert!(store.accept(question).unwrap());
+        }
+    }
+
+    let db = Connection::open(dir.path().join(FILE)).unwrap();
+    db.pragma_update(None, "foreign_keys", true).unwrap();
+    let first_key = ConversationId::derive(&first.conversation).to_bytes();
+    let second_key = ConversationId::derive(&second.conversation).to_bytes();
+    let swap_keys = || {
+        let tx = db.unchecked_transaction().unwrap();
+        tx.pragma_update(None, "defer_foreign_keys", true).unwrap();
+        move_conversation_key(&tx, first_key, [0; 16]);
+        move_conversation_key(&tx, second_key, first_key);
+        move_conversation_key(&tx, [0; 16], second_key);
+        tx.commit().unwrap();
+    };
+    swap_keys();
+    let before = conversation_rows(&db, (first_key, second_key));
+    for ts in ["3.2", "3.3"] {
+        let store = SqliteConversationStore::open(dir.path()).unwrap();
+        for reply in [&first_reply, &second_reply] {
+            let admitted = store.accept(reply);
+            assert!(
+                matches!(admitted, Err(LedgerError::Corrupt("conversation id"))),
+                "reply {}: {admitted:?}",
+                reply.ts.as_str()
+            );
+        }
+        for question in [&first, &second] {
+            assert!(!store.accept(question).unwrap());
+        }
+        assert_eq!(
+            claim(&store, &healthy.conversation, &[]).unwrap().id,
+            healthy.id()
+        );
+        assert!(store.accept(&request("3.1", ts, "healthy reply")).unwrap());
+        drop(store);
+        assert_eq!(conversation_rows(&db, (first_key, second_key)), before);
+    }
+
+    swap_keys();
+    let store = SqliteConversationStore::open(dir.path()).unwrap();
+    assert!(store.accept(&first_reply).unwrap());
+    assert!(store.accept(&second_reply).unwrap());
+    let busy = [ConversationId::derive(&healthy.conversation)];
+    for question in [&first, &second] {
+        assert_eq!(
+            claim(&store, &question.conversation, &busy).unwrap().id,
+            question.id()
+        );
+        store
+            .record_turn(question.id(), 0, &answer("done"))
+            .unwrap();
+        store.close(question.id()).unwrap();
+    }
+    for (question, reply) in [(&first, &first_reply), (&second, &second_reply)] {
+        assert_eq!(
+            claim(&store, &reply.conversation, &busy).unwrap().id,
+            reply.id()
+        );
+        assert_eq!(
+            visible(&store.history(reply.id()).unwrap()),
+            [
+                ("user", question.text.as_str()),
+                ("assistant", "done"),
+                ("user", reply.text.as_str()),
+            ]
+        );
+        store.record_turn(reply.id(), 0, &answer("done")).unwrap();
+        store.close(reply.id()).unwrap();
+    }
 }
 
 #[test]
@@ -220,41 +373,15 @@ fn a_wrong_conversation_key_refuses_new_questions_until_repaired() {
         }
         let db = Connection::open(dir.path().join(FILE)).unwrap();
         db.pragma_update(None, "foreign_keys", true).unwrap();
-        let move_key = |from: [u8; 16], to: [u8; 16]| {
+        let move_key = |from, to| {
             let tx = db.unchecked_transaction().unwrap();
             tx.pragma_update(None, "defer_foreign_keys", true).unwrap();
-            assert_eq!(
-                tx.execute("UPDATE conversations SET id = ?1 WHERE id = ?2", (to, from))
-                    .unwrap(),
-                1
-            );
-            assert_eq!(
-                tx.execute(
-                    "UPDATE messages SET conversation = ?1 WHERE conversation = ?2",
-                    (to, from)
-                )
-                .unwrap(),
-                2
-            );
+            move_conversation_key(&tx, from, to);
             tx.commit().unwrap();
         };
         let key = ConversationId::derive(&first.conversation).to_bytes();
         move_key(key, [0; 16]);
-        let rows = || {
-            db.query_row(
-                "SELECT
-                    (SELECT json_group_array(json_array(hex(id), adapter, workspace, channel, root)
-                                             ORDER BY id)
-                     FROM conversations WHERE root = '1.1'),
-                    (SELECT json_group_array(json_array(position, hex(id), hex(conversation),
-                                                       question, state, attempts, failed)
-                                             ORDER BY position)
-                     FROM messages WHERE conversation IN (?1, zeroblob(16)))",
-                [key],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )
-            .unwrap()
-        };
+        let rows = || conversation_rows(&db, (key, [0; 16]));
         let before = rows();
         for ts in ["2.2", "2.3"] {
             let store = SqliteConversationStore::open(dir.path()).unwrap();

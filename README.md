@@ -215,15 +215,16 @@ of recorded questions are ignored. The loop can run tools, but none are enabled 
   redelivery. Other pending Conversations stay untouched. Hex skips a pending message if its
   ID, or its Conversation's root or ID, is invalid, or the Conversation row is missing. Hex
   reports the first blocked message of each such thread once per start and leaves it unchanged;
-  later messages in the thread wait behind it. If the row is missing or stored under a wrong ID,
-  hex refuses new questions in that thread and attempts one apology, which might not arrive.
+  later messages in the thread wait behind it. Hex refuses new questions if an existing thread's
+  row is missing, has the wrong ID, or the ID points to a different thread. It attempts one
+  apology, which might not arrive.
   Hex does not repeat recorded model turns or tool outcomes. An unrecorded attempt may repeat,
   including a reply Slack received just before timeout or termination. If hex stops between every reservation
   and send, no reply reaches Slack. Messages that never reached hex and are not redelivered
   by Slack are not recovered.
-- A terminal model, tool or storage failure selects a fixed in-thread apology, not part of
-  history. A terminal posting failure is logged and the message is closed. Storage retries
-  repeat the write, not the model or tool. If hex cannot record the failure or reserve a
+- A terminal model, tool or storage failure before posting selects a fixed in-thread apology,
+  not part of history. A terminal posting failure is logged and the message is closed. Storage
+  retries repeat the write, not the model or tool. If hex cannot record the failure or reserve a
   posting attempt, it posts no apology until storage recovers and it can count the attempt.
   A panicking step is retried after a 30-second wait under the same attempt limit. An already
   attempted post is not repeated in the same process just because closing the message fails.
