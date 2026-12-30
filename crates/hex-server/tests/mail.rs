@@ -25,7 +25,8 @@ use hex_application::{
 };
 use hex_domain::{
     Category, DocumentId, DocumentType, EventId, IntakeAccepted, IntakeFailure, IntakeId,
-    IntakeState, MailDelivery, MailSource, OccurredAt, PartPosition, Refusal, RunId, Uid, UidValidity,
+    IntakeState, MailDelivery, MailSource, OccurredAt, PartPosition, Refusal, RunId, Uid,
+    UidValidity,
 };
 use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::pem::PemObject;
@@ -1259,21 +1260,24 @@ fn startup_expires_queued_and_failed_documents_without_refetching_mail() {
         name: Some(NAME.into()),
         bytes: PDF.into(),
     };
-    let [(queued, queued_doc), (failed, failed_doc), (_, young_doc)] =
-        [(1, old, raw.as_slice()), (2, old, &mail("failed")), (3, young, &mail("young"))]
-            .map(|(uid, at, raw)| {
-            let (intake, run) = seed_intake(&intakes, &source, uid, at, raw);
-            match uid {
-                2 => intakes
-                    .record_failed(intake, run, IntakeFailure::UnreadableEmail)
-                    .unwrap(),
-                3 => intakes.record_extracted(intake, run).unwrap(),
-                _ => {}
-            }
-            let id = DocumentId::derive(intake, PartPosition::new(0));
-            documents.put(id, &document, at).unwrap();
-            (intake, id)
-        });
+    let [(queued, queued_doc), (failed, failed_doc), (_, young_doc)] = [
+        (1, old, raw.as_slice()),
+        (2, old, &mail("failed")),
+        (3, young, &mail("young")),
+    ]
+    .map(|(uid, at, raw)| {
+        let (intake, run) = seed_intake(&intakes, &source, uid, at, raw);
+        match uid {
+            2 => intakes
+                .record_failed(intake, run, IntakeFailure::UnreadableEmail)
+                .unwrap(),
+            3 => intakes.record_extracted(intake, run).unwrap(),
+            _ => {}
+        }
+        let id = DocumentId::derive(intake, PartPosition::new(0));
+        documents.put(id, &document, at).unwrap();
+        (intake, id)
+    });
     drop(documents);
     drop(intakes);
 

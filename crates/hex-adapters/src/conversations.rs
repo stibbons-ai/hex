@@ -65,7 +65,7 @@ impl SqliteConversationStore {
         if metadata.mode() & 0o777 != 0o600 {
             return Err(private(StorageCause::PermissionDenied));
         }
-        let connection = open_exclusive(&path, SCHEMA, SCHEMA_VERSION)?;
+        let connection = open_exclusive(&path, SCHEMA, SCHEMA_VERSION, None)?;
         let during = "check the conversation schema";
         let expected = Connection::open_in_memory().map_err(storage(during))?;
         expected.execute_batch(SCHEMA).map_err(storage(during))?;
