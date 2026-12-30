@@ -1235,7 +1235,7 @@ fn a_non_database_is_refused_when_configuring_the_state_file() {
 }
 
 #[test]
-fn a_refused_auto_vacuum_pragma_is_reported_without_sqlite_text_or_path() {
+fn a_refused_exclusive_lock_is_reported_without_sqlite_text_or_path() {
     let dir = private_dir();
     let path = dir.path().join(FILE);
     OpenOptions::new()
@@ -1244,14 +1244,11 @@ fn a_refused_auto_vacuum_pragma_is_reported_without_sqlite_text_or_path() {
         .mode(0o600)
         .open(path)
         .unwrap();
-    // An empty file only needs a rollback journal once auto-vacuum is set.
+    // Block the rollback journal so BEGIN EXCLUSIVE fails on the empty file.
     block_rollback_journal(dir.path());
 
     let error = SqliteDocumentStore::open(dir.path()).err().unwrap();
-    assert_eq!(
-        error.to_string(),
-        "cannot configure the state file: cannot open"
-    );
+    assert_eq!(error.to_string(), "cannot lock the state file: cannot open");
 }
 
 fn block_rollback_journal(dir: &std::path::Path) {
@@ -1283,6 +1280,65 @@ fn a_refused_wal_transition_is_reported_without_sqlite_text_or_path() {
         error.to_string(),
         "cannot configure the Document store: cannot open"
     );
+}
+
+fn assert_version_zero_document_store_is_refused(sql: &str, in_wal: bool) {
+    let dir = private_dir();
+    let path = dir.path().join(FILE);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    if in_wal {
+        db.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )
+        .unwrap();
+        db.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+    }
+    db.execute_batch(sql).unwrap();
+    drop(db);
+
+    let wal = dir.path().join(format!("{FILE}-wal"));
+    let wal_before = in_wal.then(|| fs::read(&wal).unwrap());
+    let before = fs::read(&path).unwrap();
+    let refused = SqliteDocumentStore::open(dir.path());
+    assert!(
+        matches!(
+            refused,
+            Err(LedgerError::UnsupportedSchema {
+                found: 0,
+                expected: 2
+            })
+        ),
+        "unexpected refusal: {:?}",
+        refused.err()
+    );
+    assert!(fs::read(path).unwrap() == before, "Document file changed");
+    if let Some(wal_before) = wal_before {
+        assert!(wal.exists(), "refusal removed the WAL");
+        assert!(
+            fs::read(wal).unwrap() == wal_before,
+            "refusal changed the WAL"
+        );
+    }
+}
+
+const UNRELATED_TABLE: &str =
+    "CREATE TABLE unrelated (id INTEGER); INSERT INTO unrelated VALUES (1);";
+
+#[test]
+fn a_version_zero_document_store_with_only_an_application_id_is_refused_unchanged() {
+    assert_version_zero_document_store_is_refused("PRAGMA application_id = 1234;", false);
+}
+
+#[test]
+fn a_version_zero_document_store_with_an_unrelated_table_is_refused_unchanged() {
+    assert_version_zero_document_store_is_refused(UNRELATED_TABLE, false);
+}
+
+#[test]
+fn a_version_zero_document_store_with_uncheckpointed_wal_is_refused_unchanged() {
+    assert_version_zero_document_store_is_refused(UNRELATED_TABLE, true);
 }
 
 #[test]

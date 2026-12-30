@@ -1888,6 +1888,11 @@ fn an_oversized_literal_of_another_email_refuses_nothing() {
 }
 
 #[test]
+fn an_oversized_literal_before_its_uid_refuses_nothing() {
+    refuses_nothing(b"* 1 FETCH (BODY[] {100000000}\r\n".to_vec());
+}
+
+#[test]
 fn a_body_size_beyond_any_mailbox_of_the_fetched_email_refuses_nothing() {
     // IMAP sizes end at i64::MAX; beyond it, even past u64::MAX, is no verdict on the email.
     for size in [

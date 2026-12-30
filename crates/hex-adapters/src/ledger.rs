@@ -124,13 +124,8 @@ pub(crate) fn open_exclusive(
         .transpose()
         .map_err(storage("configure the state file"))?;
     // A write transaction takes the exclusive lock, which then stays held.
-    let tx = Transaction::new_unchecked(&connection, TransactionBehavior::Exclusive).map_err(
-        storage(if empty {
-            "configure the state file"
-        } else {
-            "lock the state file"
-        }),
-    )?;
+    let tx = Transaction::new_unchecked(&connection, TransactionBehavior::Exclusive)
+        .map_err(storage("lock the state file"))?;
     let found: i64 = tx
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(storage("read the schema version"))?;
