@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use hex_adapters::conversations::SqliteConversationStore;
 use hex_application::{
     ChatMessage, ChatProgress, ChatRequest, ChatState, ClaimedMessage, Continuation,
-    ConversationStore, LedgerError, ModelTurn, ProviderCallId, StorageCause, ToolCall, ToolCalls,
-    ToolOutcome, Turn, UNRECORDED_OUTCOME,
+    ConversationStore, LedgerError, ModelTurn, ProviderCallId, RecordedCall, StorageCause,
+    ToolCall, ToolCalls, ToolOutcome, Turn, UNRECORDED_OUTCOME,
 };
 use hex_domain::{ChatAdapter, ChatId, Conversation, ConversationId, MessageText, MessageTs};
 use rusqlite::Connection;
@@ -1163,6 +1163,127 @@ fn checkpoints_round_trip_and_terminal_failure_completes_only_pending_calls() {
 }
 
 #[test]
+fn concurrent_conversations_keep_their_own_calls_outcomes_and_attempts_across_reopen() {
+    let dir = private_dir();
+    let a = request("1.1", "1.1", "first");
+    let b = request("2.1", "2.1", "other");
+    let open = || SqliteConversationStore::open(dir.path()).unwrap();
+    let [a0, a1, a2, b0, b1, b2] = ["a0", "a1", "a2", "b0", "b1", "b2"].map(|key| ToolCall {
+        provider_id: ProviderCallId::parse(key).unwrap(),
+        name: format!("tool_{key}"),
+        arguments: format!(r#"{{"key":"{key}"}}"#),
+    });
+    let tools = |calls: &[ToolCall]| Turn::Tools {
+        text: None,
+        calls: ToolCalls::new(calls.to_vec()).unwrap(),
+        continuation: None,
+    };
+    let history_turn = |calls: &[(&ToolCall, Option<ToolOutcome>)]| {
+        ChatMessage::Turn(Turn::Tools {
+            text: None,
+            calls: ToolCalls::new(
+                calls
+                    .iter()
+                    .map(|(call, outcome)| RecordedCall {
+                        call: (*call).clone(),
+                        outcome: outcome.clone(),
+                    })
+                    .collect(),
+            )
+            .unwrap(),
+            continuation: None,
+        })
+    };
+    let assert_pending = |state, turns, turn, position, call: &ToolCall| {
+        let ChatState::Working {
+            turns: recorded_turns,
+            pending: Some(pending),
+        } = state
+        else {
+            panic!("expected pending call at ({turn}, {position}), got {state:?}");
+        };
+        assert_eq!(
+            (
+                recorded_turns,
+                pending.turn,
+                pending.position,
+                &pending.call
+            ),
+            (turns, turn, position, call)
+        );
+    };
+    let a_result = ToolOutcome::Succeeded("first result".into());
+    let b_result = ToolOutcome::Failed("other result".into());
+
+    let store = open();
+    store.accept(&a).unwrap();
+    store.accept(&b).unwrap();
+    store
+        .record_turn(a.id(), 0, &tools(std::slice::from_ref(&a0)))
+        .unwrap();
+    store
+        .record_turn(b.id(), 0, &tools(&[b0.clone(), b1.clone(), b2.clone()]))
+        .unwrap();
+    store.count_attempt(a.id(), 0).unwrap();
+    for previous in 0..3 {
+        store.count_attempt(b.id(), previous).unwrap();
+    }
+    store.record_outcome(a.id(), 0, 0, &a_result).unwrap();
+    drop(store);
+
+    let store = open();
+    assert_eq!(store.load(a.id()).unwrap().attempts, 0);
+    let b_progress = store.load(b.id()).expect("B can resume after A's outcome");
+    assert_eq!(
+        b_progress.attempts, 3,
+        "A's outcome must not reset B's budget"
+    );
+    assert_pending(b_progress.state, 1, 0, 0, &b0);
+    store
+        .record_turn(a.id(), 1, &tools(&[a1.clone(), a2.clone()]))
+        .unwrap();
+    drop(store);
+
+    let store = open();
+    let a_progress = store.load(a.id()).expect("A can resume its second turn");
+    assert_pending(a_progress.state, 2, 1, 0, &a1);
+    let b_progress = store.load(b.id()).expect("B can resume its own turn");
+    assert_pending(b_progress.state.clone(), 1, 0, 0, &b0);
+    store.record_failure(a.id()).unwrap();
+    drop(store);
+
+    let store = open();
+    assert_eq!(store.load(a.id()).unwrap().state, ChatState::Replying(None));
+    assert_eq!(
+        store.load(b.id()).unwrap(),
+        b_progress,
+        "A's failure must not change B"
+    );
+    store.record_outcome(b.id(), 0, 0, &b_result).unwrap();
+    drop(store);
+
+    let store = open();
+    let unrecorded = ToolOutcome::Failed(UNRECORDED_OUTCOME.into());
+    assert_eq!(
+        store
+            .history(a.id())
+            .expect("A has separate call lists per turn"),
+        [
+            ChatMessage::Question(a.text),
+            history_turn(&[(&a0, Some(a_result))]),
+            history_turn(&[(&a1, Some(unrecorded.clone())), (&a2, Some(unrecorded))]),
+        ]
+    );
+    assert_eq!(
+        store.history(b.id()).expect("B has only its own calls"),
+        [
+            ChatMessage::Question(b.text),
+            history_turn(&[(&b0, Some(b_result)), (&b1, None), (&b2, None)]),
+        ]
+    );
+}
+
+#[test]
 fn successful_fourth_attempt_resets_the_next_steps_budget_across_reopen() {
     let dir = private_dir();
     let question = request("1.1", "1.1", "first");
@@ -1314,9 +1435,28 @@ fn corrupt_claim_progress_and_history_are_refused_without_writes() {
         ("INSERT INTO turns SELECT id, 0, 'answer', 'answer', NULL, NULL FROM messages;
           INSERT INTO calls SELECT id, 0, 0, 'p', 'tool', '{}', NULL, NULL FROM messages",
             "load", "turn kind"),
+        ("PRAGMA ignore_check_constraints = ON;
+          INSERT INTO turns SELECT id, 0, 'tools', NULL, NULL, NULL FROM messages;
+          INSERT INTO calls SELECT id, 0, -1, 'p', 'tool', '{}', 'succeeded', 'done' FROM messages;
+          INSERT INTO calls SELECT id, 0, 1, 'q', 'tool', '{}', NULL, NULL FROM messages",
+            "load", "call position"),
         ("PRAGMA foreign_keys = OFF;
           INSERT INTO calls SELECT id, 0, 0, 'p', 'tool', '{}', NULL, NULL FROM messages",
             "load", "turn kind"),
+        ("PRAGMA foreign_keys = OFF;
+          INSERT INTO calls SELECT id, 0, 0, 'p', 'tool', '{}', NULL, NULL FROM messages;
+          INSERT INTO messages (id, conversation, question)
+              SELECT zeroblob(16), conversation, 'other' FROM messages;
+          INSERT INTO turns VALUES (zeroblob(16), 0, 'tools', NULL, NULL, NULL)",
+            "load", "turn kind"),
+        ("PRAGMA foreign_keys = OFF;
+          INSERT INTO turns SELECT id, 0, 'tools', NULL, NULL, NULL FROM messages;
+          INSERT INTO calls SELECT id, 1, 0, 'p', 'tool', '{}', NULL, NULL FROM messages",
+            "load", "turn kind"),
+        ("INSERT INTO turns SELECT id, 0, 'tools', NULL, NULL, NULL FROM messages;
+          INSERT INTO calls SELECT id, 0, 0, 'p', 'tool', '{}', NULL, NULL FROM messages;
+          UPDATE messages SET state = 'closed'",
+            "outcome", "pending tool call"),
         ("INSERT INTO turns SELECT id, 0, 'tools', NULL, NULL, NULL FROM messages;
           INSERT INTO turns SELECT id, 1, 'answer', 'answer', NULL, NULL FROM messages;
           INSERT INTO calls SELECT id, 0, 0, 'p', 'tool', '{}', NULL, NULL FROM messages",
@@ -1368,6 +1508,9 @@ fn corrupt_claim_progress_and_history_are_refused_without_writes() {
             if matches!(operation, "history" | "both") {
                 refused(store.history(first.id()).map(drop));
             }
+            if operation == "outcome" {
+                refused(store.record_outcome(first.id(), 0, 0, &ToolOutcome::Succeeded("effect".into())));
+            }
         }
         drop(store);
         assert_eq!(fs::read(path).unwrap(), before);
@@ -1409,6 +1552,15 @@ fn illegal_writes_leave_progress_unchanged_and_repeated_failure_keeps_attempts()
     ));
     assert!(matches!(store.load(wrong), Err(LedgerError::Corrupt(_))));
     assert_eq!(store.load(id).unwrap(), original);
+    store.record_outcome(id, 0, 0, &outcome).unwrap();
+    store.record_turn(id, 1, &turn).unwrap();
+    let original = store.load(id).unwrap();
+    let result = store.record_outcome(id, 2, 0, &outcome);
+    assert!(
+        matches!(result, Err(LedgerError::Corrupt("pending tool call"))),
+        "wrong turn: {result:?}"
+    );
+    assert_eq!(store.load(id).unwrap(), original);
     assert_eq!(store.record_failure(id).unwrap(), 0);
     store.count_attempt(id, 0).unwrap();
     drop(store);
@@ -1417,8 +1569,8 @@ fn illegal_writes_leave_progress_unchanged_and_repeated_failure_keeps_attempts()
     assert_eq!(store.load(id).unwrap().attempts, 1);
     store.close(id).unwrap();
     corrupt(store.count_attempt(id, 0));
-    corrupt(store.record_turn(id, 1, &answer("closed")));
-    corrupt(store.record_outcome(id, 0, 0, &outcome));
+    corrupt(store.record_turn(id, 2, &answer("closed")));
+    corrupt(store.record_outcome(id, 1, 0, &outcome));
     assert!(matches!(
         store.record_failure(id),
         Err(LedgerError::Corrupt(_))
@@ -1487,12 +1639,21 @@ fn checkpoint_replays_preserve_recorded_content_across_reopen() {
         store.record_turn(id, 1, &final_turn).unwrap();
         let progress = store.load(id).unwrap();
         let history = store.history(id).unwrap();
+        let absent = request("1.1", "1.3", "absent").id();
+        for (message, turn, position) in [(absent, 0, 0), (id, 2, 0), (id, 0, 2)] {
+            let result = store.record_outcome(message, turn, position, &outcome);
+            assert!(
+                matches!(result, Err(LedgerError::Corrupt("pending tool call"))),
+                "wrong replay key ({message}, {turn}, {position}): {result:?}"
+            );
+        }
         let [one, two] = calls.clone();
         let changed_arguments = ToolCall {
             arguments: r#"{"changed":true}"#.into(),
             ..one.clone()
         };
         for (position, conflicting) in [
+            (1, tool_turn("answer", opaque.clone(), calls.clone())),
             (0, tool_turn("different", opaque.clone(), calls.clone())),
             (
                 0,
@@ -1510,10 +1671,11 @@ fn checkpoint_replays_preserve_recorded_content_across_reopen() {
             (1, answer_turn("different", opaque)),
             (1, answer_turn("answer", different_opaque)),
         ] {
-            assert!(matches!(
-                store.record_turn(id, position, &conflicting),
-                Err(LedgerError::Corrupt(_))
-            ));
+            let result = store.record_turn(id, position, &conflicting);
+            assert!(
+                matches!(result, Err(LedgerError::Corrupt("next model turn"))),
+                "conflicting turn {position}: {result:?}"
+            );
         }
         assert!(matches!(
             store.record_outcome(id, 0, 0, &ToolOutcome::Succeeded("different".into())),

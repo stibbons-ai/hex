@@ -210,6 +210,16 @@ impl ConversationStore for Peer {
         fault(&self.record_failures)?;
         if !self.failed.replace(true) {
             self.attempts.set(0);
+            for turn in self.turns.borrow_mut().iter_mut() {
+                if let Turn::Tools { calls, .. } = turn {
+                    let mut recorded = calls.as_slice().to_vec();
+                    for call in &mut recorded {
+                        call.outcome
+                            .get_or_insert_with(|| ToolOutcome::Failed(UNRECORDED_OUTCOME.into()));
+                    }
+                    *calls = ToolCalls::new(recorded).unwrap();
+                }
+            }
         }
         self.after_write(Write::Failure)?;
         Ok(self.attempts.get())
@@ -538,17 +548,33 @@ fn unavailable_tool_retries_the_same_identity_four_times_then_apologizes() {
 
 #[test]
 fn resumed_tool_call_respects_the_remaining_attempt_budget() {
-    for used in [3, 4] {
+    for (used, tool) in [(3, "tool"), (4, "tool"), (4, "unregistered")] {
         let peer = Peer {
             unavailable_tool_calls: 1..usize::MAX,
+            // Expose an erroneous outcome write before it can request another model turn.
+            stop_after_write: Cell::new(Some(Write::Outcome)),
             ..Peer::default()
         };
         let conversation = conversation();
         let id = MessageId::derive(&conversation, &conversation.root);
-        peer.record_turn(id, 0, &tools(&["tool"])).unwrap();
+        peer.record_turn(id, 0, &tools(&[tool])).unwrap();
         peer.attempts.set(used);
 
         peer.run([]);
+        let turns = peer.turns.borrow();
+        let [
+            Turn::Tools {
+                calls: recorded, ..
+            },
+        ] = turns.as_slice()
+        else {
+            panic!("expected the resumed tool turn");
+        };
+        assert!(
+            matches!(&recorded.as_slice()[0].outcome,
+                Some(ToolOutcome::Failed(body)) if body == UNRECORDED_OUTCOME),
+            "exhausted call to {tool} must keep the unrecorded-outcome notice"
+        );
         let calls = peer.calls.borrow();
         let reservations = peer.reservations.borrow();
         if used == 3 {
