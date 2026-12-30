@@ -117,7 +117,11 @@ impl SqliteIntakeStore {
                 &path,
                 SCHEMA,
                 SCHEMA_VERSION,
-                Some(UPGRADE_V1),
+                Some(|connection| {
+                    connection
+                        .execute_batch(UPGRADE_V1)
+                        .map_err(storage("upgrade the schema"))
+                }),
             )?),
         })
     }

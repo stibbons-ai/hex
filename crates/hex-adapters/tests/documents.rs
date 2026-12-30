@@ -1049,16 +1049,46 @@ fn assert_purge_skips_corrupt_row(
     assert_eq!(snapshot(&db), before, "{values}");
 }
 
+#[test]
+fn a_missing_index_entry_refuses_the_v1_upgrade_without_changing_the_file() {
+    let dir = private_dir();
+    let db = open_v1(dir.path());
+    db.execute(
+        "INSERT INTO documents VALUES (?1, 'application/pdf', 'private name', X'01', 42)",
+        [document_id(0).to_bytes()],
+    )
+    .unwrap();
+    // Leave the index empty, then make its schema require an entry for the row.
+    db.execute_batch(
+        "CREATE INDEX by_name ON documents(name) WHERE 0;
+         PRAGMA writable_schema = ON;
+         UPDATE sqlite_schema SET sql = 'CREATE INDEX by_name ON documents(name)'
+         WHERE name = 'by_name';
+         PRAGMA writable_schema = RESET;",
+    )
+    .unwrap();
+    let problem: String = db
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(problem, "wrong # of entries in index by_name");
+    drop(db);
+    assert_v1_upgrade_refused(dir.path());
+}
+
 fn assert_v1_upgrade_refused(dir: &std::path::Path) {
     let path = dir.join(FILE);
     let before = fs::read(&path).unwrap();
     let error = SqliteDocumentStore::open(dir)
         .err()
-        .expect("invalid v1 row was accepted");
-    assert_eq!(
-        error.to_string(),
-        "cannot upgrade the schema: refused by a schema rule"
-    );
+        .expect("damaged v1 file was accepted");
+    assert_eq!(error.to_string(), "cannot upgrade the schema: damaged");
+    assert!(matches!(
+        error,
+        LedgerError::Storage {
+            during: "upgrade the schema",
+            cause: StorageCause::Damaged,
+        }
+    ));
     assert!(
         fs::read(path).unwrap() == before,
         "failed upgrade changed the v1 file"

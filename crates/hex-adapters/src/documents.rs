@@ -5,7 +5,7 @@ use std::path::Path;
 
 use hex_application::{
     Document, DocumentExpired, DocumentReadError, DocumentStore, DocumentStoreError, LedgerError,
-    StoredDocument,
+    StorageCause, StoredDocument,
 };
 use hex_domain::{DocumentId, DocumentType, OccurredAt};
 use rusqlite::{Connection, types::ValueRef};
@@ -40,15 +40,31 @@ CREATE TABLE documents_v2 (
     bytes BLOB NOT NULL,
     stored_at INTEGER NOT NULL CHECK (stored_at >= 0)
 ) STRICT;
--- STRICT coerces before checking types, so copying alone can hide corruption.
--- The deliberate NULL violates NOT NULL on any integrity error, rolling back with a safe constraint error.
-INSERT INTO documents_v2 (id) SELECT NULL FROM pragma_integrity_check WHERE integrity_check <> 'ok';
 INSERT INTO documents_v2 SELECT id, mime, name, bytes, stored_at FROM documents;
 DROP TABLE documents;
 ALTER TABLE documents_v2 RENAME TO documents;
 ALTER TABLE documents ALTER COLUMN bytes DROP NOT NULL; -- NULL once expired
 PRAGMA user_version = 2;
 ";
+
+fn upgrade_v1(connection: &Connection) -> Result<(), LedgerError> {
+    let during = "upgrade the schema";
+    // STRICT coerces before checking types, so copying alone can hide corruption.
+    let intact = connection
+        .query_row("PRAGMA integrity_check(1)", [], |row| {
+            Ok(row.get_ref(0)? == ValueRef::Text(b"ok"))
+        })
+        .map_err(storage(during))?;
+    if !intact {
+        return Err(LedgerError::Storage {
+            during,
+            cause: StorageCause::Damaged,
+        });
+    }
+    connection
+        .execute_batch(UPGRADE_V1)
+        .map_err(storage(during))
+}
 
 pub struct SqliteDocumentStore {
     connection: Connection,
@@ -58,7 +74,7 @@ impl SqliteDocumentStore {
     /// Opens or creates the store with an exclusive lock in the private state directory.
     pub fn open(dir: &Path) -> Result<Self, LedgerError> {
         let path = private_file(dir, FILE, euid())?;
-        let connection = open_exclusive(&path, SCHEMA, SCHEMA_VERSION, Some(UPGRADE_V1))?;
+        let connection = open_exclusive(&path, SCHEMA, SCHEMA_VERSION, Some(upgrade_v1))?;
         // Truncate the rollback journal and keep SQLite's temporary data off disk.
         // Clearing stale cell copies in live pages with secure_delete requires SQLite 3.55.0.
         connection
@@ -211,7 +227,6 @@ impl DocumentStore for SqliteDocumentStore {
 mod tests {
     use std::{fs, os::unix::fs::PermissionsExt};
 
-    use hex_application::StorageCause;
     use hex_domain::{IntakeId, PartPosition};
 
     use super::*;
@@ -279,7 +294,7 @@ mod tests {
     fn assert_purge_restores_checks(refuse: bool) {
         let connection = Connection::open_in_memory().unwrap();
         connection.execute_batch(SCHEMA).unwrap();
-        connection.execute_batch(UPGRADE_V1).unwrap();
+        upgrade_v1(&connection).unwrap();
         connection
             .execute_batch(
                 "INSERT INTO documents VALUES (zeroblob(16), 'application/pdf', NULL, X'01', 42)",
@@ -320,7 +335,7 @@ mod tests {
     fn a_refused_begin_keeps_due_bytes_and_retry_reports_the_purge() {
         let connection = Connection::open_in_memory().unwrap();
         connection.execute_batch(SCHEMA).unwrap();
-        connection.execute_batch(UPGRADE_V1).unwrap();
+        upgrade_v1(&connection).unwrap();
         let store = SqliteDocumentStore { connection };
         let id = DocumentId::derive(IntakeId::generate(), PartPosition::new(0));
         let at = OccurredAt::from_unix_millis(42);
