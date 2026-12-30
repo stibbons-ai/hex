@@ -15,6 +15,7 @@ pub use chat::{
 pub use document::{DocumentType, IntakeFailure, IntakeState, PartPosition};
 pub use id::{
     ConversationId, DocumentId, EventId, IdError, IntakeId, MessageId, OperationId, PREFIXES, RunId,
+    ToolCallId,
 };
 pub use mail::{
     AcceptanceFailed, Category, IntakeAccepted, MailDelivery, MailSource, Placement, Refusal, Uid,

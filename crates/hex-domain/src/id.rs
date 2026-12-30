@@ -202,8 +202,15 @@ uuid_id!(
     version = 5
 );
 
+uuid_id!(
+    /// One model-requested tool call, stable across attempts.
+    ToolCallId,
+    prefix = "call",
+    version = 5
+);
+
 /// Every identity prefix; each must be unique.
-pub const PREFIXES: [&str; 7] = [
+pub const PREFIXES: [&str; 8] = [
     OperationId::PREFIX,
     RunId::PREFIX,
     EventId::PREFIX,
@@ -211,6 +218,7 @@ pub const PREFIXES: [&str; 7] = [
     DocumentId::PREFIX,
     ConversationId::PREFIX,
     MessageId::PREFIX,
+    ToolCallId::PREFIX,
 ];
 
 // Fixed namespaces and encoding: changing them would orphan persisted history.
@@ -246,6 +254,19 @@ impl ConversationId {
 impl MessageId {
     pub fn derive(conversation: &Conversation, ts: &MessageTs) -> Self {
         Self(chat_uuid(&MESSAGE_NAMESPACE, conversation, ts))
+    }
+}
+
+const TOOL_CALL_NAMESPACE: Uuid = Uuid::from_u128(0xd8a1f0a6_6f0e_4c43_9d0b_0b8b6a4d5e21);
+
+impl ToolCallId {
+    /// UUIDv5 over the message UUID bytes and two zero-based big-endian u32 positions.
+    pub fn derive(message: MessageId, turn: u32, call: u32) -> Self {
+        let mut name = [0; 24];
+        name[..16].copy_from_slice(&message.to_bytes());
+        name[16..20].copy_from_slice(&turn.to_be_bytes());
+        name[20..].copy_from_slice(&call.to_be_bytes());
+        Self(Uuid::new_v5(&TOOL_CALL_NAMESPACE, &name))
     }
 }
 
