@@ -208,10 +208,62 @@ impl DocumentStore for SqliteDocumentStore {
 
 #[cfg(test)]
 mod tests {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
     use hex_application::StorageCause;
     use hex_domain::{IntakeId, PartPosition};
 
     use super::*;
+
+    #[test]
+    fn purge_does_not_copy_document_bytes_into_temporary_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let store = SqliteDocumentStore::open(dir.path()).unwrap();
+        assert_eq!(
+            store
+                .connection
+                .pragma_query_one::<i64>(None, "temp_store")
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .connection
+                .query_row(
+                    "SELECT sqlite_compileoption_used('TEMP_STORE=0')",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            0
+        );
+
+        let id = DocumentId::derive(IntakeId::generate(), PartPosition::new(0));
+        let at = OccurredAt::from_unix_millis(42);
+        let document = Document {
+            kind: DocumentType::Pdf,
+            name: None,
+            bytes: vec![0xA5; 1024 * 1024].into(),
+        };
+        store.put(id, &document, at).unwrap();
+
+        // Leave room for metadata, but not a copy of the Document bytes.
+        assert_eq!(
+            store
+                .connection
+                .query_row("PRAGMA temp.max_page_count = 8", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap(),
+            8
+        );
+        assert_eq!(store.purge_through(at).unwrap(), 1);
+        assert!(matches!(
+            store.get(id),
+            Err(DocumentReadError::Expired(e)) if e.document == id && e.stored_at == at
+        ));
+    }
 
     #[test]
     fn successful_purge_restores_checks() {
