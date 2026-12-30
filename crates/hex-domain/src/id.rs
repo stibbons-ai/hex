@@ -289,9 +289,10 @@ impl IntakeId {
     /// usable. Strip one optional bracket pair and any surrounding SP/TAB and comments.
     /// Comments must balance, may nest, and a backslash quotes the next byte. Bare IDs
     /// allow no comments. Preserve case. An ID ending in a domain literal takes
-    /// precedence: a nonempty left part, the first `@`, then `[` and zero or more
-    /// RFC 5322 dtext bytes (0x21–0x5A or 0x5E–0x7E), then `]`. Otherwise require
-    /// visible ASCII other than `<>()` with nonempty parts around the last `@`.
+    /// precedence: a nonempty left part of visible ASCII other than `<>()`, the
+    /// first `@`, then `[` and zero or more RFC 5322 dtext bytes (0x21–0x5A or
+    /// 0x5E–0x7E), then `]`. Otherwise require visible ASCII other than `<>()`
+    /// with nonempty parts around the last `@`.
     ///
     /// Headers end at the first empty line. LF (with an optional preceding CR) ends a
     /// line; SP/TAB at the start continues a field by dropping only the line end.
