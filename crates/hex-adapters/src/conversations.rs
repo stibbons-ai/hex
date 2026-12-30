@@ -7,8 +7,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use hex_application::{
     ChatMessage, ChatProgress, ChatRequest, ChatState, ClaimedMessage, Continuation,
-    ConversationStore, LedgerError, ModelTurn, RecordedCall, RecordedTurn, StorageCause, ToolCall,
-    ToolCalls, ToolOutcome, Turn, UNRECORDED_OUTCOME,
+    ConversationStore, LedgerError, ModelTurn, PendingCall, RecordedCall, RecordedTurn,
+    StorageCause, ToolCall, ToolCalls, ToolOutcome, Turn, UNRECORDED_OUTCOME,
 };
 use hex_domain::{
     ChatAdapter, ChatId, Conversation, ConversationId, MessageId, MessageText, MessageTs,
@@ -80,6 +80,7 @@ CREATE TABLE calls (
     PRIMARY KEY (message, turn, position),
     FOREIGN KEY (message, turn) REFERENCES turns (message, position)
 ) STRICT;
+CREATE INDEX pending_calls ON calls (message, turn, position) WHERE outcome IS NULL;
 ";
 
 const CLAIM: &str = "SELECT m.id, c.id, c.root
@@ -256,7 +257,32 @@ impl ConversationStore for SqliteConversationStore {
             .map_err(storage(during))?
             .ok_or(LedgerError::Corrupt("open message"))?;
         let state = match (state.as_str(), failed) {
-            ("working", false) => ChatState::Working(turns(&connection, message)?),
+            ("working", false) => {
+                let turns = connection
+                    .query_row(
+                        "SELECT count(*) FROM turns WHERE message = ?1",
+                        [message],
+                        |row| row.get(0),
+                    )
+                    .map_err(storage(during))?;
+                let mut statement = connection
+                    .prepare(
+                        "SELECT position, provider_id, name, arguments, turn FROM calls
+                     WHERE message = ?1 AND outcome IS NULL ORDER BY turn, position LIMIT 1",
+                    )
+                    .map_err(storage(during))?;
+                let mut rows = statement.query([message]).map_err(storage(during))?;
+                let pending = if let Some(row) = rows.next().map_err(storage(during))? {
+                    Some(PendingCall {
+                        turn: row.get(4).map_err(storage(during))?,
+                        position: row.get(0).map_err(storage(during))?,
+                        call: tool_call(row, during)?,
+                    })
+                } else {
+                    None
+                };
+                ChatState::Working { turns, pending }
+            }
             ("replying", true) => ChatState::Replying(None),
             ("replying", false) => {
                 let mut statement = connection.prepare(
@@ -543,13 +569,17 @@ fn calls(
             }
         };
         calls.push(RecordedCall {
-            call: ToolCall {
-                provider_id: text(value(1)?, "provider call id")?.into(),
-                name: text(value(2)?, "tool name")?.into(),
-                arguments: text(value(3)?, "tool arguments")?.into(),
-            },
+            call: tool_call(row, during)?,
             outcome,
         });
     }
     ToolCalls::new(calls).ok_or(LedgerError::Corrupt("tool turn without calls"))
+}
+
+fn tool_call(row: &Row<'_>, during: &'static str) -> Result<ToolCall, LedgerError> {
+    Ok(ToolCall {
+        provider_id: text(column(row, 1, during)?, "provider call id")?.into(),
+        name: text(column(row, 2, during)?, "tool name")?.into(),
+        arguments: text(column(row, 3, during)?, "tool arguments")?.into(),
+    })
 }

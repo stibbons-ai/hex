@@ -73,7 +73,24 @@ impl ConversationStore for Peer {
         let state = match (self.failed.get(), turns.last()) {
             (true, _) => ChatState::Replying(None),
             (_, Some(Turn::Answer { text, .. })) => ChatState::Replying(Some(text.clone())),
-            _ => ChatState::Working(turns.clone()),
+            _ => ChatState::Working {
+                turns: turns.len() as u32,
+                pending: turns.iter().enumerate().find_map(|(turn, entry)| {
+                    let Turn::Tools { calls, .. } = entry else {
+                        return None;
+                    };
+                    let (position, call) = calls
+                        .as_slice()
+                        .iter()
+                        .enumerate()
+                        .find(|(_, call)| call.outcome.is_none())?;
+                    Some(PendingCall {
+                        turn: turn as u32,
+                        position: position as u32,
+                        call: call.call.clone(),
+                    })
+                }),
+            },
         };
         Ok(ChatProgress {
             attempts: self.attempts.get(),

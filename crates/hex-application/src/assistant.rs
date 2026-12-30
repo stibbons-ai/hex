@@ -14,7 +14,7 @@ use crate::LedgerError;
 mod boundaries;
 pub use boundaries::{
     ChatMessage, ChatProgress, ChatState, ClaimedMessage, Continuation, ConversationStore,
-    LanguageModel, ModelTurn, RecordedCall, RecordedTurn, Tool, ToolCall, ToolCalls,
+    LanguageModel, ModelTurn, PendingCall, RecordedCall, RecordedTurn, Tool, ToolCall, ToolCalls,
     ToolDescription, ToolOutcome, ToolUnavailable, Turn,
 };
 
@@ -42,7 +42,7 @@ pub const UNRECORDED_OUTCOME: &str =
     "No result was recorded; the call may or may not have taken effect.";
 
 const ATTEMPTS: u32 = 4;
-const TURNS: usize = 8;
+const TURNS: u32 = 8;
 const STORE_RECOVERY: Duration = Duration::from_secs(30);
 
 fn backoff(attempts: u32) -> Duration {
@@ -269,43 +269,38 @@ impl<'a> AnswerChat<'a> {
         self.wait(Duration::ZERO)?;
         loop {
             let ChatProgress { attempts, state } = self.storage(|| self.store.load(message.id))?;
-            let turns = match state {
-                ChatState::Working(turns) => turns,
+            let (turns, pending) = match state {
+                ChatState::Working { turns, pending } => (turns, pending),
                 ChatState::Replying(text) => {
                     return self.post(message, attempts, &text.unwrap_or_else(failure_reply));
                 }
             };
-            let position = |n: usize| {
-                u32::try_from(n)
-                    .map_err(|_| Halt::Failed(ChatFailure::Model(ModelError::InvalidResponse)))
-            };
-            if let Some(Turn::Tools { calls, .. }) = turns.last()
-                && let Some((index, call)) = calls
-                    .as_slice()
-                    .iter()
-                    .enumerate()
-                    .find(|(_, call)| call.outcome.is_none())
+            if attempts >= ATTEMPTS {
+                return Err(Halt::Failed(ChatFailure::Attempts));
+            }
+            if let Some(PendingCall {
+                turn,
+                position,
+                call,
+            }) = pending
             {
-                let turn = position(turns.len() - 1)?;
-                let call_index = position(index)?;
                 let outcome = match self
                     .tools
                     .iter()
-                    .find(|t| t.description().name == call.call.name)
+                    .find(|t| t.description().name == call.name)
                 {
                     Some(tool) => self.effect(message.id, attempts, || {
-                        let id = ToolCallId::derive(message.id, turn, call_index);
-                        tool.run(id, &call.call.arguments)
-                            .map_err(|_| ChatFailure::Tool)
+                        let id = ToolCallId::derive(message.id, turn, position);
+                        tool.run(id, &call.arguments).map_err(|_| ChatFailure::Tool)
                     })?,
                     None => ToolOutcome::Failed("This tool is not available.".into()),
                 };
                 self.storage(|| {
                     self.store
-                        .record_outcome(message.id, turn, call_index, &outcome)
+                        .record_outcome(message.id, turn, position, &outcome)
                 })?;
             } else {
-                if turns.len() >= TURNS {
+                if turns >= TURNS {
                     return Err(Halt::Failed(ChatFailure::Turns));
                 }
                 // shortcut: send complete Conversation history until #99 adds a token budget.
@@ -318,8 +313,7 @@ impl<'a> AnswerChat<'a> {
                         .turn(&history, &self.descriptions)
                         .map_err(ChatFailure::Model)
                 })?;
-                let turn_index = position(turns.len())?;
-                self.storage(|| self.store.record_turn(message.id, turn_index, &turn))?;
+                self.storage(|| self.store.record_turn(message.id, turns, &turn))?;
             }
             self.wait(Duration::ZERO)?;
         }
@@ -337,9 +331,7 @@ impl<'a> AnswerChat<'a> {
                 .map_err(ChatFailure::Post)
         }) {
             Ok(()) => self.report_post(Ok(())),
-            Err(Halt::Failed(ChatFailure::Store(e))) => {
-                return Err(Halt::Failed(ChatFailure::Store(e)));
-            }
+            Err(failure @ Halt::Failed(ChatFailure::Store(_))) => return Err(failure),
             Err(Halt::Failed(failure)) => self.runtime.report(ChatEvent::Terminal(failure)),
             Err(Halt::Stopped) => return Err(Halt::Stopped),
         }

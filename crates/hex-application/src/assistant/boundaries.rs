@@ -128,9 +128,19 @@ pub struct ChatProgress {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatState {
-    Working(Vec<RecordedTurn>),
+    Working {
+        turns: u32,
+        pending: Option<PendingCall>,
+    },
     /// No text means to post the fixed apology, which is not a model turn.
     Replying(Option<MessageText>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingCall {
+    pub turn: u32,
+    pub position: u32,
+    pub call: ToolCall,
 }
 
 pub trait ConversationStore {

@@ -605,16 +605,26 @@ fn checkpoints_round_trip_and_terminal_failure_completes_only_pending_calls() {
         store.count_attempt(first.id()),
         Err(LedgerError::Corrupt(_))
     ));
-    let ChatState::Working(turns) = progress.state else {
-        panic!("expected working")
+    let ChatState::Working {
+        turns: 1,
+        pending: Some(pending),
+    } = progress.state
+    else {
+        panic!("expected one turn with a pending call")
     };
+    assert_eq!(
+        (pending.turn, pending.position, &pending.call),
+        (0, 1, &calls[1])
+    );
+    let history = store.history(first.id()).unwrap();
     let [
-        Turn::Tools {
+        ChatMessage::Question(_),
+        ChatMessage::Turn(Turn::Tools {
             text,
             calls: recorded,
             continuation: opaque,
-        },
-    ] = turns.as_slice()
+        }),
+    ] = history.as_slice()
     else {
         panic!("expected tools")
     };
