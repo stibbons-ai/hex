@@ -241,6 +241,57 @@ fn replays_verbatim_thinking_and_grouped_results_or_rebuilds_for_another_model()
 }
 
 #[test]
+fn replays_recorded_answers_verbatim_or_as_plain_text_after_model_change() {
+    let raw = r#"[ {"type":"thinking","signature":"signed","thinking":"private"}, {"type":"text","text":"recorded "}, {"type":"text","text":"answer"} ]"#;
+    let Turn::Answer { text, continuation } = ask(
+        200,
+        format!(r#"{{"content":{raw},"stop_reason":"end_turn"}}"#),
+    )
+    .unwrap() else {
+        panic!("expected an answer");
+    };
+    let history = [
+        question(),
+        ChatMessage::Turn(Turn::Answer {
+            text: MessageText::parse("legacy answer").unwrap(),
+            continuation: None,
+        }),
+        ChatMessage::Question(MessageText::parse("second question").unwrap()),
+        ChatMessage::Turn(Turn::Answer { text, continuation }),
+        ChatMessage::Question(MessageText::parse("last question").unwrap()),
+    ];
+    let original: Value = serde_json::from_str(raw).unwrap();
+    for (name, content) in [("m", original), ("changed", json!("recorded answer"))] {
+        let (api, request) = request_peer(200, String::new(), turn("end_turn", "done"));
+        assert!(matches!(
+            model(api, name).turn(&history, &[]),
+            Ok(Turn::Answer { .. })
+        ));
+        let sent = request.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&sent).unwrap(),
+            json!({
+                "model": name, "max_tokens": 8,
+                "messages": [
+                    {"role":"user","content":"q"},
+                    {"role":"assistant","content":"legacy answer"},
+                    {"role":"user","content":"second question"},
+                    {"role":"assistant","content":content},
+                    {"role":"user","content":"last question"},
+                ],
+            })
+        );
+        let sent = String::from_utf8(sent).unwrap();
+        if name == "m" {
+            assert!(sent.contains(raw));
+        } else {
+            assert!(!sent.contains("private"));
+            assert!(!sent.contains("signed"));
+        }
+    }
+}
+
+#[test]
 fn rejects_inconsistent_tool_stops_bad_ids_and_non_object_arguments() {
     let block = |id, input| json!({"type":"tool_use","name":"lookup","id":id,"input":input});
     let valid = block("a", json!({}));

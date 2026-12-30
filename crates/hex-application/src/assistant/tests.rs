@@ -569,7 +569,21 @@ fn retries_each_retryable_model_error_and_not_terminal_errors() {
 #[test]
 fn eight_tool_turns_or_exhausted_durable_attempts_end_the_loop() {
     let peer = Peer::default();
-    peer.run((0..8).map(|_| Ok(tools(&["unknown"]))));
+    let id = peer.run(
+        (0..7)
+            .map(|_| Ok(tools(&["unknown"])))
+            .chain([Ok(tools(&["tool"]))]),
+    );
+    assert_eq!(*peer.calls.borrow(), [ToolCallId::derive(id, 7, 0)]);
+    let turns = peer.turns.borrow();
+    let Turn::Tools { calls, .. } = &turns[7] else {
+        panic!("expected tool turn");
+    };
+    assert_eq!(
+        calls.as_slice()[0].outcome,
+        Some(ToolOutcome::Failed("business failure".into()))
+    );
+    assert_eq!(peer.seen.borrow().len(), 8);
     peer.assert_reply(FAILURE_REPLY);
 
     let peer = Peer {
@@ -875,6 +889,43 @@ fn decided_replies_respect_the_durable_post_budget() {
                     .all(|(_, reply)| reply.as_str() == want)
             );
         }
+    }
+}
+
+#[test]
+fn exhausted_answer_reservation_posts_only_a_counted_apology() {
+    for (used, waits) in [(0, &[1, 3, 9][..]), (3, &[9, 1, 3, 9][..])] {
+        let peer = Peer {
+            turns: RefCell::new(vec![Turn::Answer {
+                text: text("answer"),
+                continuation: None,
+            }]),
+            attempts: Cell::new(used),
+            count_failures: Cell::new(4),
+            ..Peer::default()
+        };
+        peer.run([]);
+        assert!(peer.seen.borrow().is_empty());
+        let events = peer.events.borrow();
+        let finished: Vec<_> = events
+            .iter()
+            .filter(|event| matches!(event, ChatEvent::Terminal(_) | ChatEvent::ReplyPosted))
+            .collect();
+        assert!(
+            matches!(
+                finished.as_slice(),
+                [
+                    ChatEvent::Terminal(ChatFailure::Store(_)),
+                    ChatEvent::ReplyPosted
+                ]
+            ),
+            "{events:?}"
+        );
+        assert_eq!(*peer.reservations.borrow(), [1]);
+        assert_eq!(*peer.post_attempts.borrow(), [1]);
+        assert_eq!(peer.waits(), waits);
+        assert!(peer.failed.get());
+        peer.assert_reply(FAILURE_REPLY);
     }
 }
 

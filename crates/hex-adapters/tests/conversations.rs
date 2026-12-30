@@ -1015,6 +1015,22 @@ fn checkpoints_round_trip_and_terminal_failure_completes_only_pending_calls() {
         calls.as_slice()[1].outcome,
         Some(ToolOutcome::Failed(UNRECORDED_OUTCOME.into()))
     );
+
+    let id = next.id();
+    store.record_turn(id, 0, &answer("answer")).unwrap();
+    for previous in 0..3 {
+        store.count_attempt(id, previous).unwrap();
+    }
+    assert_eq!(store.load(id).unwrap().attempts, 3);
+    assert_eq!(store.record_failure(id).unwrap(), 0);
+    let assert_apology = |store: &SqliteConversationStore| {
+        let progress = store.load(id).unwrap();
+        assert_eq!(progress.attempts, 0);
+        assert_eq!(progress.state, ChatState::Replying(None));
+    };
+    assert_apology(&store);
+    drop(store);
+    assert_apology(&SqliteConversationStore::open(dir.path()).unwrap());
 }
 
 #[test]
