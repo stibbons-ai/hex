@@ -3000,6 +3000,38 @@ fn a_lost_move_reply_still_names_the_repeat_delivery() {
 }
 
 #[test]
+fn domain_literal_message_ids_distinguish_intakes_and_keep_the_original_bytes() {
+    let first = b"Message-ID: <one@[(x)]>\r\n\r\noriginal".to_vec();
+    let second = b"Message-ID: <two@[(x)]>\r\n\r\noriginal".to_vec();
+    let repeat = b"Message-ID: <one@[(x)]>\r\n\r\nchanged".to_vec();
+    let peer = Peer::start(
+        "IMAP4rev1 MOVE IDLE",
+        vec![
+            message(1, vec![], first.clone()),
+            message(2, vec![], second.clone()),
+            message(3, vec![], repeat),
+        ],
+    );
+    let home = Home::new(&peer, "");
+    let server = home.spawn();
+    peer.wait_for("all three deliveries in accepted", |s| {
+        s.inbox().is_empty() && s.folder(ACCEPTED).len() == 3 && s.idling == 1
+    });
+    let log = server.stop();
+    let (store, source) = home.store(&peer);
+    let rows = store.intakes(&source).unwrap();
+    let actual: Vec<_> = rows.iter().map(|row| row.raw.as_slice()).collect();
+    assert_eq!(actual, [first.as_slice(), second.as_slice()]);
+    assert!(
+        log.contains(&format!(
+            "INBOX {VALIDITY}/3 repeat delivery for Intake {}",
+            rows[0].id
+        )),
+        "{log}"
+    );
+}
+
+#[test]
 fn repeat_deliveries_with_and_without_message_id_only_move_to_accepted() {
     let by_id =
         b"Message-ID: <same-id@example.test>\r\nContent-Type: application/pdf\r\n\r\n%PDF-original"

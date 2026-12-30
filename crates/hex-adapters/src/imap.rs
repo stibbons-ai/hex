@@ -1787,6 +1787,7 @@ mod tests {
             "* 1 FETCH (UID 1 BODY[HEADER.FIELDS (X[] NIL)",
             "* 1 FETCH (UID 1 X] NIL)",
             "* 1 FETCH (UID 1 X bogus\tUID\t2)",
+            "* 1 FETCH (UID 1 X a\"b)",
         ] {
             responses_behind_completion(format!("{line}\r\n"), Some(ConnectionCause::Protocol));
         }

@@ -152,7 +152,7 @@ impl IntakeStore for WakeOnAcceptance<'_> {
         raw: &[u8],
     ) -> Result<Recorded, LedgerError> {
         let recorded = self.store.accept(source, accepted, raw)?;
-        if matches!(recorded, Recorded::Accepted { .. }) {
+        if matches!(recorded, Recorded::Accepted { repeat: false, .. }) {
             // An existing queued wake covers this Intake too; a disconnected worker must not block MOVE.
             let _ = self.wake.try_send(());
         }
@@ -244,7 +244,7 @@ mod tests {
         let source = MailSource::new("hex", "example.test", 993);
         let accepted = IntakeAccepted {
             id: EventId::generate(),
-            intake: IntakeId::derive(b"\r\nserver extraction fixture"),
+            intake: IntakeId::derive(PDF),
             run: RunId::generate(),
             delivery: MailDelivery {
                 validity: UidValidity::new(1).unwrap(),
@@ -281,6 +281,37 @@ mod tests {
         assert_eq!(row.id, accepted.intake);
         assert_eq!(row.state, IntakeState::Pending);
         assert_eq!(row.raw, PDF);
+    }
+
+    #[test]
+    fn fresh_acceptance_wakes_extraction_but_a_repeat_does_not() {
+        let dir = state();
+        let store = SqliteIntakeStore::open(dir.path()).unwrap();
+        let source = MailSource::new("hex", "example.test", 993);
+        let (wake, woken) = sync_channel(1);
+        let intake = WakeOnAcceptance {
+            store: &store,
+            wake,
+        };
+        let mut accepted = IntakeAccepted {
+            id: EventId::generate(),
+            intake: IntakeId::derive(PDF),
+            run: RunId::generate(),
+            delivery: MailDelivery {
+                validity: UidValidity::new(1).unwrap(),
+                uid: Uid::new(1).unwrap(),
+            },
+            category: Category::Er,
+            at: OccurredAt::from_unix_millis(1),
+        };
+        intake.accept(&source, &accepted, PDF).unwrap();
+        assert_eq!(woken.try_recv(), Ok(()));
+
+        accepted.id = EventId::generate();
+        accepted.run = RunId::generate();
+        accepted.delivery.uid = Uid::new(2).unwrap();
+        intake.accept(&source, &accepted, PDF).unwrap();
+        assert_eq!(woken.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
     }
 
     #[test]

@@ -326,6 +326,34 @@ fn intake_identity_ignores_comments_only_around_bracketed_message_ids() {
 }
 
 #[test]
+fn intake_identity_preserves_message_id_domain_literals() {
+    let derive = |value: &str| {
+        let header = format!("Message-ID: {value}\n");
+        IntakeId::derive(&[header.as_bytes(), RAW_FALLBACK].concat()).to_string()
+    };
+    // These UUIDv5 vectors were computed with Bun node:crypto, as above.
+    let literal = "intake_c03bbda0-dc38-55a3-942a-f1189b33dab0";
+    for value in [
+        "<AbC@[(x)<y>]>",
+        "AbC@[(x)<y>]",
+        "(first) <AbC@[(x)<y>]> (last)",
+    ] {
+        assert_eq!(derive(value), literal, "{value}");
+    }
+    let mut ids = HashSet::from([literal.to_owned(), FALLBACK.to_owned()]);
+    for value in ["<One@[(x)<y>]>", "<abc@[(x)<y>]>", "<AbC@[(z)<y>]>"] {
+        assert!(ids.insert(derive(value)), "{value}");
+    }
+    assert_eq!(
+        derive("<a@[]>"),
+        "intake_ebbdadb5-1c63-5800-86f5-2067263e896b"
+    );
+    for value in ["<a@[b]>", "a@[b]"] {
+        assert_eq!(derive(value), "intake_092d06eb-4311-5006-990f-5a3ccb14a8b9");
+    }
+}
+
+#[test]
 fn absent_or_unusable_message_id_uses_the_stable_fallback() {
     assert_eq!(IntakeId::derive(RAW_FALLBACK).to_string(), FALLBACK);
     let mut mismatches = Vec::new();
@@ -347,6 +375,23 @@ fn absent_or_unusable_message_id_uses_the_stable_fallback() {
         b"Message-ID: <a@b> (c) <c@d>\n",
         b"Message-ID: <a@b(c)>\n",
         b"Message-ID: <<a@b>>\n",
+        b"Message-ID: <a@b\n",
+        b"Message-ID: <a<b@c>\n",
+        b"Message-ID: a<b@c\n",
+        b"Message-ID: a>b@c\n",
+        b"Message-ID: a(b@c\n",
+        b"Message-ID: a)b@c\n",
+        b"Message-ID: <a@[(x)>\n",
+        b"Message-ID: <a@[(x)]\n",
+        b"Message-ID: <a@[(x)]c>\n",
+        b"Message-ID: <a@[(x) ]>\n",
+        b"Message-ID: <a@[(\\x)]>\n",
+        b"Message-ID: <a@[([)]>\n",
+        b"Message-ID: <a(b@[c]>\n",
+        b"Message-ID: <@[(x)]>\n",
+        b"Message-ID: <a@[(x)]> x\n",
+        b"Message-ID: <a@[b>(]>)\n",
+        b"Message-ID: <a@[b>(])\n",
         b"Message-ID: <a @b>\n",
         b"Message-ID: <a@\xff>\n",
         b"Message-ID: <a@\x7f>\n",

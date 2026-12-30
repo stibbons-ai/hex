@@ -288,8 +288,10 @@ impl IntakeId {
     /// UUIDv5 of `01 || id` when exactly one Message-ID field exists and its value is
     /// usable. Strip one optional bracket pair and any surrounding SP/TAB and comments.
     /// Comments must balance, may nest, and a backslash quotes the next byte. Bare IDs
-    /// allow no comments. Preserve case and require visible ASCII other than `<>()`
-    /// with nonempty parts around the last `@`.
+    /// allow no comments. Preserve case. An ID ending in a domain literal takes
+    /// precedence: a nonempty left part, the first `@`, then `[` and zero or more
+    /// RFC 5322 dtext bytes (0x21–0x5A or 0x5E–0x7E), then `]`. Otherwise require
+    /// visible ASCII other than `<>()` with nonempty parts around the last `@`.
     ///
     /// Headers end at the first empty line. LF (with an optional preceding CR) ends a
     /// line; SP/TAB at the start continues a field by dropping only the line end.
@@ -408,25 +410,48 @@ fn skip_id_comments(mut value: &[u8]) -> Option<&[u8]> {
     (depth == 0).then_some(value)
 }
 
+fn plain_id_byte(b: &u8) -> bool {
+    (0x21..=0x7e).contains(b) && !b"<>()".contains(b)
+}
+
+fn domain_literal_end(id: &[u8]) -> Option<usize> {
+    let at = id.iter().position(|&b| b == b'@')?;
+    let literal = id[at + 1..].strip_prefix(b"[")?;
+    let close = literal
+        .iter()
+        .position(|b| !matches!(b, 0x21..=0x5a | 0x5e..=0x7e))?;
+    (literal[close] == b']' && at != 0 && id[..at].iter().all(plain_id_byte))
+        .then_some(at + close + 3)
+}
+
 fn usable_message_id(value: &[u8]) -> Option<&[u8]> {
     let value = trim_blanks(value);
     let id = if value.starts_with(b"<") || value.starts_with(b"(") {
         let bracketed = skip_id_comments(value)?.strip_prefix(b"<")?;
+        if let Some(end) = domain_literal_end(bracketed) {
+            if let Some(trailing) = bracketed[end..].strip_prefix(b">") {
+                return skip_id_comments(trailing)?
+                    .is_empty()
+                    .then_some(&bracketed[..end]);
+            }
+            // Never interpret a `>` inside a complete literal as the closing bracket.
+            if bracketed[..end].contains(&b'>') {
+                return None;
+            }
+        }
         let end = bracketed.iter().position(|&b| b == b'>')?;
         if !skip_id_comments(&bracketed[end + 1..])?.is_empty() {
             return None;
         }
         &bracketed[..end]
     } else {
+        if domain_literal_end(value) == Some(value.len()) {
+            return Some(value);
+        }
         value
     };
     let at = id.iter().rposition(|&b| b == b'@')?;
-    (at > 0
-        && at + 1 < id.len()
-        && id
-            .iter()
-            .all(|b| (0x21..=0x7e).contains(b) && !b"<>()".contains(b)))
-    .then_some(id)
+    (at > 0 && at + 1 < id.len() && id.iter().all(plain_id_byte)).then_some(id)
 }
 
 impl EventId {
