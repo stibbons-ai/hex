@@ -363,8 +363,16 @@ fn scores_absent_labels_and_missing_or_empty_part_names() {
     let tiny = multipart(&[("image/png", Some("tiny.png"))]);
     let nameless = multipart(&[("text/plain", None), ("application/pdf", None)]);
     let empty_name = multipart(&[("text/plain", None), ("application/pdf", Some(""))]);
-    // The attached multipart's named PDF neither shifts part-2 nor becomes a false positive.
+    // Parts indexed inside an unencoded attached email are excluded from scoring and positions.
     let attached_email = format!(
+        "{MAIL}Content-Type: multipart/mixed; boundary=outer\r\n\r\n\
+         --outer\r\nContent-Type: message/rfc822\r\n\r\n\
+         Content-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"nested.pdf\"\r\n\r\n\
+         %PDF-nested\r\n\
+         --outer\r\nContent-Type: application/pdf\r\n\r\n%PDF-sibling\r\n--outer--\r\n"
+    );
+    // A base64-encoded attached email is not opened.
+    let encoded_email = format!(
         "{MAIL}Content-Type: multipart/mixed; boundary=outer\r\n\r\n\
          --outer\r\nContent-Type: message/rfc822\r\nContent-Transfer-Encoding: base64\r\n\r\n\
          Q29udGVudC1UeXBlOiBtdWx0aXBhcnQvbWl4ZWQ7IGJvdW5kYXJ5PWlubmVyDQoNCi0taW5uZXINCkNv\r\n\
@@ -402,6 +410,7 @@ fn scores_absent_labels_and_missing_or_empty_part_names() {
         matched(nameless.as_str()),
         matched(empty_name.as_str()),
         matched(attached_email.as_str()),
+        matched(encoded_email.as_str()),
     ] {
         let f = tempfile::tempdir().unwrap();
         fs::write(f.path().join("one.eml"), raw).unwrap();
