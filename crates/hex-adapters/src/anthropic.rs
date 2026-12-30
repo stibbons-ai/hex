@@ -1,9 +1,9 @@
 //! The language model over Anthropic's Messages API: one unary, non-streamed request per
-//! question, with the configured model and output limit and no fallback model or provider.
+//! Conversation turn, with the configured model and output limit and no fallback.
 
 use std::time::Duration;
 
-use hex_application::{LanguageModel, ModelError};
+use hex_application::{ChatMessage, LanguageModel, ModelError, Role};
 use hex_domain::MessageText;
 use serde::Deserialize;
 use ureq::Agent;
@@ -84,12 +84,22 @@ struct Block {
 }
 
 impl LanguageModel for Anthropic {
-    fn answer(&self, question: &MessageText) -> Result<MessageText, ModelError> {
-        let body = serde_json::json!({
+    fn answer(&self, messages: &[ChatMessage]) -> Result<MessageText, ModelError> {
+        let messages: Vec<_> = messages
+            .iter()
+            .map(|message| {
+                let role = match message.role {
+                    Role::User => "user",
+                    Role::Assistant => "assistant",
+                };
+                serde_json::json!({"role": role, "content": message.text.as_str()})
+            })
+            .collect();
+        let mut body = serde_json::json!({
             "model": self.name.0,
             "max_tokens": self.max_tokens,
-            "messages": [{"role": "user", "content": question.as_str()}],
         });
+        body["messages"] = serde_json::Value::Array(messages);
         let (status, body) = http::post_json(
             &self.agent,
             &self.url,
@@ -159,7 +169,10 @@ mod tests {
         };
         let key = Secret::parse("sk-ant-x", "sk-ant-").unwrap();
         let model = Anthropic::with_deadline(&settings, key, None, Duration::from_millis(300));
-        let answered = model.answer(&MessageText::parse("q").unwrap());
+        let answered = model.answer(&[ChatMessage {
+            role: Role::User,
+            text: MessageText::parse("q").unwrap(),
+        }]);
         assert_eq!(answered, Err(ModelError::Timeout));
     }
 }

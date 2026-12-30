@@ -522,8 +522,6 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
-    use crate::private_state::trusted_above;
-
     use super::*;
 
     #[test]
@@ -539,15 +537,5 @@ mod tests {
         );
         assert!(!dir.path().join(FILE).exists());
         assert!(SqliteIntakeStore::open_as(dir.path(), euid()).is_ok());
-    }
-
-    #[test]
-    fn only_directories_of_this_account_or_root_are_trusted_above_the_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = fs::canonicalize(dir.path()).unwrap().join("state");
-        fs::create_dir(&state).unwrap();
-        assert!(trusted_above(&state, euid()));
-        // The temporary directory above `state` belongs to this account, not to that one.
-        assert!(!trusted_above(&state, euid().wrapping_add(1)));
     }
 }

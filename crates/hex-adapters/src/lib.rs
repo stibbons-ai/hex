@@ -5,6 +5,7 @@ pub mod anthropic;
 pub mod clock;
 pub mod config;
 pub mod control;
+pub mod conversations;
 pub mod documents;
 pub mod http;
 pub mod imap;

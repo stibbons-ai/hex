@@ -9,10 +9,13 @@ mod mail;
 mod operation;
 
 pub use chat::{
-    ChatId, Conversation, InvalidChatRef, InvalidMessageText, MAX_TEXT, MessageText, MessageTs,
+    ChatAdapter, ChatId, Conversation, InvalidChatRef, InvalidMessageText, MAX_TEXT, MessageText,
+    MessageTs,
 };
 pub use document::{DocumentType, IntakeFailure, IntakeState, PartPosition};
-pub use id::{DocumentId, EventId, IdError, IntakeId, OperationId, PREFIXES, RunId};
+pub use id::{
+    ConversationId, DocumentId, EventId, IdError, IntakeId, MessageId, OperationId, PREFIXES, RunId,
+};
 pub use mail::{
     AcceptanceFailed, Category, IntakeAccepted, MailDelivery, MailSource, Placement, Refusal, Uid,
     UidValidity, UnknownCategory,

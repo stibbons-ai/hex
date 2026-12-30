@@ -2,9 +2,9 @@
 //!
 //! Each type has an explicit, unique prefix that does not follow its Rust name, and a fixed
 //! UUID version. Text and serde use `<prefix>_<canonical UUID>` (lowercase, hyphenated) and
-//! reject anything else; storage uses the 16 UUID bytes, never the text. Logical work gets a
-//! deterministic UUIDv5 from a fixed namespace and canonical domain data; each attempt, event
-//! and other new identity gets a fresh UUIDv7.
+//! reject anything else; storage uses the 16 UUID bytes, never the text. Logical work,
+//! Conversations and messages get deterministic UUIDv5 identities from fixed namespaces
+//! and canonical domain data; generated identities such as attempts and events use UUIDv7.
 //!
 //! Mixing types is a compile error:
 //!
@@ -24,6 +24,7 @@ use std::str::FromStr;
 
 use uuid::{Uuid, Variant};
 
+use crate::chat::{Conversation, MessageTs};
 use crate::document::PartPosition;
 use crate::operation::OperationName;
 
@@ -51,7 +52,7 @@ impl fmt::Display for IdError {
 impl std::error::Error for IdError {}
 
 /// Prefixes are lowercase ASCII letters, so `<prefix>_` never starts another type's form.
-const fn valid_prefix(prefix: &str) -> bool {
+pub(crate) const fn valid_prefix(prefix: &str) -> bool {
     let bytes = prefix.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -188,15 +189,65 @@ uuid_id!(
     prefix = "doc",
     version = 5
 );
+uuid_id!(
+    /// One direct-message root and all its replies.
+    ConversationId,
+    prefix = "conv",
+    version = 5
+);
+uuid_id!(
+    /// One incoming message, independent of which root it refers to.
+    MessageId,
+    prefix = "msg",
+    version = 5
+);
 
 /// Every identity prefix; each must be unique.
-pub const PREFIXES: [&str; 5] = [
+pub const PREFIXES: [&str; 7] = [
     OperationId::PREFIX,
     RunId::PREFIX,
     EventId::PREFIX,
     IntakeId::PREFIX,
     DocumentId::PREFIX,
+    ConversationId::PREFIX,
+    MessageId::PREFIX,
 ];
+
+// Fixed namespaces and encoding: changing them would orphan persisted history.
+const CONVERSATION_NAMESPACE: Uuid = Uuid::from_u128(0x9df86521_be6a_485f_adab_3fc6f8d1c4b6);
+const MESSAGE_NAMESPACE: Uuid = Uuid::from_u128(0x18310dbd_6af3_4313_889c_7ecffa7871d7);
+
+fn chat_uuid(namespace: &Uuid, conversation: &Conversation, ts: &MessageTs) -> Uuid {
+    let fields = [
+        conversation.adapter.as_str(),
+        conversation.workspace.as_str(),
+        conversation.channel.as_str(),
+        ts.as_str(),
+    ];
+    let mut name = Vec::with_capacity(fields.iter().map(|field| 4 + field.len()).sum());
+    for field in fields {
+        let length = u32::try_from(field.len()).expect("validated chat reference length");
+        name.extend_from_slice(&length.to_be_bytes());
+        name.extend_from_slice(field.as_bytes());
+    }
+    Uuid::new_v5(namespace, &name)
+}
+
+impl ConversationId {
+    pub fn derive(conversation: &Conversation) -> Self {
+        Self(chat_uuid(
+            &CONVERSATION_NAMESPACE,
+            conversation,
+            &conversation.root,
+        ))
+    }
+}
+
+impl MessageId {
+    pub fn derive(conversation: &Conversation, ts: &MessageTs) -> Self {
+        Self(chat_uuid(&MESSAGE_NAMESPACE, conversation, ts))
+    }
+}
 
 /// UUIDv5 namespace of operations. Fixed forever: changing it renames every operation.
 const OPERATION_NAMESPACE: Uuid = Uuid::from_u128(0x845ba1e2_0dcb_4854_884e_b782d160560c);

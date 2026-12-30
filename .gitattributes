@@ -2,3 +2,5 @@
 # .eml files (CRLF by design), and expected.json stays LF on every platform.
 eval/fixtures/synthetic/*.eml -text
 eval/fixtures/synthetic/expected.json text eol=lf
+
+crates/hex-adapters/tests/fixtures/conversations-v1.sqlite binary

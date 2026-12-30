@@ -17,10 +17,11 @@ use hex_domain::{
     EventId, FailureCause, IdError, OccurredAt, OperationAccepted, OperationFailed, OperationId,
     OperationName, OperationRetried, OperationState, OperationSucceeded, RunId,
 };
+use rusqlite::config::DbConfig;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, Row, Transaction, TransactionBehavior};
 
-/// Schema version in `PRAGMA user_version`; a file with another version is refused unchanged.
+/// Schema version in `PRAGMA user_version`; another version is refused without ledger writes.
 /// Version 1 (#85) had no terminal failures; only verification services ever wrote it.
 const SCHEMA_VERSION: i64 = 2;
 
@@ -81,9 +82,12 @@ pub(crate) fn storage(during: &'static str) -> impl FnOnce(rusqlite::Error) -> L
     }
 }
 
-/// Opens or creates the SQLite file at `path`, takes its exclusive lock for the connection's
-/// lifetime, and creates `schema` in a new file. Only a store with a v1 upgrade supplied
-/// can open a v1 file when `version` is newer.
+/// Opens or creates the SQLite file at `path` and holds its exclusive lock for the connection's
+/// lifetime. Creates `schema` in an empty version-zero file, then applies `upgrade_v1` if
+/// supplied. Upgrades version one when an upgrade is supplied, otherwise opens the expected
+/// `version`. Refuses nonempty version-zero files and all other versions. Refusal writes
+/// no database or WAL bytes, though SQLite can roll back an interrupted rollback-journal
+/// transaction while opening the file.
 pub(crate) fn open_exclusive(
     path: &Path,
     schema: &str,
@@ -91,6 +95,11 @@ pub(crate) fn open_exclusive(
     upgrade_v1: Option<&str>,
 ) -> Result<Connection, LedgerError> {
     let mut connection = Connection::open(path).map_err(storage("open the state file"))?;
+    // Refusing a file with an uncheckpointed WAL must not checkpoint it on close.
+    // Even after a clean close, a WAL can contain committed data needed for backups.
+    connection
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .map_err(storage("configure the state file"))?;
     connection
         .busy_timeout(Duration::ZERO)
         .and_then(|()| {
@@ -111,6 +120,17 @@ pub(crate) fn open_exclusive(
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(storage("read the schema version"))?;
     if found == 0 {
+        if tx
+            .query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema)", [], |row| {
+                row.get::<_, bool>(0)
+            })
+            .map_err(storage("check for an empty schema"))?
+        {
+            return Err(LedgerError::UnsupportedSchema {
+                found,
+                expected: version,
+            });
+        }
         tx.execute_batch(schema)
             .map_err(storage("create the schema"))?;
     }

@@ -14,8 +14,9 @@ use std::time::Duration;
 
 use hex_adapters::anthropic::Anthropic;
 use hex_adapters::clock::SystemClock;
-use hex_adapters::config::{self, AssistantSettings, Settings};
+use hex_adapters::config::{self, AssistantSettings, MailboxSettings, Settings};
 use hex_adapters::control::Endpoint;
+use hex_adapters::conversations::SqliteConversationStore;
 use hex_adapters::diagnose;
 use hex_adapters::http::Tls;
 use hex_adapters::imap::{ImapMailbox, Stop};
@@ -24,10 +25,10 @@ use hex_adapters::secret::Secret;
 use hex_adapters::signal::ShutdownSignal;
 use hex_adapters::slack::{SlackSettings, SlackWeb, SocketMode};
 use hex_application::{
-    AcceptMail, AnswerChat, Answered, ChatRequest, Clock, DispatchAborted, DispatchPending,
-    Dispatched, FailedPage, LedgerError, OperationLedger, Perform, PerformFailed, RecoverRuns,
-    Recovery, RegisterOperation, ReportStatus, Retry, RunView, StartFailed, StartOperation,
-    Started, Unrecorded,
+    AcceptMail, AnswerChat, AnswerError, Answered, ChatRequest, Clock, DispatchAborted,
+    DispatchPending, Dispatched, FailedPage, LedgerError, OperationLedger, Perform, PerformFailed,
+    RecoverRuns, Recovery, RegisterOperation, ReportStatus, Retry, RunView, StartFailed,
+    StartOperation, Started, Unrecorded,
 };
 use hex_domain::{OperationId, OperationName, RunId};
 
@@ -56,9 +57,27 @@ pub fn run(config_path: &Path, operations: Option<Operations<'_>>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Read mailbox files before locking any store: closing an alias would release SQLite's locks.
+    let stop = Stop::new();
+    let mailbox = match &settings.mailbox {
+        None => None,
+        Some(mailbox) => match ImapMailbox::new(mailbox, &stop) {
+            Ok(imap) => Some((mailbox, imap)),
+            Err(e) => {
+                diagnose!("hex-server: mailbox: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
     let assistant = match &settings.assistant {
         None => None,
-        Some(assistant) => match Assistant::compose(assistant) {
+        Some(assistant) => match Assistant::compose(
+            assistant,
+            settings
+                .state
+                .as_deref()
+                .expect("settings require state with Slack"),
+        ) {
             Ok(assistant) => Some(assistant),
             Err(e) => {
                 diagnose!("hex-server: assistant: {e}");
@@ -66,7 +85,7 @@ pub fn run(config_path: &Path, operations: Option<Operations<'_>>) -> ExitCode {
             }
         },
     };
-    match serve(&settings, assistant.as_ref(), operations) {
+    match serve(&settings, &stop, mailbox, assistant.as_ref(), operations) {
         Ok(()) => {
             diagnose!("hex-server: stopped");
             ExitCode::SUCCESS
@@ -82,10 +101,14 @@ struct Assistant<'a> {
     tls: Option<Tls>,
     slack: SlackWeb,
     model: Anthropic,
+    store: SqliteConversationStore,
 }
 
 impl<'a> Assistant<'a> {
-    fn compose(settings: &'a AssistantSettings) -> Result<Self, Box<dyn std::error::Error>> {
+    fn compose(
+        settings: &'a AssistantSettings,
+        state: &Path,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let app = Secret::from_env(SLACK_APP_TOKEN, "xapp-")?;
         let bot = Secret::from_env(SLACK_BOT_TOKEN, "xoxb-")?;
         let key = Secret::from_env(ANTHROPIC_API_KEY, "sk-ant-")?;
@@ -98,6 +121,7 @@ impl<'a> Assistant<'a> {
         Ok(Self {
             slack: SlackWeb::new(&settings.slack.api, bot, tls.as_ref()),
             model: Anthropic::new(&settings.model, key, tls.as_ref()),
+            store: SqliteConversationStore::open(state)?,
             slack_settings: &settings.slack,
             app,
             tls,
@@ -126,23 +150,30 @@ impl<'a> Assistant<'a> {
 
     /// Answers queued requests one at a time until the queue closes or shutdown.
     fn answer(&self, requests: Receiver<ChatRequest>, shutdown: &ShutdownSignal) {
-        let answer = AnswerChat::new(&self.model, &self.slack);
+        let answer = AnswerChat::new(&self.store, &self.model, &self.slack);
         while let Ok(request) = requests.recv() {
             if shutdown.wait(Duration::ZERO) {
                 break;
             }
-            report_answer(answer.answer(&request));
+            match answer.answer(&request) {
+                Some(answered) => report_answer(answered),
+                None => diagnose!("hex-server: assistant: duplicate message ignored"),
+            }
         }
     }
 }
 
 /// Logs what answering a request did, without its content.
 fn report_answer(answered: Answered) {
-    if let Err(e) = answered.typing {
+    if let Some(e) = answered.typing_error {
         diagnose!("hex-server: assistant: typing indication failed: {e}");
     }
-    if let Err(e) = answered.answer {
-        diagnose!("hex-server: assistant: no answer, explained in the conversation: {e}");
+    match answered.answer {
+        Ok(()) => {}
+        Err(AnswerError::Store(e)) => {
+            diagnose!("hex-server: assistant: conversation storage failed: {e}")
+        }
+        Err(AnswerError::Model(e)) => diagnose!("hex-server: assistant: no answer: {e}"),
     }
     match answered.reply {
         Ok(()) => diagnose!("hex-server: assistant: reply posted"),
@@ -152,6 +183,8 @@ fn report_answer(answered: Answered) {
 
 fn serve(
     settings: &Settings,
+    stop: &Stop,
+    mailbox: Option<(&MailboxSettings, ImapMailbox<'_>)>,
     assistant: Option<&Assistant<'_>>,
     operations: Option<Operations<'_>>,
 ) -> Result<(), ()> {
@@ -159,18 +192,14 @@ fn serve(
     // Before binding, so a signal as soon as the socket exists still shuts down cleanly.
     let shutdown = ShutdownSignal::install()
         .map_err(|e| diagnose!("hex-server: cannot install signal handlers: {e}"))?;
-    // Set up before binding, so a mailbox that cannot work stops startup.
-    let stop = Stop::new();
-    let mail = match &settings.mailbox {
-        Some(mailbox) => {
+    let mail = match mailbox {
+        Some((mailbox, imap)) => {
             let state = settings
                 .state
                 .as_ref()
                 .expect("settings require state with a mailbox");
             let store = SqliteIntakeStore::open(state)
                 .map_err(|e| diagnose!("hex-server: cannot open Intake store: {e}"))?;
-            let imap = ImapMailbox::new(mailbox, &stop)
-                .map_err(|e| diagnose!("hex-server: mailbox: {e}"))?;
             Some((store, imap, mailbox, state))
         }
         None => None,
@@ -179,7 +208,7 @@ fn serve(
         .map_err(|e| diagnose!("hex-server: control socket {socket}: {e}"))?;
     let status = ReportStatus::start();
     diagnose!("hex-server: serving status on {socket}");
-    let served = with_workers(&stop, &shutdown, |scope, wake_extraction| {
+    let served = with_workers(stop, &shutdown, |scope, wake_extraction| {
         if let Some(assistant) = assistant {
             let (queue, requests) = mpsc::sync_channel(QUEUE);
             let shutdown = &shutdown;
@@ -192,7 +221,6 @@ fn serve(
         }
         if let Some((store, imap, settings, state)) = &mail {
             let (wake, woken) = mpsc::sync_channel(1);
-            let stop = &stop;
             start_worker(scope, "Document extraction", move || {
                 extraction::run(state, store, woken, stop, extraction::RETRY);
             })?;

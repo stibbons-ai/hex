@@ -12,7 +12,7 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use hex_application::{ChannelError, ChatChannel, ChatRequest};
-use hex_domain::{ChatId, Conversation, MessageText, MessageTs};
+use hex_domain::{ChatAdapter, ChatId, Conversation, MessageText, MessageTs};
 use serde::Deserialize;
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Message, WebSocket};
@@ -174,12 +174,17 @@ pub fn admit(settings: &SlackSettings, payload: &serde_json::Value) -> Result<Ch
     Ok(ChatRequest {
         // A reply carries its root's timestamp; a root is its own.
         conversation: Conversation {
+            adapter: ADAPTER,
+            workspace: settings.team.clone(),
             channel,
-            root: thread.unwrap_or(ts),
+            root: thread.unwrap_or_else(|| ts.clone()),
         },
+        ts,
         text,
     })
 }
+
+pub const ADAPTER: ChatAdapter = ChatAdapter::new("slack");
 
 /// The Web API side: replies and the typing indication, with the bot token.
 pub struct SlackWeb {
@@ -619,6 +624,7 @@ mod tests {
     #[test]
     fn only_plain_direct_messages_from_the_allowed_user_are_admitted() {
         let root = admit(&settings(), &payload(dm(serde_json::json!({})))).unwrap();
+        assert_eq!(root.conversation.adapter.as_str(), "slack");
         assert_eq!(root.conversation.root.as_str(), "1.000200");
         assert_eq!(root.text.as_str(), "hi");
         let reply = admit(

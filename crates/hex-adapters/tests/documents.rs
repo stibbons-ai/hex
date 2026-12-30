@@ -136,7 +136,7 @@ fn assert_fifo_refused(with_reader: bool) {
         matches!(
             error,
             Some(LedgerError::Storage {
-                during: "use the state directory (it must be yours, mode 700)",
+                during: "use the state file (it must be a regular file that you own and can write)",
                 cause: StorageCause::CannotOpen,
             })
         ),

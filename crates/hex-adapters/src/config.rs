@@ -34,7 +34,7 @@ pub struct Settings {
     pub socket: ControlSocket,
     /// The Slack assistant; `None` when neither `[slack]` nor `[model]` is set.
     pub assistant: Option<AssistantSettings>,
-    /// The private state directory; required with a mailbox.
+    /// The private state directory; required with a mailbox or Slack.
     pub state: Option<PathBuf>,
     /// The mailbox whose INBOX hex accepts mail from, if configured.
     pub mailbox: Option<MailboxSettings>,
@@ -160,7 +160,7 @@ pub fn parse(text: &str) -> Result<Settings, ConfigError> {
     if !table.is_empty() {
         return Err(ConfigError::UnknownSetting("the top level"));
     }
-    if mailbox.is_some() && state.is_none() {
+    if (mailbox.is_some() || slack.is_some()) && state.is_none() {
         return Err(ConfigError::Missing("state"));
     }
     let socket = ControlSocket::parse(&socket).map_err(ConfigError::Socket)?;
@@ -505,6 +505,7 @@ mod tests {
     }
 
     const ASSISTANT: &str = r#"socket = "/a/b"
+state = "/s"
 [slack]
 team = "T1"
 allowed_users = ["U1"]
@@ -755,7 +756,7 @@ name = "claude-test"
 
     #[test]
     fn one_settings_file_can_enable_mail_and_the_assistant() {
-        let assistant_tables = ASSISTANT.split_once('\n').unwrap().1;
+        let assistant_tables = &ASSISTANT[ASSISTANT.find("[slack]").unwrap()..];
         let settings = parse(&format!("{MAILBOX}{assistant_tables}")).unwrap();
         let mailbox = settings.mailbox.unwrap();
         assert_eq!(mailbox.host, "imap.example.com");

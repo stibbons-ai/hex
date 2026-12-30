@@ -10,8 +10,8 @@ use std::time::Duration;
 use hex_adapters::anthropic::{Anthropic, ModelName, ModelSettings};
 use hex_adapters::http::Url;
 use hex_adapters::secret::Secret;
-use hex_adapters::slack::SlackWeb;
-use hex_application::{ChannelError, ChatChannel, LanguageModel, ModelError};
+use hex_adapters::slack::{ADAPTER, SlackWeb};
+use hex_application::{ChannelError, ChatChannel, ChatMessage, LanguageModel, ModelError, Role};
 use hex_domain::{ChatId, Conversation, MessageText, MessageTs};
 
 const LEAK: &str = "SENTINEL-provider-text";
@@ -61,11 +61,16 @@ fn ask_at(api: Url) -> Result<MessageText, ModelError> {
         name: ModelName::parse("m").unwrap(),
         max_tokens: 8,
     };
-    Anthropic::new(&settings, secret("sk-ant-x"), None).answer(&MessageText::parse("q").unwrap())
+    Anthropic::new(&settings, secret("sk-ant-x"), None).answer(&[ChatMessage {
+        role: Role::User,
+        text: MessageText::parse("q").unwrap(),
+    }])
 }
 
 fn post_at(api: Url) -> Result<(), ChannelError> {
     let conversation = Conversation {
+        adapter: ADAPTER,
+        workspace: ChatId::parse("T1").unwrap(),
         channel: ChatId::parse("D1").unwrap(),
         root: MessageTs::parse("1.2").unwrap(),
     };

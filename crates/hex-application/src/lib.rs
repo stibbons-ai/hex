@@ -8,8 +8,8 @@ mod mail;
 mod operations;
 
 pub use assistant::{
-    AnswerChat, Answered, ChannelError, ChatChannel, ChatRequest, FAILURE_REPLY, LanguageModel,
-    ModelError,
+    AnswerChat, AnswerError, Answered, ChannelError, ChatChannel, ChatMessage, ChatRequest,
+    ConversationStore, FAILURE_REPLY, LanguageModel, ModelError, Role,
 };
 pub use extraction::{
     CandidatePart, Document, DocumentStore, DocumentStoreError, ExtractDocuments, ExtractError,
