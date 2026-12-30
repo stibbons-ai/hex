@@ -257,6 +257,27 @@ fn a_nonempty_version_zero_database_is_refused_unchanged() {
 }
 
 #[test]
+fn a_version_zero_database_with_only_an_application_id_is_refused_unchanged() {
+    let dir = private_dir();
+    let path = dir.path().join(FILE);
+    let db = Connection::open(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    db.pragma_update(None, "application_id", 1234).unwrap();
+    drop(db);
+
+    let before = fs::read(&path).unwrap();
+    let error = SqliteConversationStore::open(dir.path()).err().unwrap();
+    assert_eq!(
+        error.to_string(),
+        "stored schema version 0 is not supported (this build reads 1)"
+    );
+    assert!(
+        fs::read(path).unwrap() == before,
+        "Conversation file changed"
+    );
+}
+
+#[test]
 fn a_preexisting_empty_state_file_accepts_a_question() {
     let dir = private_dir();
     let path = dir.path().join(FILE);

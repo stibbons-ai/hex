@@ -278,12 +278,13 @@ extension; without `MOVE` nothing is moved and the service keeps reporting why.
   there is eligible for retry, after the same delay or a restart. An already recorded delivery
   is only moved, not fetched or accepted again. Accepted mail put back in INBOX under new
   delivery coordinates is fetched to identify it, then moved without another Intake.
-- This build reads only its own Intake store version. Other versions and non-empty files
-  without a schema version are refused unchanged. For version 1 or 2, stop hex and remove
-  `intake.sqlite` and `documents.sqlite` together. Removing them discards the stored mail and
-  Documents. Before removing them, check that the emails are still on the server in INBOX
-  or the configured accepted folder, or back up both files. To accept the emails again,
-  move those in the accepted folder back to INBOX.
+- Each state store reads only its expected schema version and initializes only a zero-byte
+  file. Refusal writes no database or WAL bytes, except that SQLite may roll back an
+  interrupted rollback-journal transaction while opening the file. If `intake.sqlite` is
+  version 1 or 2, stop hex and remove `intake.sqlite` and `documents.sqlite` together.
+  Removing them discards the stored mail and Documents. Before removing them, check that the
+  emails are still on the server in INBOX or the configured accepted folder, or back up both
+  files. To accept the emails again, move those in the accepted folder back to INBOX.
 - INBOX size: each scan lists all of INBOX in one search and one size listing, each bounded
   (1 MiB per line, 16 MiB per reply). An INBOX of very many emails, roughly a hundred thousand,
   exceeds them: every scan then fails with `cannot list INBOX: unexpected server response` and
