@@ -1,14 +1,14 @@
 //! Slack as the assistant's channel: events arrive over Socket Mode, an outbound WebSocket the
 //! service opens itself (no public endpoint), and answers go out through the Web API.
 //!
-//! Admission happens here, before anything is logged, queued or answered: only a plain,
-//! unedited `message` event from the one allowed human, in the configured direct message (the
-//! Main channel), in the configured workspace becomes a [`ChatRequest`]. Everything else is acknowledged and dropped with a fixed
-//! reason that names no ID and quotes no text. Every envelope is acknowledged as soon as it is
-//! read, before it is decoded, so Slack never redelivers because hex was busy.
+//! Only a plain, unedited `message` from the allowed human in the configured workspace and
+//! Main channel is admitted. Accept it before acknowledging; a redelivery is deduplicated by
+//! the store. A failed acceptance gets one best-effort apology after acknowledgement.
 
 use std::fmt;
 use std::io;
+use std::sync::mpsc::{TrySendError, sync_channel};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use hex_application::{ChannelError, ChatChannel, ChatRequest, LedgerError, failure_reply};
@@ -357,7 +357,7 @@ pub struct SocketMode<'a> {
     pub app: &'a Secret,
     pub tls: Option<&'a Tls>,
     pub shutdown: &'a ShutdownSignal,
-    pub channel: &'a dyn ChatChannel,
+    pub channel: &'a (dyn ChatChannel + Sync),
 }
 
 impl SocketMode<'_> {
@@ -367,19 +367,48 @@ impl SocketMode<'_> {
 
     /// [`Self::run`] with liveness thresholds `silence`, so tests need not wait a minute.
     fn run_with(&self, accept: &dyn Fn(&ChatRequest) -> Result<(), LedgerError>, silence: Silence) {
-        let agent = http::agent(self.tls, API_DEADLINE);
-        let mut dialer = Dialer::default();
-        let mut backoff = MIN_BACKOFF;
-        loop {
-            match self.connection(&agent, &mut dialer, accept, &mut backoff, silence) {
-                Ended::Shutdown => return,
-                Ended::Reconnect(why) => diagnose!("hex-server: slack: reconnecting: {why}"),
-                Ended::Failed(why) => diagnose!("hex-server: slack: connection failed: {why}"),
+        thread::scope(|scope| {
+            let (send, receive) = sync_channel(4);
+            scope.spawn(move || {
+                for conversation in receive {
+                    self.apologize(&conversation);
+                }
+            });
+            let hand_off = |conversation| {
+                if let Err(
+                    TrySendError::Full(conversation) | TrySendError::Disconnected(conversation),
+                ) = send.try_send(conversation)
+                {
+                    self.apologize(&conversation);
+                }
+            };
+            let agent = http::agent(self.tls, API_DEADLINE);
+            let mut dialer = Dialer::default();
+            let mut backoff = MIN_BACKOFF;
+            loop {
+                match self.connection(
+                    &agent,
+                    &mut dialer,
+                    accept,
+                    &hand_off,
+                    &mut backoff,
+                    silence,
+                ) {
+                    Ended::Shutdown => return,
+                    Ended::Reconnect(why) => diagnose!("hex-server: slack: reconnecting: {why}"),
+                    Ended::Failed(why) => diagnose!("hex-server: slack: connection failed: {why}"),
+                }
+                if self.shutdown.wait(backoff) {
+                    return;
+                }
+                backoff = (backoff * 2).min(MAX_BACKOFF);
             }
-            if self.shutdown.wait(backoff) {
-                return;
-            }
-            backoff = (backoff * 2).min(MAX_BACKOFF);
+        });
+    }
+
+    fn apologize(&self, conversation: &Conversation) {
+        if let Err(e) = self.channel.reply(conversation, &failure_reply()) {
+            diagnose!("hex-server: slack: acceptance apology not posted: {e}");
         }
     }
 
@@ -389,6 +418,7 @@ impl SocketMode<'_> {
         agent: &Agent,
         dialer: &mut Dialer,
         accept: &dyn Fn(&ChatRequest) -> Result<(), LedgerError>,
+        apologize: &dyn Fn(Conversation),
         backoff: &mut Duration,
         silence: Silence,
     ) -> Ended {
@@ -409,10 +439,10 @@ impl SocketMode<'_> {
                     (heard, pinged) = (Instant::now(), false);
                     match Self::envelope(
                         self.settings,
-                        self.channel,
                         &mut socket,
                         text.as_bytes(),
                         accept,
+                        apologize,
                     ) {
                         Ok(Handled::Hello) => *backoff = MIN_BACKOFF,
                         Ok(Handled::Disconnect) => {
@@ -505,13 +535,13 @@ impl SocketMode<'_> {
         Ok(socket)
     }
 
-    /// Work admitted here is durable before Slack stops retrying its delivery.
+    /// Attempt acceptance before ACK; schedule a failed acceptance's apology only after ACK.
     fn envelope(
         settings: &SlackSettings,
-        channel: &dyn ChatChannel,
         socket: &mut WebSocket<impl io::Read + io::Write>,
         text: &[u8],
         accept: &dyn Fn(&ChatRequest) -> Result<(), LedgerError>,
+        apologize: &dyn Fn(Conversation),
     ) -> Result<Handled, String> {
         #[derive(Deserialize)]
         struct Envelope {
@@ -527,10 +557,13 @@ impl SocketMode<'_> {
         };
         let admitted = (envelope.kind.as_deref() == Some("events_api"))
             .then(|| admit(settings, &envelope.payload));
-        let failure = if let Some(Ok(request)) = &admitted {
-            accept(request).err().map(|error| (request, error))
+        let failure = if let Some(Ok(request)) = &admitted
+            && let Err(error) = accept(request)
+        {
+            diagnose!("hex-server: slack: conversation acceptance failed: {error}");
+            true
         } else {
-            None
+            false
         };
         let acknowledged = if let Some(id) = &envelope.envelope_id {
             let ack = serde_json::json!({ "envelope_id": id }).to_string();
@@ -538,14 +571,10 @@ impl SocketMode<'_> {
         } else {
             Ok(())
         };
-        if let Some((_, error)) = &failure {
-            diagnose!("hex-server: slack: conversation acceptance failed: {error}");
-        }
         acknowledged?;
-        if let Some((request, _)) = failure
-            && let Err(e) = channel.reply(&request.conversation, &failure_reply())
-        {
-            diagnose!("hex-server: slack: acceptance apology not posted: {e}");
+        if failure && let Some(Ok(request)) = admitted {
+            apologize(request.conversation);
+            return Ok(Handled::Other);
         }
         Ok(match envelope.kind.as_deref() {
             Some("hello") => Handled::Hello,
@@ -662,20 +691,6 @@ mod tests {
             }
         }
 
-        struct Channel<'a>(&'a RefCell<Vec<&'static str>>);
-        impl ChatChannel for Channel<'_> {
-            fn reply(
-                &self,
-                conversation: &Conversation,
-                text: &MessageText,
-            ) -> Result<(), ChannelError> {
-                assert_eq!(conversation.root.as_str(), "1.000200");
-                assert_eq!(*text, failure_reply());
-                self.0.borrow_mut().push("apologize");
-                Ok(())
-            }
-        }
-
         let events = RefCell::new(Vec::new());
         let envelope = serde_json::json!({
             "envelope_id":"e1", "type":"events_api", "payload":payload(dm(serde_json::json!({}))),
@@ -690,13 +705,16 @@ mod tests {
             );
             let handled = SocketMode::envelope(
                 &settings(),
-                &Channel(&events),
                 &mut socket,
                 envelope.as_bytes(),
                 &|request| {
                     assert_eq!(request.text.as_str(), "hi");
                     events.borrow_mut().push("accept");
                     Err(LedgerError::InUse)
+                },
+                &|conversation| {
+                    assert_eq!(conversation.root.as_str(), "1.000200");
+                    events.borrow_mut().push("apologize");
                 },
             );
             if ack_fails {
@@ -1085,7 +1103,12 @@ mod tests {
 
     /// Runs Socket Mode against `api` on another thread until the test's `body` returns, then
     /// raises shutdown, so a regression fails the test instead of hanging it.
-    fn running<T>(api: Url, silence: Silence, body: impl FnOnce() -> T) -> T {
+    fn running<T>(
+        api: Url,
+        silence: Silence,
+        accept: &(dyn Fn(&ChatRequest) -> Result<(), LedgerError> + Sync),
+        body: impl FnOnce() -> T,
+    ) -> T {
         let settings = SlackSettings { api, ..settings() };
         let app = Secret::parse("xapp-x", "xapp-").unwrap();
         let shutdown = ShutdownSignal::install().unwrap();
@@ -1103,13 +1126,107 @@ mod tests {
                     shutdown: &shutdown,
                     channel: &channel,
                 }
-                .run_with(&|_| Ok(()), silence);
+                .run_with(accept, silence);
             });
-            let result = body();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
             shutdown.raise();
             run.join().unwrap();
-            result
+            result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         })
+    }
+
+    #[test]
+    fn broken_acknowledgement_reconnects_and_redelivery_creates_no_second_work() {
+        use std::fs;
+        use std::os::{fd::AsRawFd, unix::fs::PermissionsExt};
+        use std::sync::Mutex;
+
+        use crate::conversations::SqliteConversationStore;
+        use hex_application::{ConversationStore, Turn};
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let store = SqliteConversationStore::open(dir.path()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = api(format!("ws://{}/link", listener.local_addr().unwrap()));
+        let (recorded, committed) = std::sync::mpsc::channel();
+        let (reset, ack_can_run) = std::sync::mpsc::channel();
+        let ack_can_run = Mutex::new(ack_can_run);
+        let accept = |request: &ChatRequest| {
+            if store.accept(request)? {
+                recorded.send(request.clone()).unwrap();
+                // Do not race the ACK with the peer reset.
+                ack_can_run
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap();
+            }
+            Ok(())
+        };
+        let envelope = || {
+            Message::text(serde_json::json!({
+            "envelope_id":"e1", "type":"events_api", "payload":payload(dm(serde_json::json!({}))),
+        }).to_string())
+        };
+
+        running(api, SILENCE, &accept, || {
+            let mut first = tungstenite::accept(accepted(&listener).unwrap()).unwrap();
+            first.send(envelope()).unwrap();
+            let request = committed.recv_timeout(Duration::from_secs(2)).unwrap();
+            let settings = settings();
+            let claim = || {
+                store
+                    .claim(ADAPTER, &settings.team, &settings.main_channel, &[])
+                    .unwrap()
+            };
+            assert_eq!(claim().unwrap().id, request.id());
+            store
+                .record_turn(
+                    request.id(),
+                    0,
+                    &Turn::Answer {
+                        text: MessageText::parse("answer").unwrap(),
+                        continuation: None,
+                    },
+                )
+                .unwrap();
+            store.close(request.id()).unwrap();
+
+            let linger = libc::linger {
+                l_onoff: 1,
+                l_linger: 0,
+            };
+            // SAFETY: the live socket and initialized linger value are valid for setsockopt.
+            assert_eq!(
+                unsafe {
+                    libc::setsockopt(
+                        first.get_ref().as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_LINGER,
+                        (&raw const linger).cast(),
+                        size_of::<libc::linger>() as libc::socklen_t,
+                    )
+                },
+                0
+            );
+            drop(first);
+            reset.send(()).unwrap();
+
+            let stream = accepted(&listener).expect("no reconnect after broken ACK");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut second = tungstenite::accept(stream).unwrap();
+            second.send(envelope()).unwrap();
+            assert_eq!(
+                second.read().unwrap(),
+                Message::text(r#"{"envelope_id":"e1"}"#)
+            );
+            assert!(committed.try_recv().is_err());
+            assert!(claim().is_none());
+            assert_eq!(store.history(request.id()).unwrap().len(), 2);
+        });
     }
 
     #[test]
@@ -1121,7 +1238,7 @@ mod tests {
             ping_after: Duration::from_millis(300),
             dead_after: Duration::from_millis(900),
         };
-        let (sent, opened_again) = running(api, silence, || {
+        let (sent, opened_again) = running(api, silence, &|_| Ok(()), || {
             let first = accepted(&listener).expect("no connection");
             let mut socket = tungstenite::accept(first).unwrap();
             socket.send(Message::text(r#"{"type":"hello"}"#)).unwrap();
@@ -1149,7 +1266,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let ws_url = format!("ws://{}/link", listener.local_addr().unwrap());
         let (api, opens) = scripted_api(ws_url, 2);
-        let times = running(api, SILENCE, || {
+        let times = running(api, SILENCE, &|_| Ok(()), || {
             let mut times = Vec::new();
             for (n, time) in opens.take(4).enumerate() {
                 times.push(time);

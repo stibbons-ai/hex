@@ -16,4 +16,6 @@ Use the existing private Conversation database for questions, turns, ordered cal
 
 ## Consequences
 
-Restart reuses recorded turns and outcomes. Slack posts are at least once within the retry policy: a lost response or a termination before closing can repeat a message. The existing v1 history is upgraded without reopening legacy questions. The private file retains provider continuation data, including thinking blocks; changing the configured model rebuilds history from the neutral fields. No production tool is enabled by this decision.
+Restart reuses recorded turns and outcomes. Checkpoint writes can be retried after an uncertain commit without replacing their content or charging another attempt. Slack posts are at least once within the retry policy: a lost response or a termination before closing can repeat a message. A recorded apology needs a counted attempt; an unrecordable failure gets one best-effort apology before storage repair. Slack acceptance is checked again after a commit error; if that read also fails, a user can get an apology and eventually an answer. One bounded worker normally posts acceptance-failure apologies so they do not hold up admission.
+
+The existing v1 history is upgraded without reopening legacy questions. The private file retains provider continuation data, including thinking blocks; changing the configured model rebuilds history from the neutral fields. No production tool is enabled by this decision.

@@ -177,7 +177,10 @@ of recorded questions are ignored. The loop can run tools, but none are enabled 
   `allowed_users` must list exactly one user, and `main_channel` must be a direct message.
 - Only a plain message from that user, in the `main_channel` DM in the configured workspace,
   can reach the model. Hex commits admitted questions before acknowledging them to Slack.
-  If acceptance fails, hex acknowledges and tries one apology in the original thread.
+  If acceptance fails, hex acknowledges and queues one best-effort apology in the original
+  thread. The queue holds four; if full, the receiver posts directly. Shutdown drains the
+  queue, with each post bounded by its deadline. If both commit and verification fail,
+  Slack may receive the apology and later an answer if the question did commit.
   Other users, channels, bots, edits and workspaces are neither stored nor sent to the model.
   Denials log the reason, not the content. The model gets `&`,
   `<` and `>` as typed (Slack's `&amp;`, `&lt;` and `&gt;` decoded); mentions and links stay in
@@ -212,7 +215,9 @@ of recorded questions are ignored. The loop can run tools, but none are enabled 
   by Slack are not recovered.
 - A terminal model, tool or storage failure selects a fixed in-thread apology, not part of
   history. A terminal posting failure is logged and the message is closed. Storage retries
-  repeat the write, not the model or tool. If hex cannot even record the failure, it attempts
+  repeat the write, not the model or tool. A recorded apology waits for storage to recover
+  before using one of its counted posting attempts. A panicking step is retried after a
+  30-second wait under the same attempt limit. If hex cannot even record the failure, it attempts
   one apology and retries recording and closing every 30 seconds until stopped; a restart
   during that outage can resume the message. An already attempted post is not repeated in
   the same process just because closing the message fails.

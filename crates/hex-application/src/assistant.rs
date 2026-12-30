@@ -240,27 +240,19 @@ impl<'a> AnswerChat<'a> {
             return;
         };
         self.runtime.report(ChatEvent::Terminal(failure));
-        let apology = failure_reply();
-        let unrecorded = match self.storage(|| self.store.record_failure(message.id)) {
-            Ok(attempts) => match self.post(message, attempts, &apology) {
-                Ok(()) | Err(Halt::Stopped) => return,
-                Err(Halt::Failed(failure)) => {
-                    self.runtime.report(ChatEvent::Terminal(failure));
-                    false
-                }
-            },
+        match self.storage(|| self.store.record_failure(message.id)) {
+            Ok(attempts) => return self.post_apology(message, attempts),
             Err(Halt::Stopped) => return,
             Err(Halt::Failed(failure)) => {
                 self.runtime.report(ChatEvent::Terminal(failure));
-                true
             }
-        };
+        }
         // Storage is down: take responsibility for one best-effort apology, then only repair state.
         if self.runtime.stopped(Duration::ZERO) {
             return;
         }
-        self.report_post(self.channel.reply(&message.conversation, &apology));
-        if !unrecorded || self.repair(|| self.store.record_failure(message.id).map(|_| ())) {
+        self.report_post(self.channel.reply(&message.conversation, &failure_reply()));
+        if self.repair(|| self.store.record_failure(message.id).map(|_| ())) {
             self.close(message.id);
         }
     }
@@ -271,8 +263,10 @@ impl<'a> AnswerChat<'a> {
             let ChatProgress { attempts, state } = self.storage(|| self.store.load(message.id))?;
             let (turns, pending) = match state {
                 ChatState::Working { turns, pending } => (turns, pending),
-                ChatState::Replying(text) => {
-                    return self.post(message, attempts, &text.unwrap_or_else(failure_reply));
+                ChatState::Replying(Some(text)) => return self.post(message, attempts, &text),
+                ChatState::Replying(None) => {
+                    self.post_apology(message, attempts);
+                    return Ok(());
                 }
             };
             if attempts >= ATTEMPTS {
@@ -316,6 +310,35 @@ impl<'a> AnswerChat<'a> {
                 self.storage(|| self.store.record_turn(message.id, turns, &turn))?;
             }
             self.wait(Duration::ZERO)?;
+        }
+    }
+
+    fn post_apology(&self, message: &ClaimedMessage, mut attempts: u32) {
+        let apology = failure_reply();
+        loop {
+            match self.post(message, attempts, &apology) {
+                Ok(()) | Err(Halt::Stopped) => return,
+                Err(Halt::Failed(failure)) => self.runtime.report(ChatEvent::Terminal(failure)),
+            }
+            loop {
+                if self.runtime.stopped(STORE_RECOVERY) {
+                    return;
+                }
+                match self.storage(|| self.store.load(message.id)) {
+                    Ok(ChatProgress {
+                        attempts: used,
+                        state: ChatState::Replying(None),
+                    }) => {
+                        attempts = used;
+                        break;
+                    }
+                    Ok(_) => self.runtime.report(ChatEvent::Retrying(ChatFailure::Store(
+                        LedgerError::Corrupt("recorded apology"),
+                    ))),
+                    Err(Halt::Stopped) => return,
+                    Err(Halt::Failed(failure)) => self.runtime.report(ChatEvent::Retrying(failure)),
+                }
+            }
         }
     }
 
@@ -388,7 +411,7 @@ impl<'a> AnswerChat<'a> {
             } else {
                 backoff(previous)
             })?;
-            self.storage(|| self.store.count_attempt(id))?;
+            self.storage(|| self.store.count_attempt(id, previous))?;
             match attempt() {
                 Ok(value) => return Ok(value),
                 Err(failure) if previous + 1 == ATTEMPTS || !failure.is_retryable() => {

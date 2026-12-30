@@ -5,11 +5,13 @@
 mod extraction;
 mod mail;
 
+use std::cell::Cell;
 use std::io;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Condvar, Mutex, Once, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -26,10 +28,10 @@ use hex_adapters::secret::Secret;
 use hex_adapters::signal::ShutdownSignal;
 use hex_adapters::slack::{ADAPTER, SlackSettings, SlackWeb, SocketMode};
 use hex_application::{
-    AcceptMail, AnswerChat, ChatEvent, ChatRuntime, Clock, DispatchAborted, DispatchPending,
-    Dispatched, FailedPage, LedgerError, OperationLedger, Perform, PerformFailed, RecoverRuns,
-    Recovery, RegisterOperation, ReportStatus, Retry, RunView, StartFailed, StartOperation,
-    Started, Tool, Unrecorded,
+    AcceptMail, AnswerChat, ChatEvent, ChatRuntime, ClaimedMessage, Clock, DispatchAborted,
+    DispatchPending, Dispatched, FailedPage, LedgerError, OperationLedger, Perform, PerformFailed,
+    RecoverRuns, Recovery, RegisterOperation, ReportStatus, Retry, RunView, StartFailed,
+    StartOperation, Started, Tool, Unrecorded,
 };
 use hex_domain::{ConversationId, OperationId, OperationName, RunId};
 
@@ -152,12 +154,12 @@ impl<'a> Assistant<'a> {
         };
         diagnose!("hex-server: slack: connecting over Socket Mode");
         socket_mode.run(&|request| {
-            if self.store.accept(request)? {
-                self.claims.accepted();
-            } else {
+            let result = self.store.accept(request);
+            self.claims.accepted();
+            if matches!(result, Ok(false)) {
                 diagnose!("hex-server: assistant: duplicate message ignored");
             }
-            Ok(())
+            result.map(drop)
         });
     }
 
@@ -166,47 +168,38 @@ impl<'a> Assistant<'a> {
         let runtime = LiveChat(shutdown);
         let answer = AnswerChat::new(&self.store, &self.model, &self.slack, &tools, &runtime);
         let settings = self.slack_settings;
-        loop {
-            let mut active = self.claims.lock();
-            let message = loop {
-                if active.stopped || shutdown.wait(Duration::ZERO) {
-                    return;
-                }
-                match self.store.claim(
-                    ADAPTER,
-                    &settings.team,
-                    &settings.main_channel,
-                    &active.busy,
-                ) {
-                    Ok(Some(message)) => {
-                        let key = ConversationId::derive(&message.conversation);
-                        active.busy.push(key);
-                        drop(active);
-                        break Some((key, message));
-                    }
-                    Ok(None) => {
-                        active = self
-                            .claims
-                            .changed
-                            .wait(active)
-                            .unwrap_or_else(PoisonError::into_inner)
-                    }
-                    Err(e) => {
-                        drop(active);
-                        diagnose!("hex-server: assistant: cannot list pending messages: {e}");
-                        if shutdown.wait(CLAIM_RETRY) {
-                            return;
-                        }
-                        break None;
-                    }
-                }
-            };
-            if let Some((key, message)) = message {
-                answer.run(&message);
-                self.claims.release(key);
+        while let Some((key, message)) = self.claims.next(shutdown, |busy| {
+            self.store
+                .claim(ADAPTER, &settings.team, &settings.main_channel, busy)
+        }) {
+            if !run_chat(|| answer.run(&message)) {
+                diagnose!("hex-server: assistant: step panicked");
+                shutdown.wait(CLAIM_RETRY);
             }
+            self.claims.release(key);
         }
     }
+}
+
+thread_local! {
+    static RUNNING_CHAT: Cell<bool> = const { Cell::new(false) };
+}
+
+fn run_chat(run: impl FnOnce()) -> bool {
+    static INSTALL_HOOK: Once = Once::new();
+    INSTALL_HOOK.call_once(|| {
+        let default = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            // The default hook prints the payload before catch_unwind can discard it.
+            if !RUNNING_CHAT.get() {
+                default(info);
+            }
+        }));
+    });
+    RUNNING_CHAT.set(true);
+    let result = panic::catch_unwind(AssertUnwindSafe(run));
+    RUNNING_CHAT.set(false);
+    result.is_ok()
 }
 
 #[derive(Default)]
@@ -226,10 +219,42 @@ impl ChatClaims {
         self.active.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn next(
+        &self,
+        shutdown: &ShutdownSignal,
+        mut find: impl FnMut(&[ConversationId]) -> Result<Option<ClaimedMessage>, LedgerError>,
+    ) -> Option<(ConversationId, ClaimedMessage)> {
+        let mut active = self.lock();
+        while !active.stopped && !shutdown.wait(Duration::ZERO) {
+            match find(&active.busy) {
+                Ok(Some(message)) => {
+                    let key = ConversationId::derive(&message.conversation);
+                    active.busy.push(key);
+                    return Some((key, message));
+                }
+                Ok(None) => {
+                    active = self
+                        .changed
+                        .wait(active)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                Err(e) => {
+                    drop(active);
+                    diagnose!("hex-server: assistant: cannot list pending messages: {e}");
+                    if shutdown.wait(CLAIM_RETRY) {
+                        return None;
+                    }
+                    active = self.lock();
+                }
+            }
+        }
+        None
+    }
+
     fn accepted(&self) {
         // Serialize the notification with idle workers checking the store and going to sleep.
         let _active = self.lock();
-        self.changed.notify_one();
+        self.changed.notify_all();
     }
 
     fn release(&self, key: ConversationId) {
@@ -240,7 +265,7 @@ impl ChatClaims {
             .position(|busy| *busy == key)
             .expect("live claim");
         active.busy.swap_remove(position);
-        self.changed.notify_one();
+        self.changed.notify_all();
     }
 
     fn stop(&self) {
@@ -522,6 +547,73 @@ mod tests {
     use hex_application::PendingRun;
 
     use super::*;
+
+    #[test]
+    fn one_failed_listing_does_not_strand_an_unrelated_conversation() {
+        use hex_domain::{ChatAdapter, ChatId, Conversation, MessageId, MessageTs};
+
+        let claims = ChatClaims::default();
+        let shutdown = ShutdownSignal::install().unwrap();
+        let (ready, idle) = mpsc::channel();
+        let (error, failed) = mpsc::channel();
+        let (send, received) = mpsc::channel();
+        let pending = Mutex::new((Vec::<ClaimedMessage>::new(), false));
+        let message = |ts| {
+            let conversation = Conversation {
+                adapter: ChatAdapter::new("slack"),
+                workspace: ChatId::parse("T1").unwrap(),
+                channel: ChatId::parse("D1").unwrap(),
+                root: MessageTs::parse(ts).unwrap(),
+            };
+            ClaimedMessage {
+                id: MessageId::derive(&conversation, &conversation.root),
+                conversation,
+            }
+        };
+
+        thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    if let Some((_, message)) = claims.next(&shutdown, |_| {
+                        let (queue, fail_once) = &mut *pending.lock().unwrap();
+                        if std::mem::take(fail_once) {
+                            error.send(()).unwrap();
+                            return Err(LedgerError::InUse);
+                        }
+                        if queue.is_empty() {
+                            ready.send(()).unwrap();
+                            return Ok(None);
+                        }
+                        Ok(Some(queue.remove(0)))
+                    }) {
+                        // Leave this Conversation claimed until both claims have been observed.
+                        send.send(message).unwrap();
+                    }
+                });
+            }
+            let wait = Duration::from_secs(2);
+            let result = (|| {
+                for _ in 0..3 {
+                    idle.recv_timeout(wait)?;
+                }
+                *pending.lock().unwrap() = (vec![message("1.1")], true);
+                claims.accepted();
+                failed.recv_timeout(wait)?;
+                pending.lock().unwrap().0.push(message("2.1"));
+                claims.accepted();
+                Ok::<_, mpsc::RecvTimeoutError>([
+                    received.recv_timeout(wait)?.conversation.root,
+                    received.recv_timeout(wait)?.conversation.root,
+                ])
+            })();
+            shutdown.raise();
+            claims.stop();
+            let roots = result.expect("both messages must be claimed before listing retries");
+            let mut roots = roots.each_ref().map(MessageTs::as_str);
+            roots.sort();
+            assert_eq!(roots, ["1.1", "2.1"]);
+        });
+    }
 
     #[test]
     fn failed_worker_start_signals_shutdown_before_joining() {

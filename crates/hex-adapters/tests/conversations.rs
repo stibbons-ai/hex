@@ -387,13 +387,16 @@ fn a_version_one_database_without_a_unique_message_id_is_refused_unchanged() {
     );
 }
 
-fn assert_refusal_preserves_uncheckpointed_wal(version: i64) {
+fn assert_refusal_preserves_uncheckpointed_wal(version: i64, v2_change: Option<&str>) {
     let source = private_dir();
+    if v2_change.is_some() {
+        drop(SqliteConversationStore::open(source.path()).unwrap());
+    }
     let db = Connection::open(source.path().join(FILE)).unwrap();
+    db.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
     db.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         CREATE TABLE unrelated (id INTEGER);
-         INSERT INTO unrelated VALUES (1);",
+        v2_change
+            .unwrap_or("CREATE TABLE unrelated (id INTEGER); INSERT INTO unrelated VALUES (1);"),
     )
     .unwrap();
     db.pragma_update(None, "user_version", version).unwrap();
@@ -439,17 +442,99 @@ fn assert_refusal_preserves_uncheckpointed_wal(version: i64) {
 
 #[test]
 fn another_version_is_refused_without_checkpointing_its_wal() {
-    assert_refusal_preserves_uncheckpointed_wal(42);
+    assert_refusal_preserves_uncheckpointed_wal(42, None);
 }
 
 #[test]
 fn a_foreign_version_one_database_is_refused_without_checkpointing_its_wal() {
-    assert_refusal_preserves_uncheckpointed_wal(1);
+    assert_refusal_preserves_uncheckpointed_wal(1, None);
 }
 
 #[test]
 fn a_foreign_version_two_database_is_refused_without_checkpointing_its_wal() {
-    assert_refusal_preserves_uncheckpointed_wal(2);
+    assert_refusal_preserves_uncheckpointed_wal(2, None);
+}
+
+#[test]
+fn a_nearly_valid_version_two_schema_is_refused_without_changing_database_or_wal() {
+    assert_refusal_preserves_uncheckpointed_wal(
+        2,
+        Some("CREATE TRIGGER skipped BEFORE INSERT ON messages BEGIN SELECT RAISE(IGNORE); END;"),
+    );
+    assert_refusal_preserves_uncheckpointed_wal(2, Some(
+        "PRAGMA foreign_keys = OFF;
+         DROP TABLE messages;
+         CREATE TABLE messages (
+             position INTEGER PRIMARY KEY,
+             id BLOB NOT NULL CHECK (length(id) = 16),
+             conversation BLOB NOT NULL REFERENCES conversations (id),
+             question TEXT NOT NULL,
+             state TEXT NOT NULL DEFAULT 'working' CHECK (state IN ('working', 'replying', 'closed')),
+             attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 4),
+             failed INTEGER NOT NULL DEFAULT 0 CHECK (failed IN (0, 1)),
+             CHECK (state != 'working' OR failed = 0)
+         ) STRICT;
+         CREATE INDEX messages_by_conversation ON messages (conversation, position);
+         CREATE INDEX open_messages_by_conversation ON messages (conversation, position) WHERE state != 'closed';"
+    ));
+}
+
+#[test]
+fn an_upgrade_copy_failure_rolls_back_schema_version_and_history() {
+    let dir = private_dir();
+    frozen_v1(&dir);
+    let path = dir.path().join(FILE);
+    let orphan = request("99.1", "99.1", "orphan");
+    {
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        db.execute(
+            "INSERT INTO messages(id, conversation, question) VALUES (?1, ?2, 'orphan')",
+            (
+                orphan.id().to_bytes(),
+                ConversationId::derive(&orphan.conversation).to_bytes(),
+            ),
+        )
+        .unwrap();
+    }
+    let before = fs::read(&path).unwrap();
+    assert!(matches!(
+        SqliteConversationStore::open(dir.path()),
+        Err(LedgerError::Storage {
+            during: "upgrade the conversation schema",
+            ..
+        })
+    ));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT answer FROM messages WHERE question = 'frozen root question'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "frozen root answer"
+    );
+    db.execute(
+        "DELETE FROM messages WHERE id = ?1",
+        [orphan.id().to_bytes()],
+    )
+    .unwrap();
+    drop(db);
+    let store = SqliteConversationStore::open(dir.path()).unwrap();
+    assert_eq!(
+        visible(&store.history(request("1.1", "1.1", "unused").id()).unwrap()),
+        [
+            ("user", "frozen root question"),
+            ("assistant", "frozen root answer")
+        ]
+    );
 }
 
 #[test]
@@ -594,15 +679,15 @@ fn checkpoints_round_trip_and_terminal_failure_completes_only_pending_calls() {
         store
             .record_outcome(first.id(), 0, 0, &ToolOutcome::Succeeded("effect".into()))
             .unwrap();
-        for _ in 0..4 {
-            store.count_attempt(first.id()).unwrap();
+        for previous in 0..4 {
+            store.count_attempt(first.id(), previous).unwrap();
         }
     }
     let store = SqliteConversationStore::open(dir.path()).unwrap();
     let progress = store.load(first.id()).unwrap();
     assert_eq!(progress.attempts, 4);
     assert!(matches!(
-        store.count_attempt(first.id()),
+        store.count_attempt(first.id(), 4),
         Err(LedgerError::Corrupt(_))
     ));
     let ChatState::Working {
@@ -666,6 +751,162 @@ fn checkpoints_round_trip_and_terminal_failure_completes_only_pending_calls() {
         calls.as_slice()[1].outcome,
         Some(ToolOutcome::Failed(UNRECORDED_OUTCOME.into()))
     );
+}
+
+#[test]
+fn corrupt_claim_progress_and_history_are_refused_without_writes() {
+    for (sql, operation, label) in [
+        ("UPDATE conversations SET root = 'bad'", "claim", "conversation root"),
+        ("UPDATE conversations SET root = '2.1'", "claim", "conversation id"),
+        ("UPDATE messages SET state = 'replying'", "load", "answer turn"),
+        ("INSERT INTO turns SELECT id, 1, 'answer', 'gap', NULL, NULL FROM messages", "history", "turn position"),
+        ("INSERT INTO turns SELECT id, 0, 'tools', NULL, NULL, NULL FROM messages", "history", "tool turn without calls"),
+        ("INSERT INTO turns SELECT id, 0, 'answer', 'answer', 'format', CAST(X'80' AS TEXT) FROM messages",
+            "history", "continuation data"),
+        ("INSERT INTO turns SELECT id, 0, 'tools', NULL, NULL, NULL FROM messages;
+          INSERT INTO calls SELECT id, 0, 1, 'p', 'tool', '{}', NULL, NULL FROM messages",
+            "history", "call position"),
+        ("INSERT INTO turns SELECT id, 0, 'tools', NULL, NULL, NULL FROM messages;
+          INSERT INTO calls SELECT id, 0, 0, 'p', 'tool', '{}', 'failed', CAST(X'80' AS TEXT) FROM messages",
+            "history", "tool outcome"),
+    ] {
+        let dir = private_dir();
+        let first = request("1.1", "1.1", "first");
+        SqliteConversationStore::open(dir.path()).unwrap().accept(&first).unwrap();
+        let path = dir.path().join(FILE);
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(sql).unwrap();
+        drop(db);
+        let before = fs::read(&path).unwrap();
+        let store = SqliteConversationStore::open(dir.path()).unwrap();
+        let result = match operation {
+            "claim" => store.claim(SLACK, &first.conversation.workspace, &first.conversation.channel, &[]).map(drop),
+            "load" => store.load(first.id()).map(drop),
+            _ => store.history(first.id()).map(drop),
+        };
+        assert!(matches!(result, Err(LedgerError::Corrupt(cause)) if cause == label), "{sql}: {result:?}");
+        drop(store);
+        assert_eq!(fs::read(path).unwrap(), before);
+    }
+}
+
+#[test]
+fn illegal_writes_leave_progress_unchanged_and_repeated_failure_keeps_attempts() {
+    let dir = private_dir();
+    let first = request("1.1", "1.1", "first");
+    let id = first.id();
+    let wrong = request("1.1", "1.2", "absent").id();
+    let store = SqliteConversationStore::open(dir.path()).unwrap();
+    store.accept(&first).unwrap();
+    let corrupt = |result| assert!(matches!(result, Err(LedgerError::Corrupt(_))));
+    corrupt(store.close(id));
+    corrupt(store.record_turn(id, 1, &answer("skipped")));
+    let turn = Turn::Tools {
+        text: None,
+        calls: ToolCalls::new(vec![ToolCall {
+            name: "test".into(),
+            provider_id: "p".into(),
+            arguments: "{}".into(),
+        }])
+        .unwrap(),
+        continuation: None,
+    };
+    store.record_turn(id, 0, &turn).unwrap();
+    let original = store.load(id).unwrap();
+    corrupt(store.record_turn(id, 1, &answer("pending")));
+    let outcome = ToolOutcome::Succeeded("effect".into());
+    corrupt(store.record_outcome(id, 0, 1, &outcome));
+    corrupt(store.record_outcome(wrong, 0, 0, &outcome));
+    corrupt(store.count_attempt(wrong, 0));
+    corrupt(store.close(wrong));
+    assert!(matches!(
+        store.record_failure(wrong),
+        Err(LedgerError::Corrupt(_))
+    ));
+    assert!(matches!(store.load(wrong), Err(LedgerError::Corrupt(_))));
+    assert_eq!(store.load(id).unwrap(), original);
+    assert_eq!(store.record_failure(id).unwrap(), 0);
+    store.count_attempt(id, 0).unwrap();
+    drop(store);
+    let store = SqliteConversationStore::open(dir.path()).unwrap();
+    assert_eq!(store.record_failure(id).unwrap(), 1);
+    assert_eq!(store.load(id).unwrap().attempts, 1);
+    store.close(id).unwrap();
+    corrupt(store.count_attempt(id, 0));
+    corrupt(store.record_turn(id, 1, &answer("closed")));
+    corrupt(store.record_outcome(id, 0, 0, &outcome));
+    assert!(matches!(
+        store.record_failure(id),
+        Err(LedgerError::Corrupt(_))
+    ));
+    assert!(matches!(store.load(id), Err(LedgerError::Corrupt(_))));
+}
+
+#[test]
+fn checkpoint_replays_preserve_recorded_content_across_reopen() {
+    let dir = private_dir();
+    let first = request("1.1", "1.1", "first");
+    let next = request("1.1", "1.2", "next");
+    let id = first.id();
+    let outcome = ToolOutcome::Succeeded("effect".into());
+    let turn = Turn::Tools {
+        text: Some(MessageText::parse("before tools").unwrap()),
+        continuation: Some(Continuation {
+            format: "test".into(),
+            data: "opaque".into(),
+        }),
+        calls: ToolCalls::new(vec![ToolCall {
+            name: "test".into(),
+            provider_id: "one".into(),
+            arguments: "{}".into(),
+        }])
+        .unwrap(),
+    };
+    {
+        let store = SqliteConversationStore::open(dir.path()).unwrap();
+        store.accept(&first).unwrap();
+        store.accept(&next).unwrap();
+        store.record_turn(id, 0, &turn).unwrap();
+        store.record_outcome(id, 0, 0, &outcome).unwrap();
+        store.count_attempt(id, 0).unwrap();
+    }
+    {
+        let store = SqliteConversationStore::open(dir.path()).unwrap();
+        store.record_turn(id, 0, &turn).unwrap();
+        store.record_outcome(id, 0, 0, &outcome).unwrap();
+        store.count_attempt(id, 0).unwrap();
+        assert!(matches!(
+            store.count_attempt(id, 2),
+            Err(LedgerError::Corrupt(_))
+        ));
+        assert_eq!(store.load(id).unwrap().attempts, 1);
+        assert!(matches!(
+            store.record_turn(id, 0, &answer("different")),
+            Err(LedgerError::Corrupt(_))
+        ));
+        assert!(matches!(
+            store.record_outcome(id, 0, 0, &ToolOutcome::Failed("effect".into())),
+            Err(LedgerError::Corrupt(_))
+        ));
+        store.record_turn(id, 1, &answer("answer")).unwrap();
+        store.close(id).unwrap();
+    }
+    let store = SqliteConversationStore::open(dir.path()).unwrap();
+    store.close(id).unwrap();
+    store.record_turn(id, 1, &answer("answer")).unwrap();
+    assert!(matches!(
+        store.close(next.id()),
+        Err(LedgerError::Corrupt(_))
+    ));
+    assert_eq!(
+        claim(&store, &next.conversation, &[]).unwrap().id,
+        next.id()
+    );
+    store
+        .record_turn(next.id(), 0, &answer("next answer"))
+        .unwrap();
+    store.close(next.id()).unwrap();
+    assert!(claim(&store, &next.conversation, &[]).is_none());
 }
 
 #[test]

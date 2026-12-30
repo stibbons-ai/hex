@@ -47,6 +47,9 @@ impl Tool for VerificationTool {
             &json!({"id":id,"arguments":arguments}),
         )
         .map_err(|_| ToolUnavailable)?;
+        if status == 418 {
+            panic!("CANARY-tool-panic");
+        }
         if status != 200 {
             return Err(ToolUnavailable);
         }
@@ -72,6 +75,97 @@ fn start(home: &Home, config: &Path, port: u16) -> Service {
         .env(CONFIG, config)
         .env(OWNER, format!("http://127.0.0.1:{port}"));
     home.spawn_with(command, &TOKENS)
+}
+
+#[test]
+fn a_panicking_tool_recovers_and_releases_the_next_question() {
+    let ws = WsPeer::start();
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let peer = HttpPeer::scripted(ws.port, move |request| match request.path.as_str() {
+        MODEL
+            if request.body["messages"].as_array().unwrap().last().unwrap()["content"]
+                == "QUESTION-first" =>
+        {
+            Some((
+                200,
+                json!({"stop_reason":"tool_use","content":[
+                    {"type":"tool_use","id":"p","name":"verification","input":{}}
+                ]}),
+            ))
+        }
+        TOOL if attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 => {
+            Some((418, Value::Null))
+        }
+        TOOL => Some((200, json!(OUTCOME))),
+        _ => None,
+    });
+    let home = Home::default();
+    let config = home.configure(peer.port, |c| c);
+    let service = start(&home, &config, peer.port);
+    let mut slack = ws.next();
+    slack.dm(USER, "QUESTION-first", ROOT, None);
+    peer.wait_for(TOOL, 1);
+    slack.dm(USER, "QUESTION-next", "100.000200", Some(ROOT));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let log = home.stderr();
+        assert!(!log.contains("CANARY-tool-panic"), "{log}");
+        if log.contains("assistant: step panicked") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{log}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let posts = peer.wait_for_within(POST, 2, Duration::from_secs(40));
+    assert!(posts.iter().all(|post| post.body["thread_ts"] == ROOT));
+    assert_eq!(peer.seen(TOOL).len(), 2);
+    assert_eq!(peer.seen(TOOL)[0].body["id"], peer.seen(TOOL)[1].body["id"]);
+    service.stop();
+    assert_clean(&home.stderr());
+}
+
+#[test]
+fn a_held_tool_does_not_delay_another_conversation() {
+    let ws = WsPeer::start();
+    let (release, released) = std::sync::mpsc::channel();
+    let released = Mutex::new(released);
+    let peer = HttpPeer::scripted(ws.port, move |request| match request.path.as_str() {
+        MODEL
+            if request.body["messages"].as_array().unwrap().last().unwrap()["content"]
+                == "QUESTION-held tool" =>
+        {
+            Some((
+                200,
+                json!({"stop_reason":"tool_use","content":[
+                    {"type":"tool_use","id":"p","name":"verification","input":{}}
+                ]}),
+            ))
+        }
+        TOOL => {
+            released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            Some((200, json!(OUTCOME)))
+        }
+        _ => None,
+    });
+    let home = Home::default();
+    let config = home.configure(peer.port, |c| c);
+    let service = start(&home, &config, peer.port);
+    let mut slack = ws.next();
+    slack.dm(USER, "QUESTION-held tool", ROOT, None);
+    peer.wait_for(TOOL, 1);
+    slack.dm(USER, "QUESTION-independent", "200.000100", None);
+    let posts = peer.wait_for_within(POST, 1, Duration::from_secs(4));
+    assert_eq!(posts[0].body["thread_ts"], "200.000100");
+    release.send(()).unwrap();
+    let posts = peer.wait_for(POST, 2);
+    assert_eq!(posts[1].body["thread_ts"], ROOT);
+    service.stop();
+    assert_clean(&home.stderr());
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

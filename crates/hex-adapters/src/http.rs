@@ -214,8 +214,8 @@ pub enum CallError {
     TooLarge,
 }
 
-/// POSTs `body` as JSON with `headers` to `url`; returns the status and at most
-/// [`MAX_RESPONSE`] bytes of body.
+/// POSTs `body` as JSON with `headers` to `url`; returns the status and, only for 200,
+/// at most [`MAX_RESPONSE`] bytes of body.
 pub fn post_json(
     agent: &Agent,
     url: &str,
@@ -245,6 +245,9 @@ pub(crate) fn post_json_bytes(
     };
     let mut response = request.send(body).map_err(classify)?;
     let status = response.status().as_u16();
+    if status != 200 {
+        return Ok((status, Vec::new()));
+    }
     let body = response
         .body_mut()
         .with_config()

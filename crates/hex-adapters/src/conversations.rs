@@ -146,13 +146,8 @@ impl SqliteConversationStore {
             .transaction()
             .map_err(storage("start accepting a message"))?;
         let message = request.id().to_bytes();
-        let duplicate: bool = tx
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM messages WHERE id = ?1)",
-                [message],
-                |row| row.get(0),
-            )
-            .map_err(storage("check for a duplicate message"))?;
+        let duplicate =
+            message_exists(&tx, message).map_err(storage("check for a duplicate message"))?;
         if duplicate {
             return Ok(false);
         }
@@ -175,8 +170,8 @@ impl SqliteConversationStore {
             (message, key, request.text.as_str()),
         )
         .map_err(storage("record a question"))?;
-        tx.commit().map_err(storage("commit the question"))?;
-        Ok(true)
+        let committed = tx.commit();
+        accepted_after_commit(&connection, message, committed)
     }
 
     /// Finds the oldest claimable message. The scheduler serializes this with changes to `busy`.
@@ -218,6 +213,76 @@ impl SqliteConversationStore {
         }
         Ok(None)
     }
+}
+
+fn message_exists(connection: &Connection, message: [u8; 16]) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM messages WHERE id = ?1)",
+        [message],
+        |row| row.get(0),
+    )
+}
+
+fn accepted_after_commit(
+    connection: &Connection,
+    message: [u8; 16],
+    committed: rusqlite::Result<()>,
+) -> Result<bool, LedgerError> {
+    match committed {
+        Ok(()) => Ok(true),
+        // A commit can reach disk before SQLite reports a journal I/O error.
+        Err(_) if matches!(message_exists(connection, message), Ok(true)) => Ok(true),
+        Err(error) => Err(storage("commit the question")(error)),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn an_uncertain_commit_is_accepted_only_if_its_message_can_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let store = SqliteConversationStore::open(dir.path()).unwrap();
+    let conversation = Conversation {
+        adapter: ChatAdapter::new("slack"),
+        workspace: ChatId::parse("T1").unwrap(),
+        channel: ChatId::parse("D1").unwrap(),
+        root: MessageTs::parse("1.1").unwrap(),
+    };
+    let request = ChatRequest {
+        ts: conversation.root.clone(),
+        conversation,
+        text: MessageText::parse("question").unwrap(),
+    };
+    let failed_commit = || {
+        Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_FSYNC),
+            None,
+        ))
+    };
+    let message = request.id().to_bytes();
+    let is_commit_error = |result| {
+        assert!(matches!(
+            result,
+            Err(LedgerError::Storage {
+                during: "commit the question",
+                cause: StorageCause::Io
+            })
+        ))
+    };
+    is_commit_error(accepted_after_commit(
+        &store.connection(),
+        message,
+        failed_commit(),
+    ));
+    assert!(store.accept(&request).unwrap());
+    assert!(accepted_after_commit(&store.connection(), message, failed_commit()).unwrap());
+    assert!(!store.accept(&request).unwrap());
+    is_commit_error(accepted_after_commit(
+        &Connection::open_in_memory().unwrap(),
+        message,
+        failed_commit(),
+    ));
 }
 
 type SchemaEntry = (String, String, String, Option<String>);
@@ -335,11 +400,16 @@ impl ConversationStore for SqliteConversationStore {
         Ok(messages)
     }
 
-    fn count_attempt(&self, id: MessageId) -> Result<(), LedgerError> {
-        changed(self.connection().execute(
-            "UPDATE messages SET attempts = attempts + 1 WHERE id = ?1 AND state != 'closed' AND attempts < 4",
-            [id.to_bytes()],
-        ), "count a chat attempt", "attemptable message")
+    fn count_attempt(&self, id: MessageId, previous: u32) -> Result<(), LedgerError> {
+        changed(
+            self.connection().execute(
+                "UPDATE messages SET attempts = ?2 + 1 WHERE id = ?1 AND state != 'closed'
+                AND ?2 < 4 AND attempts IN (?2, ?2 + 1)",
+                (id.to_bytes(), previous),
+            ),
+            "count a chat attempt",
+            "attemptable message",
+        )
     }
 
     fn record_turn(
@@ -363,8 +433,8 @@ impl ConversationStore for SqliteConversationStore {
         let (format, data) = continuation.as_ref().map_or((None, None), |value| {
             (Some(value.format.as_str()), Some(value.data.as_str()))
         });
-        changed(
-            tx.execute(
+        let inserted = tx
+            .execute(
                 "INSERT INTO turns (message, position, kind, text, format, continuation)
              SELECT ?1, ?2, ?3, ?4, ?5, ?6 FROM messages WHERE id = ?1 AND state = 'working'
                AND ?2 = coalesce((SELECT max(position) + 1 FROM turns WHERE message = ?1), 0)
@@ -377,10 +447,37 @@ impl ConversationStore for SqliteConversationStore {
                     format,
                     data,
                 ),
-            ),
-            during,
-            "next model turn",
-        )?;
+            )
+            .map_err(storage(during))?;
+        if inserted == 0 {
+            let recorded = turns(&tx, message)?;
+            let identical = match recorded.get(position as usize) {
+                Some(Turn::Answer {
+                    text,
+                    continuation: opaque,
+                }) => kind == "answer" && body == Some(text) && continuation == opaque,
+                Some(Turn::Tools {
+                    text,
+                    calls: recorded_calls,
+                    continuation: opaque,
+                }) => {
+                    kind == "tools"
+                        && body == text.as_ref()
+                        && continuation == opaque
+                        && recorded_calls
+                            .as_slice()
+                            .iter()
+                            .map(|record| &record.call)
+                            .eq(calls)
+                }
+                None => false,
+            };
+            return if identical {
+                Ok(())
+            } else {
+                Err(LedgerError::Corrupt("next model turn"))
+            };
+        }
         if !calls.is_empty() {
             let mut insert = tx
                 .prepare(
@@ -431,16 +528,30 @@ impl ConversationStore for SqliteConversationStore {
             ToolOutcome::Succeeded(body) => ("succeeded", body),
             ToolOutcome::Failed(body) => ("failed", body),
         };
-        changed(
-            tx.execute(
+        let key = (message, turn, call, kind, body);
+        let updated = tx
+            .execute(
                 "UPDATE calls SET outcome_kind = ?4, outcome = ?5
              WHERE message = ?1 AND turn = ?2 AND position = ?3 AND outcome IS NULL
                 AND (SELECT state FROM messages WHERE id = ?1) = 'working'",
-                (message, turn, call, kind, body),
-            ),
-            during,
-            "pending tool call",
-        )?;
+                key,
+            )
+            .map_err(storage(during))?;
+        if updated == 0 {
+            let identical = tx
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM calls WHERE message = ?1 AND turn = ?2
+                 AND position = ?3 AND outcome_kind = ?4 AND outcome = ?5)",
+                    key,
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(storage(during))?;
+            return if identical {
+                Ok(())
+            } else {
+                Err(LedgerError::Corrupt("pending tool call"))
+            };
+        }
         tx.execute("UPDATE messages SET attempts = 0 WHERE id = ?1", [message])
             .map_err(storage(during))?;
         tx.commit().map_err(storage(during))
@@ -466,7 +577,7 @@ impl ConversationStore for SqliteConversationStore {
 
     fn close(&self, id: MessageId) -> Result<(), LedgerError> {
         changed(self.connection().execute(
-            "UPDATE messages SET state = 'closed', attempts = 0 WHERE id = ?1 AND state = 'replying'",
+            "UPDATE messages SET state = 'closed', attempts = 0 WHERE id = ?1 AND state IN ('replying', 'closed')",
             [id.to_bytes()],
         ), "close a chat message", "replying message")
     }

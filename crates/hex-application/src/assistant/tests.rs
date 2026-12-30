@@ -16,14 +16,32 @@ struct Peer {
     turn_failures: Cell<usize>,
     record_failures: Cell<usize>,
     close_failures: Cell<usize>,
+    load_failures: Cell<usize>,
+    history_failures: Cell<usize>,
+    outcome_failures: Cell<usize>,
+    ambiguous: Cell<Option<Write>>,
+    reservations: RefCell<Vec<u32>>,
+    stop_at: Option<Duration>,
     tool_unavailable: bool,
     typing_fails: bool,
     post_fails: bool,
+    count_failures: Cell<usize>,
+    post_failures: Cell<usize>,
+    post_attempts: RefCell<Vec<u32>>,
     stop_on_wait: bool,
     calls: RefCell<Vec<ToolCallId>>,
     replies: RefCell<Vec<(Conversation, MessageText)>>,
     waits: RefCell<Vec<Duration>>,
     events: RefCell<Vec<ChatEvent>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Write {
+    Count,
+    Turn,
+    Outcome,
+    Failure,
+    Close,
 }
 
 fn text(s: &str) -> MessageText {
@@ -68,6 +86,7 @@ fn fault(remaining: &Cell<usize>) -> Result<(), LedgerError> {
 
 impl ConversationStore for Peer {
     fn load(&self, _: MessageId) -> Result<ChatProgress, LedgerError> {
+        fault(&self.load_failures)?;
         assert!(!self.closed.get());
         let turns = self.turns.borrow();
         let state = match (self.failed.get(), turns.last()) {
@@ -99,14 +118,21 @@ impl ConversationStore for Peer {
     }
 
     fn history(&self, _: MessageId) -> Result<Vec<ChatMessage>, LedgerError> {
+        fault(&self.history_failures)?;
         let mut history = vec![ChatMessage::Question(text("question"))];
         history.extend(self.turns.borrow().iter().cloned().map(ChatMessage::Turn));
         Ok(history)
     }
 
-    fn count_attempt(&self, _: MessageId) -> Result<(), LedgerError> {
-        self.attempts.set(self.attempts.get() + 1);
-        Ok(())
+    fn count_attempt(&self, _: MessageId, previous: u32) -> Result<(), LedgerError> {
+        fault(&self.count_failures)?;
+        if self.attempts.get() == previous {
+            self.attempts.set(previous + 1);
+            self.reservations.borrow_mut().push(previous + 1);
+        } else {
+            assert_eq!(self.attempts.get(), previous + 1);
+        }
+        self.after_write(Write::Count)
     }
 
     fn record_turn(
@@ -117,8 +143,7 @@ impl ConversationStore for Peer {
     ) -> Result<(), LedgerError> {
         fault(&self.turn_failures)?;
         let mut turns = self.turns.borrow_mut();
-        assert_eq!(position as usize, turns.len());
-        turns.push(match turn {
+        let recorded = match turn {
             Turn::Answer { text, continuation } => Turn::Answer {
                 text: text.clone(),
                 continuation: continuation.clone(),
@@ -143,9 +168,15 @@ impl ConversationStore for Peer {
                 )
                 .unwrap(),
             },
-        });
-        self.attempts.set(0);
-        Ok(())
+        };
+        if let Some(existing) = turns.get(position as usize) {
+            assert_eq!(existing, &recorded);
+        } else {
+            assert_eq!(position as usize, turns.len());
+            turns.push(recorded);
+            self.attempts.set(0);
+        }
+        self.after_write(Write::Turn)
     }
 
     fn record_outcome(
@@ -155,33 +186,34 @@ impl ConversationStore for Peer {
         call: u32,
         outcome: &ToolOutcome,
     ) -> Result<(), LedgerError> {
+        fault(&self.outcome_failures)?;
         let mut turns = self.turns.borrow_mut();
         let Turn::Tools { calls, .. } = &mut turns[turn as usize] else {
             panic!("expected tools")
         };
         let mut recorded = calls.as_slice().to_vec();
-        assert!(
-            recorded[call as usize]
-                .outcome
-                .replace(outcome.clone())
-                .is_none()
-        );
-        *calls = ToolCalls::new(recorded).unwrap();
-        self.attempts.set(0);
-        Ok(())
+        if let Some(existing) = recorded[call as usize].outcome.replace(outcome.clone()) {
+            assert_eq!(&existing, outcome);
+        } else {
+            *calls = ToolCalls::new(recorded).unwrap();
+            self.attempts.set(0);
+        }
+        self.after_write(Write::Outcome)
     }
 
     fn record_failure(&self, _: MessageId) -> Result<u32, LedgerError> {
         fault(&self.record_failures)?;
-        self.failed.set(true);
-        self.attempts.set(0);
-        Ok(0)
+        if !self.failed.replace(true) {
+            self.attempts.set(0);
+        }
+        self.after_write(Write::Failure)?;
+        Ok(self.attempts.get())
     }
 
     fn close(&self, _: MessageId) -> Result<(), LedgerError> {
         fault(&self.close_failures)?;
         self.closed.set(true);
-        Ok(())
+        self.after_write(Write::Close)
     }
 }
 
@@ -245,7 +277,10 @@ impl ChatChannel for Peer {
         self.replies
             .borrow_mut()
             .push((conversation.clone(), text.clone()));
-        if self.post_fails {
+        self.post_attempts.borrow_mut().push(self.attempts.get());
+        if fault(&self.post_failures).is_err() {
+            Err(ChannelError::Status(503))
+        } else if self.post_fails {
             Err(ChannelError::Status(404))
         } else {
             Ok(())
@@ -259,7 +294,7 @@ impl ChatRuntime for Peer {
             return false;
         }
         self.waits.borrow_mut().push(wait);
-        self.stop_on_wait
+        self.stop_on_wait || self.stop_at == Some(wait)
     }
 
     fn report(&self, event: ChatEvent) {
@@ -268,6 +303,15 @@ impl ChatRuntime for Peer {
 }
 
 impl Peer {
+    fn after_write(&self, write: Write) -> Result<(), LedgerError> {
+        if self.ambiguous.get() == Some(write) {
+            self.ambiguous.set(None);
+            Err(LedgerError::InUse)
+        } else {
+            Ok(())
+        }
+    }
+
     fn run(&self, models: impl IntoIterator<Item = Result<ModelTurn, ModelError>>) -> MessageId {
         self.models.borrow_mut().extend(models);
         let conversation = Conversation {
@@ -419,6 +463,152 @@ fn terminal_post_failure_closes_and_never_switches_to_an_apology() {
     peer.run([Ok(answer())]);
     assert_eq!(peer.waits(), [1, 3, 9, 30]);
     peer.assert_reply("answer");
+}
+
+#[test]
+fn uncertain_checkpoints_retry_only_the_write() {
+    for fault in [
+        Write::Count,
+        Write::Turn,
+        Write::Outcome,
+        Write::Failure,
+        Write::Close,
+    ] {
+        let peer = Peer {
+            ambiguous: Cell::new(Some(fault)),
+            ..Peer::default()
+        };
+        let last = if fault == Write::Failure {
+            Err(ModelError::Refused)
+        } else {
+            Ok(answer())
+        };
+        let id = peer.run([Ok(tools(&["tool"])), last]);
+        peer.assert_reply(if fault == Write::Failure {
+            FAILURE_REPLY
+        } else {
+            "answer"
+        });
+        assert_eq!(peer.seen.borrow().len(), 2);
+        assert_eq!(*peer.calls.borrow(), [ToolCallId::derive(id, 0, 0)]);
+        assert_eq!(*peer.reservations.borrow(), [1, 1, 1, 1]);
+        assert_eq!(peer.waits(), [1]);
+        assert_eq!(peer.ambiguous.get(), None);
+    }
+}
+
+#[test]
+fn retryable_store_errors_before_model_or_after_tool_do_not_replay_effects() {
+    let peer = Peer {
+        load_failures: Cell::new(1),
+        history_failures: Cell::new(1),
+        count_failures: Cell::new(1),
+        outcome_failures: Cell::new(1),
+        ..Peer::default()
+    };
+    peer.run([Ok(tools(&["tool"])), Ok(answer())]);
+    peer.assert_reply("answer");
+    assert_eq!(peer.seen.borrow().len(), 2);
+    assert_eq!(peer.calls.borrow().len(), 1);
+    assert_eq!(*peer.reservations.borrow(), [1, 1, 1, 1]);
+    assert_eq!(peer.waits(), [1, 1, 1, 1]);
+}
+
+#[test]
+fn shutdown_during_store_backoff_or_repair_leaves_the_message_open() {
+    let turn = Peer {
+        turn_failures: Cell::new(1),
+        stop_at: Some(Duration::from_secs(1)),
+        ..Peer::default()
+    };
+    turn.run([Ok(answer())]);
+    assert_eq!(turn.seen.borrow().len(), 1);
+    assert!(turn.replies.borrow().is_empty());
+    assert!(!turn.closed.get());
+
+    let close = Peer {
+        close_failures: Cell::new(4),
+        stop_at: Some(STORE_RECOVERY),
+        ..Peer::default()
+    };
+    close.run([Ok(tools(&["tool"])), Ok(answer())]);
+    assert_eq!(close.seen.borrow().len(), 2);
+    assert_eq!(close.calls.borrow().len(), 1);
+    assert_eq!(close.replies.borrow().len(), 1);
+    assert_eq!(close.waits(), [1, 3, 9, 30]);
+    assert!(!close.closed.get());
+
+    let apology = Peer {
+        failed: Cell::new(true),
+        attempts: Cell::new(3),
+        count_failures: Cell::new(4),
+        stop_at: Some(STORE_RECOVERY),
+        ..Peer::default()
+    };
+    apology.run([]);
+    assert!(apology.replies.borrow().is_empty());
+    assert_eq!(apology.attempts.get(), 3);
+    assert!(!apology.closed.get());
+}
+
+#[test]
+fn recorded_apology_waits_for_a_durable_reservation() {
+    for resumed in [false, true] {
+        let peer = Peer {
+            failed: Cell::new(resumed),
+            attempts: Cell::new(if resumed { 3 } else { 4 }),
+            count_failures: Cell::new(8),
+            ..Peer::default()
+        };
+        peer.run([]);
+        assert_eq!(
+            peer.waits(),
+            if resumed {
+                &([9, 1, 3, 9, 30, 9, 1, 3, 9, 30, 9])[..]
+            } else {
+                &([1, 3, 9, 30, 1, 3, 9, 30])[..]
+            }
+        );
+        assert_eq!(*peer.post_attempts.borrow(), [if resumed { 4 } else { 1 }]);
+        peer.assert_reply(FAILURE_REPLY);
+    }
+}
+
+#[test]
+fn decided_replies_respect_the_durable_post_budget() {
+    for (failed, want) in [(false, "answer"), (true, FAILURE_REPLY)] {
+        for (used, failures, counts, waits) in [
+            (0, 1, &([1, 2])[..], &([1])[..]),
+            (0, 4, &[1, 2, 3, 4], &[1, 3, 9]),
+            (3, 0, &[4], &[9]),
+            (4, 0, &[], &[]),
+        ] {
+            let peer = Peer {
+                turns: RefCell::new(if failed {
+                    vec![]
+                } else {
+                    vec![Turn::Answer {
+                        text: text("answer"),
+                        continuation: None,
+                    }]
+                }),
+                failed: Cell::new(failed),
+                attempts: Cell::new(used),
+                post_failures: Cell::new(failures),
+                ..Peer::default()
+            };
+            peer.run([]);
+            assert!(peer.closed.get());
+            assert_eq!(*peer.post_attempts.borrow(), counts);
+            assert_eq!(peer.waits(), waits);
+            assert!(
+                peer.replies
+                    .borrow()
+                    .iter()
+                    .all(|(_, reply)| reply.as_str() == want)
+            );
+        }
+    }
 }
 
 #[test]

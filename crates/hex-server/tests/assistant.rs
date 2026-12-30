@@ -565,7 +565,39 @@ fn history_and_deduplication_survive_restart_and_stay_scoped_to_workspace_and_ch
     let mut slack = ws.next();
     slack.dm(USER, "QUESTION-1 original", root, None);
     peer.wait_for("/api/chat.postMessage", 1);
-    service.stop();
+    let path = home.state().join("conversations.sqlite");
+    let journal = path.with_extension("sqlite-journal");
+    let database = format!("file:{}?immutable=1", path.display());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        // The live service holds an exclusive lock. Read the stable row without taking a lock,
+        // and require SQLite's rollback-journal commit marker after seeing the closed row.
+        let db = Connection::open_with_flags(
+            &database,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )
+        .unwrap();
+        let state = db.query_row("SELECT state FROM messages", [], |row| {
+            row.get::<_, String>(0)
+        });
+        let committed = match File::open(&journal) {
+            Ok(journal) => {
+                let mut header = [0; 28];
+                journal.read_at(&mut header, 0).is_ok() && header == [0; 28]
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => panic!("{error}"),
+        };
+        if state.is_ok_and(|state| state == "closed") && committed {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the answer did not close durably"
+        );
+        sleep(Duration::from_millis(10));
+    }
+    service.kill();
 
     let service = home.spawn(&config, &TOKENS);
     let mut slack = ws.next();
@@ -879,6 +911,107 @@ fn damage_freelist(home: &Home) {
         .unwrap()
         .write_all_at(&u32::MAX.to_be_bytes(), 36)
         .unwrap();
+}
+
+#[test]
+fn held_apology_or_answer_does_not_delay_another_conversation() {
+    for accept_fails in [true, false] {
+        let ws = WsPeer::start();
+        let (release, released) = std::sync::mpsc::channel();
+        let released = Mutex::new(released);
+        let peer = HttpPeer::scripted(ws.port, move |request| {
+            if request.path == "/api/chat.postMessage" && request.body["thread_ts"] == "1.1" {
+                assert!(
+                    released
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(8))
+                        .is_ok(),
+                    "another Conversation did not finish before the held post"
+                );
+                if accept_fails {
+                    return Some((200, json!({"ok":false,"error":CANARY})));
+                }
+            }
+            None
+        });
+        let home = Home::default();
+        let config = home.configure(peer.port, |c| c);
+        if accept_fails {
+            damage_freelist(&home);
+        }
+        let service = home.spawn(&config, &TOKENS);
+        let mut slack = ws.next();
+        let first = if accept_fails {
+            "x".repeat(8192)
+        } else {
+            "short".into()
+        };
+        slack.dm(USER, &format!("QUESTION-{first}"), "1.1", None);
+        peer.wait_for("/api/chat.postMessage", 1);
+        slack.dm(USER, "QUESTION-independent", "2.1", None);
+        let posts = peer.wait_for("/api/chat.postMessage", 2);
+        assert_eq!(posts[1].body["thread_ts"], "2.1");
+        release.send(()).unwrap();
+        service.stop();
+        assert_eq!(peer.seen("/api/chat.postMessage").len(), 2);
+        assert_eq!(peer.seen("/api/apps.connections.open").len(), 1);
+        assert_eq!(
+            peer.seen("/v1/messages").len(),
+            if accept_fails { 1 } else { 2 }
+        );
+        assert_eq!(posts[0].body["text"] == FAILURE_REPLY, accept_fails);
+        let log = home.stderr();
+        assert_clean(&log);
+        assert_eq!(
+            log.matches("acceptance apology not posted: channel refused the call: unknown")
+                .count(),
+            usize::from(accept_fails)
+        );
+    }
+}
+
+#[test]
+fn a_full_apology_queue_posts_directly_and_drains_on_shutdown() {
+    let ws = WsPeer::start();
+    let (release, released) = std::sync::mpsc::channel();
+    let released = Mutex::new(released);
+    let peer = HttpPeer::scripted(ws.port, move |request| {
+        if request.path == "/api/chat.postMessage" && request.body["thread_ts"] == "1.1" {
+            released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(8))
+                .unwrap();
+        }
+        None
+    });
+    let home = Home::default();
+    let config = home.configure(peer.port, |c| c);
+    damage_freelist(&home);
+    let service = home.spawn(&config, &TOKENS);
+    let mut slack = ws.next();
+    let long = format!("QUESTION-{}", "x".repeat(8192));
+    slack.dm(USER, &long, "1.1", None);
+    peer.wait_for("/api/chat.postMessage", 1);
+    for root in ["2.1", "3.1", "4.1", "5.1", "6.1"] {
+        slack.dm(USER, &long, root, None);
+    }
+    let posts = peer.wait_for_within("/api/chat.postMessage", 2, Duration::from_secs(4));
+    assert_eq!(posts[1].body["thread_ts"], "6.1");
+    release.send(()).unwrap();
+    service.stop();
+    let posts = peer.seen("/api/chat.postMessage");
+    let mut roots = posts
+        .iter()
+        .map(|post| {
+            assert_eq!(post.body["text"], FAILURE_REPLY);
+            post.body["thread_ts"].as_str().unwrap()
+        })
+        .collect::<Vec<_>>();
+    roots.sort_unstable();
+    assert_eq!(roots, ["1.1", "2.1", "3.1", "4.1", "5.1", "6.1"]);
+    assert!(peer.seen("/v1/messages").is_empty());
 }
 
 #[test]

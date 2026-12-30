@@ -126,8 +126,12 @@ impl HttpPeer {
 
     /// Waits until `path` was requested `count` times, at most 15 s.
     pub fn wait_for(&self, path: &str, count: usize) -> Vec<Seen> {
+        self.wait_for_within(path, count, Duration::from_secs(15))
+    }
+
+    pub fn wait_for_within(&self, path: &str, count: usize, timeout: Duration) -> Vec<Seen> {
         let (lock, changed) = &*self.state;
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + timeout;
         let mut state = lock.lock().unwrap();
         loop {
             let seen = state.matching(path);

@@ -146,7 +146,8 @@ pub struct PendingCall {
 pub trait ConversationStore {
     fn load(&self, id: MessageId) -> Result<ChatProgress, LedgerError>;
     fn history(&self, through: MessageId) -> Result<Vec<ChatMessage>, LedgerError>;
-    fn count_attempt(&self, id: MessageId) -> Result<(), LedgerError>;
+    /// Reserves attempt `previous + 1`; repeating the same reservation does not charge twice.
+    fn count_attempt(&self, id: MessageId, previous: u32) -> Result<(), LedgerError>;
     fn record_turn(
         &self,
         id: MessageId,

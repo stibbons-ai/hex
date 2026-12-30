@@ -13,8 +13,8 @@ use hex_adapters::http::Url;
 use hex_adapters::secret::Secret;
 use hex_adapters::slack::{ADAPTER, SlackWeb};
 use hex_application::{
-    ChannelError, ChatChannel, ChatMessage, LanguageModel, ModelError, ModelTurn, RecordedCall,
-    ToolCalls, ToolDescription, ToolOutcome, Turn,
+    ChannelError, ChatChannel, ChatMessage, Continuation, LanguageModel, ModelError, ModelTurn,
+    RecordedCall, ToolCall, ToolCalls, ToolDescription, ToolOutcome, Turn,
 };
 use hex_domain::{ChatId, Conversation, MessageText, MessageTs};
 use serde_json::{Value, json};
@@ -200,6 +200,7 @@ fn replays_verbatim_thinking_and_grouped_results_or_rebuilds_for_another_model()
             ])
             .unwrap(),
         }),
+        ChatMessage::Question(MessageText::parse("next question").unwrap()),
     ];
     let tool = ToolDescription {
         name: "lookup",
@@ -231,6 +232,7 @@ fn replays_verbatim_thinking_and_grouped_results_or_rebuilds_for_another_model()
                         {"type":"tool_result","tool_use_id":"a","content":"found"},
                         {"type":"tool_result","tool_use_id":"b","content":"not found","is_error":true},
                     ]},
+                    {"role":"user","content":"next question"},
                 ],
             })
         );
@@ -249,6 +251,18 @@ fn rejects_inconsistent_tool_stops_bad_ids_and_non_object_arguments() {
         ("tool_use", json!([block("", json!({}))])),
         ("tool_use", json!([valid.clone(), valid])),
         ("tool_use", json!([block("a", json!([LEAK]))])),
+        ("end_turn", json!([{"type":"text"}])),
+        ("end_turn", json!([{"type":"text","text":"fine"}, 42])),
+        ("end_turn", json!({"type":"text","text":"fine"})),
+        ("tool_use", json!([{"type":"tool_use","id":"a","input":{}}])),
+        (
+            "tool_use",
+            json!([{"type":"tool_use","id":"a","name":"","input":{}}]),
+        ),
+        (
+            "tool_use",
+            json!([{"type":"tool_use","name":"lookup","input":{}}]),
+        ),
         (
             "tool_use",
             json!([{"type":"tool_use","id":"a","name":"lookup"}]),
@@ -262,6 +276,49 @@ fn rejects_inconsistent_tool_stops_bad_ids_and_non_object_arguments() {
         assert_eq!(error, ModelError::InvalidResponse);
         assert!(!format!("{error} {error:?}").contains(LEAK));
     }
+}
+
+#[test]
+fn invalid_local_tool_history_and_schema_never_reach_the_provider() {
+    let (listener, api) = untouched();
+    let model = model(Url::http(&api).unwrap(), "m");
+    for (continuation, arguments, outcome, schema) in [
+        (Some("["), "{}", Some("ok"), "{}"),
+        (Some("{}"), "{}", Some("ok"), "{}"),
+        (None, "{}", None, "{}"),
+        (None, "[]", Some("ok"), "{}"),
+        (None, "{}", Some("ok"), "[]"),
+    ] {
+        let history = [
+            question(),
+            ChatMessage::Turn(Turn::Tools {
+                text: None,
+                calls: ToolCalls::new(vec![RecordedCall {
+                    call: ToolCall {
+                        provider_id: "a".into(),
+                        name: "lookup".into(),
+                        arguments: arguments.into(),
+                    },
+                    outcome: outcome.map(|text| ToolOutcome::Succeeded(text.into())),
+                }])
+                .unwrap(),
+                continuation: continuation.map(|data| Continuation {
+                    format: "anthropic:m".into(),
+                    data: data.into(),
+                }),
+            }),
+        ];
+        let tool = ToolDescription {
+            name: "lookup",
+            description: "fixture",
+            schema,
+        };
+        assert_eq!(
+            model.turn(&history, &[&tool]),
+            Err(ModelError::InvalidResponse)
+        );
+    }
+    assert_eq!(connections(&listener), 0);
 }
 
 /// Valid JSON the adapters would accept, padded past [`hex_adapters::http::MAX_RESPONSE`].
@@ -281,6 +338,55 @@ fn oversized_responses_are_not_read() {
         post_at(respond(200, posted)),
         Err(ChannelError::InvalidResponse)
     );
+}
+
+#[test]
+fn status_errors_ignore_oversized_or_incomplete_bodies() {
+    for (status, model_error, post_error) in [
+        (429, ModelError::RateLimited, ChannelError::RateLimited),
+        (
+            503,
+            ModelError::Unavailable { status: 503 },
+            ChannelError::Status(503),
+        ),
+    ] {
+        let body = oversized(json!({}));
+        assert_eq!(ask(status, body.clone()), Err(model_error));
+        assert_eq!(post_at(respond(status, body)), Err(post_error));
+    }
+    // A peer never completes the advertised body. Close it once the adapter returns,
+    // or when the read deadline fires on the unfixed adapter.
+    for model_request in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = Url::http(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let (done, finished) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                let mut length = 0;
+                while reader.read_line(&mut line).unwrap() > 2 {
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                        length = n.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                write!(stream, "HTTP/1.1 401 X\r\ncontent-length: 10\r\n\r\n").unwrap();
+                let _ = finished.recv_timeout(Duration::from_secs(2));
+            });
+            let model_result = model_request.then(|| ask_at(api.clone()));
+            let post_result = (!model_request).then(|| post_at(api));
+            let _ = done.send(());
+            if let Some(result) = model_result {
+                assert_eq!(result, Err(ModelError::Authentication));
+            }
+            if let Some(result) = post_result {
+                assert_eq!(result, Err(ChannelError::Status(401)));
+            }
+        });
+    }
 }
 
 #[test]
