@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use hex_adapters::ledger::SqliteLedger;
 use hex_application::{
@@ -641,6 +641,27 @@ fn storage_failures_name_a_safe_cause_only() {
             }
         ),
         "{e:?}"
+    );
+}
+
+#[test]
+fn a_state_file_metadata_error_is_redacted() {
+    let error = SqliteLedger::open(Path::new(":memory:"))
+        .err()
+        .expect("opened a ledger without a state file");
+    assert!(
+        matches!(
+            error,
+            LedgerError::Storage {
+                during: "inspect the state file",
+                cause: StorageCause::Io,
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "cannot inspect the state file: I/O error"
     );
 }
 

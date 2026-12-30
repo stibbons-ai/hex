@@ -1075,6 +1075,7 @@ fn fetch_token<'a>(items: &mut &'a [u8], strict: bool) -> Option<&'a [u8]> {
                 depth = depth.checked_sub(1)?;
                 rest
             }
+            b'(' if depth != 0 => after_fetch_list(rest, strict)?,
             b'"' if depth != 0 => after_fetch_quote(rest)?,
             b'"' | b'\t' if !strict && depth == 0 => return None,
             b' ' | b')' | b'(' if depth == 0 => break,
@@ -1259,21 +1260,31 @@ mod tests {
     }
 
     #[test]
-    fn quoted_fetch_values_do_not_hide_later_items() {
+    fn quoted_fetch_values_and_header_lists_do_not_hide_later_items() {
+        let mut failures = Vec::new();
         for value in [
             r#"X "escaped \" quote""#,
             r#"X "escaped backslash\\""#,
             r#"X (("))"))"#,
             r#"X ("(")"#,
             r#"BODY[HEADER.FIELDS ("X]Y")] NIL"#,
+            "BODY[HEADER.FIELDS (X[)] NIL",
+            "BODY[HEADER.FIELDS (X])] NIL",
+            r#"BODY[HEADER.FIELDS (X[ "Y]Z)" W])] NIL"#,
         ] {
-            let items = format!("UID 7 {value} RFC822.SIZE 22)");
-            let fetch = Fetch::parse(items.as_bytes(), false).unwrap_or_else(|| panic!("{items}"));
-            assert_eq!(fetch.uid, Some(7), "{items}");
-            assert_eq!(fetch.size, Some(22), "{items}");
+            let items = format!("{value} UID 7 RFC822.SIZE 22)");
+            let actual = Fetch::parse(items.as_bytes(), false).map(|fetch| (fetch.uid, fetch.size));
+            if actual != Some((Some(7), Some(22))) {
+                failures.push(format!(
+                    "{items}: expected UID 7 and size 22, got {actual:?}"
+                ));
+            }
             let items = format!("UID 7 {value} UID 8)");
-            assert!(Fetch::parse(items.as_bytes(), false).is_none(), "{items}");
+            if Fetch::parse(items.as_bytes(), false).is_some() {
+                failures.push(format!("{items}: accepted conflicting UIDs"));
+            }
         }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]
@@ -1747,6 +1758,7 @@ mod tests {
             "* 1 FETCH (UID 1 X \"open UID 2)",
             "* 1 FETCH (UID 1 X (open UID 2",
             "* 1 FETCH (UID 1 X[open UID 2)",
+            "* 1 FETCH (UID 1 BODY[HEADER.FIELDS (X[] NIL)",
             "* 1 FETCH (UID 1 X] NIL)",
             "* 1 FETCH (UID 1 X bogus\tUID\t2)",
         ] {
@@ -1770,6 +1782,9 @@ mod tests {
             "* 1 EXPUNGE\r\n* 1 EXISTS\r\n+ stray\r\nh6 NO stray\r\n\
              * 99 FETCH (UID 999 X NIL FLAGS ($a[) BODY[] \"\" MODSEQ (12) EXT ((\"((]\")))\r\n\
              * 1 FETCH (UID 1 INTERNALDATE \"17-Jul-1996 02:44:25 -0700\")\r\n\
+             * 2 FETCH (UID 9 BODY[HEADER.FIELDS (X[)] NIL)\r\n\
+             * 2 FETCH (UID 9 BODY[HEADER.FIELDS (X])] NIL)\r\n\
+             * 2 FETCH (UID 9 BODY[HEADER.FIELDS (X[ \"Y]Z)\" W])] NIL)\r\n\
              * 1 FETCH (UID x)\r\n\
              * 1 FETCHX (UID 1 UID 2)\r\n",
         );
@@ -2130,6 +2145,23 @@ mod tests {
             );
             assert!(session.list().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn the_first_matching_body_literal_wins() {
+        let (port, _) = peer(|tag, command| match command {
+            "UID FETCH 4 (UID BODY.PEEK[])" => format!(
+                "* 1 FETCH (UID 4 BODY[] {{5}}\r\nfirst)\r\n\
+                 * 1 FETCH (UID 4 BODY[] {{6}}\r\nsecond)\r\n{tag} OK\r\n"
+            ),
+            _ => session(tag, command),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(port, dir.path());
+        let stop = Stop::new();
+        let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+        let mut session = mailbox.open().unwrap();
+        assert_eq!(session.fetch(body_delivery(), 1024).unwrap(), b"first");
     }
 
     #[test]

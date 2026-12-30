@@ -2021,6 +2021,12 @@ fn other_fetch_lines_are_not_kept_so_the_body_still_fits() {
     assert!(state.fetch_noise.is_none());
     assert_eq!(state.folder(ACCEPTED)[0].raw, raw);
     assert_eq!(state.logins, 1);
+    drop(state);
+
+    let (store, source) = home.store(&peer);
+    let intakes = store.intakes(&source).unwrap();
+    assert_eq!(intakes.len(), 1);
+    assert_eq!(intakes[0].raw, raw);
 }
 
 #[test]

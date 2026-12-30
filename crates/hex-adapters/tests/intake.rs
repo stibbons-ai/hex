@@ -626,3 +626,68 @@ fn other_intake_schema_versions_are_refused_unchanged() {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }
+
+#[test]
+fn an_obsolete_intake_store_is_refused_after_rollback_journal_recovery() {
+    let dir = private_dir();
+    let path = dir.path().join(FILE);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "PRAGMA page_size = 1024;
+         PRAGMA journal_mode = DELETE;
+         CREATE TABLE preserved (value TEXT);
+         WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM seq WHERE n < 64)
+         INSERT INTO preserved SELECT hex(zeroblob(450)) FROM seq;
+         PRAGMA user_version = 1;",
+    )
+    .unwrap();
+    let committed = fs::read(&path).unwrap();
+
+    // Force dirty pages to spill, then copy both files before the transaction can roll back.
+    db.execute_batch(
+        "PRAGMA cache_size = 2;
+         PRAGMA cache_spill = ON;
+         BEGIN;
+         UPDATE preserved SET value = replace(value, '0', '1');",
+    )
+    .unwrap();
+    let interrupted = private_dir();
+    let copy = interrupted.path().join(FILE);
+    fs::copy(path, &copy).unwrap();
+    let journal = format!("{FILE}-journal");
+    let journal_bytes =
+        fs::copy(dir.path().join(&journal), interrupted.path().join(&journal)).unwrap();
+    assert!(journal_bytes > 0, "empty rollback journal");
+    assert!(
+        fs::read(&copy).unwrap() != committed,
+        "dirty pages did not spill"
+    );
+
+    let error = SqliteIntakeStore::open(interrupted.path())
+        .err()
+        .expect("opened obsolete Intake store");
+    assert!(
+        matches!(
+            error,
+            LedgerError::ObsoleteIntakeSchema {
+                found: 1,
+                expected: 3
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "stored schema version 1 is not supported (this build reads 3); stop hex and remove intake.sqlite and documents.sqlite together"
+    );
+    assert!(
+        fs::read(&copy).unwrap() == committed,
+        "committed bytes were not restored"
+    );
+    assert!(!interrupted.path().join(format!("{FILE}-wal")).exists());
+    let recovered = rusqlite::Connection::open(&copy).unwrap();
+    let version: i64 = recovered
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 1);
+}
