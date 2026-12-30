@@ -380,10 +380,21 @@ fn scores_absent_labels_and_missing_or_empty_part_names() {
          OyBmaWxlbmFtZT0ibmVzdGVkLnBkZiINCg0KJVBERi1uZXN0ZWQNCi0taW5uZXItLQ0K\r\n\
          --outer\r\nContent-Type: application/pdf\r\n\r\n%PDF-sibling\r\n--outer--\r\n"
     );
-    let matched = |raw| {
+    let image = format!("{}\r\n", "A".repeat(76)).repeat(360); // 20,520 decoded bytes.
+    let scan = format!(
+        "{MAIL}Content-Type: multipart/related; boundary=parts\r\n\r\n\
+         --parts\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:decoration\">\r\n\
+         --parts\r\nContent-Type: image/png\r\nContent-ID: <decoration>\r\n\
+         Content-Disposition: attachment; filename=\"decoration.png\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n{image}\
+         --parts\r\nContent-Type: image/png\r\n\
+         Content-Disposition: attachment; filename=\"scan.png\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n{image}--parts--\r\n"
+    );
+    let matched = |raw, name| {
         (
             raw,
-            json!([document("part-2")]),
+            json!([document(name)]),
             "TP: 1, FP: 0, FN: 0",
             "Precision: 1.000000, recall: 1.000000",
             json!({"true_positives": 1, "false_positives": 0, "false_negatives": 0, "precision": 1.0, "recall": 1.0}),
@@ -407,10 +418,11 @@ fn scores_absent_labels_and_missing_or_empty_part_names() {
             json!({"true_positives": 0, "false_positives": 1, "false_negatives": 0, "precision": 0.0, "recall": null}),
             json!({"file": "one.eml", "outcome": "extracted", "true_positives": 0, "misses": [], "false_positives": ["part-2"]}),
         ),
-        matched(nameless.as_str()),
-        matched(empty_name.as_str()),
-        matched(attached_email.as_str()),
-        matched(encoded_email.as_str()),
+        matched(nameless.as_str(), "part-2"),
+        matched(empty_name.as_str(), "part-2"),
+        matched(attached_email.as_str(), "part-2"),
+        matched(encoded_email.as_str(), "part-2"),
+        matched(scan.as_str(), "scan.png"),
     ] {
         let f = tempfile::tempdir().unwrap();
         fs::write(f.path().join("one.eml"), raw).unwrap();
@@ -760,7 +772,9 @@ fn rejects_invalid_labels_without_writing_reports() {
         "description": "valid",
         "documents": [
             {"fileName": "private-attachment.pdf", "documentDate": "2024-02-29"},
-            {"fileName": "other.pdf", "documentDate": "2000-02-29"}
+            {"fileName": "other.pdf", "documentDate": "2000-02-29"},
+            {"fileName": "april.pdf", "documentDate": "2026-04-30"},
+            {"fileName": "january.pdf", "documentDate": "2026-01-31"}
         ]
     }]});
     labels(f.path(), control.clone());
@@ -777,6 +791,9 @@ fn rejects_invalid_labels_without_writing_reports() {
     let missing_file = "Intake 1: no .eml with that exact file name";
     let intake = "/intakes/0";
     let doc = "/intakes/0/documents/0";
+    let second_doc = "/intakes/0/documents/1";
+    let invalid_date =
+        "Intake 1: Document 1: documentDate is not a real calendar date YYYY-MM-DD or null";
     for (parent, key, value, diagnostic) in [
         ("", "private\u{1b}[31mname", Some(json!(true)), invalid),
         (intake, "extra-intake", Some(json!(true)), invalid),
@@ -784,6 +801,12 @@ fn rejects_invalid_labels_without_writing_reports() {
         (doc, "extra-document", Some(json!(true)), invalid),
         (doc, "documentDate", None, invalid),
         (doc, "documentDate", Some(json!(20240229)), invalid),
+        (
+            second_doc,
+            "documentDate",
+            Some(json!("2100-02-29")),
+            "Intake 1: Document 2: documentDate is not a real calendar date YYYY-MM-DD or null",
+        ),
         (doc, "fileName", None, invalid),
         (doc, "fileName", Some(json!(42)), invalid),
         (intake, "file", None, invalid),
@@ -797,7 +820,7 @@ fn rejects_invalid_labels_without_writing_reports() {
             "Intake 1: Document 1: empty fileName",
         ),
         (
-            "/intakes/0/documents/1",
+            second_doc,
             "fileName",
             Some(json!("private-attachment.pdf")),
             "Intake 1: Document 2: duplicate fileName",
@@ -848,7 +871,7 @@ fn rejects_invalid_labels_without_writing_reports() {
             "2024-02-00",
             "2024-13-29",
         ]
-        .map(|date| (doc, "documentDate", Some(json!(date)), invalid)),
+        .map(|date| (doc, "documentDate", Some(json!(date)), invalid_date)),
     ) {
         let mut labels_json = control.clone();
         let object = labels_json
@@ -861,8 +884,13 @@ fn rejects_invalid_labels_without_writing_reports() {
         } else {
             assert!(object.remove(key).is_some());
         }
-        labels(f.path(), labels_json);
+        fs::write(f.path().join("expected.json"), labels_json.to_string()).unwrap();
         let stderr = fixture_refusal(f.path(), cwd.path());
+        if key == "documentDate"
+            && let Some(date) = labels_json.pointer(parent).unwrap()[key].as_str()
+        {
+            assert!(!stderr.contains(date), "{stderr:?}");
+        }
         for secret in [
             marker,
             "ONE.eml",

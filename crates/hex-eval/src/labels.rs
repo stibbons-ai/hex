@@ -29,8 +29,8 @@ pub struct ExpectedIntake {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ExpectedDocument {
     pub file_name: String,
-    #[serde(rename = "documentDate", deserialize_with = "document_date")]
-    _document_date: (),
+    #[serde(deserialize_with = "Option::deserialize")]
+    document_date: Option<String>,
 }
 
 struct Object<T>(T);
@@ -60,19 +60,6 @@ fn object_list<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 ) -> Result<Vec<T>, D::Error> {
     Vec::<Object<T>>::deserialize(deserializer)
         .map(|objects| objects.into_iter().map(|Object(value)| value).collect())
-}
-
-fn document_date<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
-    let Some(date) = Option::<String>::deserialize(deserializer)? else {
-        return Ok(());
-    };
-    if is_calendar_date(&date) {
-        Ok(())
-    } else {
-        Err(de::Error::custom(
-            "expected a real calendar date YYYY-MM-DD or null",
-        ))
-    }
 }
 
 fn is_calendar_date(date: &str) -> bool {
@@ -157,6 +144,15 @@ fn load_set(folder: &Path, path: &Path) -> Result<Vec<ExpectedIntake>, String> {
             if !names.insert(name) {
                 return Err(format!(
                     "Intake {intake_number}: Document {document_number}: duplicate fileName"
+                ));
+            }
+            if document
+                .document_date
+                .as_deref()
+                .is_some_and(|date| !is_calendar_date(date))
+            {
+                return Err(format!(
+                    "Intake {intake_number}: Document {document_number}: documentDate is not a real calendar date YYYY-MM-DD or null"
                 ));
             }
         }
