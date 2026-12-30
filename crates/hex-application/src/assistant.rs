@@ -64,8 +64,8 @@ pub enum ModelError {
     Authentication,
     /// The provider refused the request as invalid (other HTTP 4xx).
     Rejected { status: u16 },
-    /// Recorded Conversation history cannot be encoded for the provider.
-    InvalidHistory,
+    /// Recorded Conversation history cannot be encoded for the provider. The label is fixed.
+    InvalidHistory(&'static str),
     /// A tool description cannot be encoded for the provider.
     InvalidTool,
     /// The response is not a well-formed answer.
@@ -96,8 +96,11 @@ impl fmt::Display for ModelError {
             Self::Rejected { status } => {
                 write!(f, "model provider rejected the call (HTTP {status})")
             }
-            Self::InvalidHistory => {
-                f.write_str("recorded conversation cannot be sent to the model")
+            Self::InvalidHistory(label) => {
+                write!(
+                    f,
+                    "recorded conversation cannot be sent to the model: {label}"
+                )
             }
             Self::InvalidTool => f.write_str("tool description cannot be sent to the model"),
             Self::InvalidResponse => f.write_str("model response is not a valid answer"),

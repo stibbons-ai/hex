@@ -352,28 +352,29 @@ fn invalid_local_tool_history_and_schema_never_reach_the_provider() {
     let array = r#"["SENTINEL-provider-text"]"#;
     let object = format!("{{\"{LEAK}\":null}}");
     let broken_object = r#"{"SENTINEL-provider-text""#;
-    let history_error = (
-        ModelError::InvalidHistory,
-        "recorded conversation cannot be sent to the model",
-    );
-    let tool_error = (
-        ModelError::InvalidTool,
-        "tool description cannot be sent to the model",
-    );
-    for (continuation, arguments, outcome, schema, (expected, display)) in [
+    let bad_continuation = "continuation is not a JSON array";
+    let missing_outcome = "tool call without an outcome";
+    let bad_arguments = "tool arguments are not a JSON object";
+    for (continuation, arguments, outcome, schema, cause) in [
         (
             Some(broken_array.as_str()),
             "{}",
             Some("ok"),
             "{}",
-            history_error,
+            Some(bad_continuation),
         ),
-        (Some(object.as_str()), "{}", Some("ok"), "{}", history_error),
-        (None, object.as_str(), None, "{}", history_error),
-        (None, array, Some("ok"), "{}", history_error),
-        (None, "{}", Some("ok"), array, tool_error),
-        (None, broken_object, Some("ok"), "{}", history_error),
-        (None, "{}", Some("ok"), broken_object, tool_error),
+        (
+            Some(object.as_str()),
+            "{}",
+            Some("ok"),
+            "{}",
+            Some(bad_continuation),
+        ),
+        (None, object.as_str(), None, "{}", Some(missing_outcome)),
+        (None, array, Some("ok"), "{}", Some(bad_arguments)),
+        (None, "{}", Some("ok"), array, None),
+        (None, broken_object, Some("ok"), "{}", Some(bad_arguments)),
+        (None, "{}", Some("ok"), broken_object, None),
     ] {
         let history = [
             question(),
@@ -400,8 +401,19 @@ fn invalid_local_tool_history_and_schema_never_reach_the_provider() {
             schema,
         };
         let error = model.turn(&history, &[&tool]).unwrap_err();
-        assert_eq!(error, expected);
-        assert_eq!(error.to_string(), display);
+        if let Some(cause) = cause {
+            assert_eq!(error, ModelError::InvalidHistory(cause));
+            assert_eq!(
+                error.to_string(),
+                format!("recorded conversation cannot be sent to the model: {cause}")
+            );
+        } else {
+            assert_eq!(error, ModelError::InvalidTool);
+            assert_eq!(
+                error.to_string(),
+                "tool description cannot be sent to the model"
+            );
+        }
         assert!(!error.is_retryable());
         assert!(!format!("{error} {error:?}").contains(LEAK));
     }

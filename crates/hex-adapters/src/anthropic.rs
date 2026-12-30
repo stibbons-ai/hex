@@ -174,7 +174,11 @@ impl Anthropic {
                                 let (content, is_error) = match &record.outcome {
                                     Some(ToolOutcome::Succeeded(text)) => (text.as_str(), false),
                                     Some(ToolOutcome::Failed(text)) => (text.as_str(), true),
-                                    None => return Err(ModelError::InvalidHistory),
+                                    None => {
+                                        return Err(ModelError::InvalidHistory(
+                                            "tool call without an outcome",
+                                        ));
+                                    }
                                 };
                                 Ok(RequestBlock::ToolResult {
                                     tool_use_id: record.call.provider_id.as_str(),
@@ -203,11 +207,13 @@ impl Anthropic {
             && continuation.format == self.continuation_format
         {
             if !continuation.data.trim_start().starts_with('[') {
-                return Err(ModelError::InvalidHistory);
+                return Err(ModelError::InvalidHistory(
+                    "continuation is not a JSON array",
+                ));
             }
             return serde_json::from_str(&continuation.data)
                 .map(Content::Opaque)
-                .map_err(|_| ModelError::InvalidHistory);
+                .map_err(|_| ModelError::InvalidHistory("continuation is not a JSON array"));
         }
         match turn {
             Turn::Answer { text, .. } => Ok(Content::Text(text.as_str())),
@@ -224,7 +230,9 @@ impl Anthropic {
                     blocks.push(RequestBlock::ToolUse {
                         id: call.provider_id.as_str(),
                         name: &call.name,
-                        input: object(&call.arguments).ok_or(ModelError::InvalidHistory)?,
+                        input: object(&call.arguments).ok_or(ModelError::InvalidHistory(
+                            "tool arguments are not a JSON object",
+                        ))?,
                     });
                 }
                 Ok(Content::Blocks(blocks))
@@ -320,7 +328,8 @@ impl LanguageModel for Anthropic {
                 })
                 .collect::<Result<_, _>>()?,
         };
-        let request = serde_json::to_vec(&request).map_err(|_| ModelError::InvalidHistory)?;
+        let request = serde_json::to_vec(&request)
+            .map_err(|_| ModelError::InvalidHistory("request encoding"))?;
         let (status, body) = http::post_json_bytes(
             &self.agent,
             &self.url,

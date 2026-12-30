@@ -947,15 +947,48 @@ fn broken_history_and_broken_provider_replies_have_distinct_diagnostics() {
     let config = home.configure(peer.port, |c| c);
     let service = home.spawn(&config, &TOKENS);
     let mut slack = ws.next();
-    slack.dm(USER, "QUESTION-answer first", "1.1", None);
-    assert_eq!(peer.wait_for(posts, 1)[0].body["thread_ts"], "1.1");
+    let cases = [
+        ("1.1", "1.2", "tool call without an outcome"),
+        ("2.1", "2.2", "continuation is not a JSON array"),
+        ("3.1", "3.2", "tool arguments are not a JSON object"),
+    ];
+    for (index, (root, _, _)) in cases.iter().enumerate() {
+        slack.dm(USER, "QUESTION-answer first", root, None);
+        let replies = peer.wait_for(posts, index + 1);
+        assert_eq!(replies[index].body["thread_ts"], *root);
+        assert_ne!(replies[index].body["text"], FAILURE_REPLY);
+    }
     service.stop();
     assert_clean(&home.stderr());
 
     let db = Connection::open(home.state().join("conversations.sqlite")).unwrap();
+    for (position, arguments, kind, outcome) in [
+        (1, json!({"private": CANARY}), None, None),
+        (3, json!([CANARY]), Some("succeeded"), Some(CANARY)),
+    ] {
+        assert_eq!(
+            db.execute(
+                "UPDATE turns SET kind = 'tools', format = NULL, continuation = NULL
+                 WHERE message = (SELECT id FROM messages WHERE position = ?1 AND state = 'closed')",
+                [position],
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.execute(
+                "INSERT INTO calls (message, turn, position, provider_id, name, arguments, outcome_kind, outcome)
+                 SELECT id, 0, 0, 'p', 'verify', ?2, ?3, ?4 FROM messages WHERE position = ?1",
+                rusqlite::params![position, arguments.to_string(), kind, outcome],
+            )
+            .unwrap(),
+            1
+        );
+    }
     assert_eq!(
         db.execute(
-            "UPDATE turns SET continuation = ?1 WHERE format IS NOT NULL",
+            "UPDATE turns SET continuation = ?1 WHERE format IS NOT NULL
+             AND message = (SELECT id FROM messages WHERE position = 2 AND state = 'closed')",
             [format!("[\"{CANARY}\"")],
         )
         .unwrap(),
@@ -965,40 +998,46 @@ fn broken_history_and_broken_provider_replies_have_distinct_diagnostics() {
 
     let service = home.spawn(&config, &TOKENS);
     let mut slack = ws.next();
-    slack.dm(USER, "QUESTION-broken history", "1.2", Some("1.1"));
-    assert_eq!(
-        peer.wait_for(posts, 2)[1].body,
-        json!({"channel": DM, "thread_ts": "1.1", "text": FAILURE_REPLY})
-    );
-    assert_eq!(peer.seen(messages).len(), 1);
-    let log = home.stderr();
-    assert_clean(&log);
-    let history = "hex-server: assistant: terminal: no answer: recorded conversation cannot be sent to the model";
-    let response =
-        "hex-server: assistant: terminal: no answer: model response is not a valid answer";
-    assert_eq!(
-        log.lines().filter(|line| *line == history).count(),
-        1,
-        "{log}"
-    );
-    assert!(!log.contains("not a valid answer"), "{log}");
+    let mut sent = cases.len();
+    let mut expected = Vec::new();
+    let assert_terminal = |expected: &[String]| {
+        let log = home.stderr();
+        assert_clean(&log);
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.contains("terminal:"))
+                .collect::<Vec<_>>(),
+            expected,
+            "{log}"
+        );
+    };
+    for (root, reply, cause) in cases {
+        slack.dm(USER, "QUESTION-broken history", reply, Some(root));
+        sent += 1;
+        assert_eq!(
+            peer.wait_for(posts, sent)[sent - 1].body,
+            json!({"channel": DM, "thread_ts": root, "text": FAILURE_REPLY})
+        );
+        assert_eq!(peer.seen(messages).len(), cases.len());
+        expected.push(format!(
+            "hex-server: assistant: terminal: no answer: recorded conversation cannot be sent to the model: {cause}"
+        ));
+        assert_terminal(&expected);
+    }
 
-    slack.dm(USER, "QUESTION-bad reply", "2.1", None);
+    slack.dm(USER, "QUESTION-bad reply", "4.1", None);
+    sent += 1;
     assert_eq!(
-        peer.wait_for(posts, 3)[2].body,
-        json!({"channel": DM, "thread_ts": "2.1", "text": FAILURE_REPLY})
+        peer.wait_for(posts, sent)[sent - 1].body,
+        json!({"channel": DM, "thread_ts": "4.1", "text": FAILURE_REPLY})
     );
     service.stop();
-    assert_eq!(peer.seen(messages).len(), 2);
-    assert_eq!(peer.seen(posts).len(), 3);
-    let log = home.stderr();
-    assert_clean(&log);
-    assert_eq!(
-        log.lines()
-            .filter(|line| line.starts_with("hex-server: assistant: terminal: no answer:"))
-            .collect::<Vec<_>>(),
-        [history, response]
+    assert_eq!(peer.seen(messages).len(), cases.len() + 1);
+    assert_eq!(peer.seen(posts).len(), sent);
+    expected.push(
+        "hex-server: assistant: terminal: no answer: model response is not a valid answer".into(),
     );
+    assert_terminal(&expected);
 }
 
 #[test]
