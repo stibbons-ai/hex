@@ -2019,6 +2019,8 @@ mod tests {
             "*\tSEARCH",
             "\0* SEARCH",
             "\u{feff}* SEARCH",
+            "h5OK done",
+            "h5 OKAY done",
         ]
         .into_iter()
         .filter_map(|line| rejected_response("UID SEARCH ALL", &format!("{line}\r\nh5 OK\r\n")))
