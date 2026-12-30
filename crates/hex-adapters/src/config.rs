@@ -38,6 +38,8 @@ pub struct Settings {
     pub state: Option<PathBuf>,
     /// The mailbox whose INBOX hex accepts mail from, if configured.
     pub mailbox: Option<MailboxSettings>,
+    /// How long temporary Document bytes are kept from first storage.
+    pub document_retention: Duration,
 }
 
 /// The assistant: always both its channel and its model.
@@ -142,6 +144,13 @@ pub fn parse(text: &str) -> Result<Settings, ConfigError> {
         }
     })?;
     let socket = required(&mut table, "socket")?;
+    const RETENTION: &str = "document_retention_days";
+    let retention_days = integer(
+        &mut table,
+        (RETENTION, RETENTION),
+        (1, 3650, 90),
+        "must be from 1 to 3650",
+    )?;
     let slack = subtable(&mut table, "slack")?;
     let model = subtable(&mut table, "model")?;
     let state = string(&mut table, "state")?
@@ -178,6 +187,7 @@ pub fn parse(text: &str) -> Result<Settings, ConfigError> {
         assistant,
         state,
         mailbox,
+        document_retention: Duration::from_secs(retention_days * 86_400),
     })
 }
 
@@ -474,6 +484,37 @@ mod tests {
             settings.socket.as_path(),
             Path::new("/run/user/1/hex/hex.sock")
         );
+    }
+
+    #[test]
+    fn document_retention_defaults_to_ninety_days_and_validates_the_range() {
+        let socket = "socket = \"/a/b\"\n";
+        assert_eq!(
+            parse(socket).unwrap().document_retention,
+            Duration::from_secs(7_776_000)
+        );
+        for (days, seconds) in [(1, 86_400), (3650, 315_360_000)] {
+            let text = format!("{socket}document_retention_days = {days}");
+            assert_eq!(
+                parse(&text).unwrap().document_retention,
+                Duration::from_secs(seconds)
+            );
+        }
+        for (value, reason) in [
+            ("0", "must be from 1 to 3650"),
+            ("3651", "must be from 1 to 3650"),
+            ("-1", "must be from 1 to 3650"),
+            ("\"private\"", "must be an integer"),
+            ("1.5", "must be an integer"),
+        ] {
+            assert_eq!(
+                err(&format!("{socket}document_retention_days = {value}")),
+                ConfigError::Invalid {
+                    setting: "document_retention_days",
+                    reason,
+                }
+            );
+        }
     }
 
     #[test]

@@ -219,10 +219,18 @@ fn serve(
                 assistant.answer(requests, shutdown)
             })?;
         }
-        if let Some((store, imap, settings, state)) = &mail {
+        if let Some((store, imap, mailbox, state)) = &mail {
             let (wake, woken) = mpsc::sync_channel(1);
             start_worker(scope, "Document extraction", move || {
-                extraction::run(state, store, woken, stop, extraction::RETRY);
+                extraction::run(
+                    state,
+                    store,
+                    woken,
+                    stop,
+                    extraction::RETRY,
+                    &SystemClock,
+                    settings.document_retention,
+                );
             })?;
             let acceptance_wake = wake.clone();
             *wake_extraction = Some(wake);
@@ -237,8 +245,8 @@ fn serve(
                     &intake,
                     &SystemClock,
                     &source,
-                    settings.category,
-                    settings.max_bytes,
+                    mailbox.category,
+                    mailbox.max_bytes,
                 );
                 mail::watch(imap, &accept, stop);
             })?;

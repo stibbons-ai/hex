@@ -9,9 +9,11 @@ socket = "/Users/you/.local/state/hex/hex.sock"
 
 # Required with [mailbox] or [slack]. `state` is the private directory (yours, mode 700)
 # holding accepted mail, Intakes, Documents and Conversation history.
-# every directory above it must belong to you or root and be writable by no one else (sticky
+# Every directory above it must belong to you or root and be writable by no one else (sticky
 # directories such as /tmp excepted).
 # state = "/Users/you/.local/state/hex"
+# Retention is counted from first storage; cleanup runs daily with [mailbox].
+# document_retention_days = 90               # optional, default 90; 1–3650 days
 
 # Optional: mail intake (README "Accept mail").
 # [mailbox]

@@ -82,17 +82,20 @@ pub(crate) fn storage(during: &'static str) -> impl FnOnce(rusqlite::Error) -> L
     }
 }
 
+type SchemaUpgrade = fn(&Connection) -> Result<(), LedgerError>;
+
 /// Opens or creates the SQLite file at `path` and holds its exclusive lock for the connection's
-/// lifetime. Creates `schema` in an empty version-zero file, then applies `upgrade_v1` if
-/// supplied. Upgrades version one when an upgrade is supplied, otherwise opens the expected
-/// `version`. Refuses nonempty version-zero files and all other versions. Refusal writes
-/// no database or WAL bytes, though SQLite can roll back an interrupted rollback-journal
-/// transaction while opening the file.
+/// lifetime. Creates `schema` in a version-zero file with no schema entries, then applies
+/// `upgrade_v1` if supplied. The upgrade also runs on version-one files. Both creation and
+/// upgrade run inside the exclusive transaction. Refuses version-zero files with schema
+/// entries and versions other than those handled above or the expected `version`. Refusal
+/// writes no database or WAL bytes, though SQLite can roll back an interrupted rollback
+/// journal transaction while opening the file.
 pub(crate) fn open_exclusive(
     path: &Path,
     schema: &str,
     version: i64,
-    upgrade_v1: Option<&str>,
+    upgrade_v1: Option<SchemaUpgrade>,
 ) -> Result<Connection, LedgerError> {
     let mut connection = Connection::open(path).map_err(storage("open the state file"))?;
     // Refusing a file with an uncheckpointed WAL must not checkpoint it on close.
@@ -112,6 +115,16 @@ pub(crate) fn open_exclusive(
             )
         })
         .map_err(storage("configure the state file"))?;
+    // Auto-vacuum must be enabled before creating any tables.
+    if connection
+        .pragma_query_one::<i64>(None, "page_count")
+        .map_err(storage("read the state file size"))?
+        == 0
+    {
+        connection
+            .execute_batch("PRAGMA auto_vacuum = INCREMENTAL")
+            .map_err(storage("configure the state file"))?;
+    }
     // A write transaction takes the exclusive lock, which then stays held.
     let tx = connection
         .transaction_with_behavior(TransactionBehavior::Exclusive)
@@ -135,8 +148,7 @@ pub(crate) fn open_exclusive(
             .map_err(storage("create the schema"))?;
     }
     if let Some(upgrade) = upgrade_v1.filter(|_| matches!(found, 0 | 1)) {
-        tx.execute_batch(upgrade)
-            .map_err(storage("upgrade the schema"))?;
+        upgrade(&tx)?;
     } else if found != 0 && found != version {
         return Err(LedgerError::UnsupportedSchema {
             found,

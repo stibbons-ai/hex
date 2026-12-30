@@ -1,7 +1,9 @@
 //! Extracting one accepted Intake. Separate durable writes leave a replayable gap: the Intake
-//! stays pending until every Document is stored. A replay writes identical Documents by ID.
+//! stays pending until every Document is stored. Document IDs are stable; a replay never restores
+//! expired bytes.
 
 use std::borrow::Cow;
+use std::time::Duration;
 use std::{error::Error, fmt};
 
 use hex_domain::{
@@ -61,16 +63,94 @@ impl fmt::Display for DocumentStoreError {
 
 impl Error for DocumentStoreError {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DocumentExpired {
+    pub document: DocumentId,
+    pub stored_at: OccurredAt,
+}
+
+impl fmt::Display for DocumentExpired {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Document {} expired and must be supplied again",
+            self.document
+        )
+    }
+}
+
+impl Error for DocumentExpired {}
+
+#[derive(Debug)]
+pub enum DocumentReadError {
+    Expired(DocumentExpired),
+    Storage(LedgerError),
+}
+
+impl fmt::Display for DocumentReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Expired(error) => error.fmt(f),
+            Self::Storage(error) => error.fmt(f),
+        }
+    }
+}
+
+impl Error for DocumentReadError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(match self {
+            Self::Expired(error) => error,
+            Self::Storage(error) => error,
+        })
+    }
+}
+
 pub trait DocumentStore {
-    /// A replay of identical metadata and bytes keeps the original storage time; a differing
-    /// Document under the same ID is refused without changing the existing one.
+    /// Replay keeps the first storage time and never restores expired bytes. Metadata must
+    /// match, as must the bytes if still available.
     fn put(
         &self,
         id: DocumentId,
         document: &Document<'_>,
         at: OccurredAt,
     ) -> Result<(), DocumentStoreError>;
-    fn get(&self, id: DocumentId) -> Result<Option<StoredDocument>, LedgerError>;
+    /// Unknown IDs return `None`; expired Documents return a typed error.
+    fn get(&self, id: DocumentId) -> Result<Option<StoredDocument>, DocumentReadError>;
+    /// Removes only the bytes of Documents first stored at or before `cutoff`.
+    fn purge_through(&self, cutoff: OccurredAt) -> Result<usize, LedgerError>;
+}
+
+pub struct ExpireDocuments<'a> {
+    documents: &'a dyn DocumentStore,
+    clock: &'a dyn Clock,
+    retention: Duration,
+}
+
+impl<'a> ExpireDocuments<'a> {
+    pub fn new(
+        documents: &'a dyn DocumentStore,
+        clock: &'a dyn Clock,
+        retention: Duration,
+    ) -> Self {
+        Self {
+            documents,
+            clock,
+            retention,
+        }
+    }
+
+    /// Returns the time used for this cleanup and the number of Documents expired.
+    pub fn expire(&self) -> Result<(OccurredAt, usize), LedgerError> {
+        let now = self.clock.now();
+        let Some(cutoff) = Duration::from_millis(now.unix_millis()).checked_sub(self.retention)
+        else {
+            return Ok((now, 0));
+        };
+        let purged = self
+            .documents
+            .purge_through(OccurredAt::from_unix_millis(cutoff.as_millis() as u64))?;
+        Ok((now, purged))
+    }
 }
 
 /// A scan position and the corresponding Intake ID, which may be corrupt.
