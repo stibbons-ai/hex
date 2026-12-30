@@ -28,8 +28,9 @@ CREATE TABLE documents (
 PRAGMA user_version = 1;
 ";
 
-// v1 left stale copies of bytes inside live pages, which `secure_delete` scrubs only when the
-// whole page is freed. `SELECT *` would let SQLite copy the table raw, skipping the CHECKs.
+// v1 could leave stale copies of bytes inside live pages. Enabling `secure_delete` does not scrub
+// them retroactively, so the table is rebuilt. `SELECT *` would let SQLite copy the table raw,
+// skipping the CHECKs.
 const UPGRADE_V1: &str = "
 PRAGMA secure_delete = ON;
 CREATE TABLE documents_v2 (
