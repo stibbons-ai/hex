@@ -168,7 +168,7 @@ impl<'a> Assistant<'a> {
         let runtime = LiveChat(shutdown);
         let answer = AnswerChat::new(&self.store, &self.model, &self.slack, &tools, &runtime);
         let settings = self.slack_settings;
-        while let Some((key, message)) = self.claims.next(shutdown, |busy| {
+        while let Some((key, message)) = self.claims.next(shutdown, CLAIM_RETRY, |busy| {
             self.store
                 .claim(ADAPTER, &settings.team, &settings.main_channel, busy)
         }) {
@@ -222,6 +222,7 @@ impl ChatClaims {
     fn next(
         &self,
         shutdown: &ShutdownSignal,
+        retry: Duration,
         mut find: impl FnMut(&[ConversationId]) -> Result<Option<ClaimedMessage>, LedgerError>,
     ) -> Option<(ConversationId, ClaimedMessage)> {
         let mut active = self.lock();
@@ -241,7 +242,7 @@ impl ChatClaims {
                 Err(e) => {
                     drop(active);
                     diagnose!("hex-server: assistant: cannot list pending messages: {e}");
-                    if shutdown.wait(CLAIM_RETRY) {
+                    if shutdown.wait(retry) {
                         return None;
                     }
                     active = self.lock();
@@ -548,33 +549,63 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn one_failed_listing_does_not_strand_an_unrelated_conversation() {
+    fn message(ts: &str) -> ClaimedMessage {
         use hex_domain::{ChatAdapter, ChatId, Conversation, MessageId, MessageTs};
 
+        let conversation = Conversation {
+            adapter: ChatAdapter::new("slack"),
+            workspace: ChatId::parse("T1").unwrap(),
+            channel: ChatId::parse("D1").unwrap(),
+            root: MessageTs::parse(ts).unwrap(),
+        };
+        ClaimedMessage {
+            id: MessageId::derive(&conversation, &conversation.root),
+            conversation,
+        }
+    }
+
+    #[test]
+    fn one_worker_retries_a_failed_listing_without_notification() {
+        let claims = ChatClaims::default();
+        let shutdown = ShutdownSignal::install().unwrap();
+        let (send, received) = mpsc::channel();
+        let message = message("1.1");
+        let expected = message.id;
+
+        thread::scope(|scope| {
+            let claims = &claims;
+            let shutdown = &shutdown;
+            scope.spawn(move || {
+                let mut pending = Some(message);
+                let mut fail_once = true;
+                let claimed = claims.next(shutdown, Duration::from_millis(10), |_| {
+                    if std::mem::take(&mut fail_once) {
+                        return Err(LedgerError::InUse);
+                    }
+                    Ok(pending.take())
+                });
+                send.send(claimed.map(|(_, message)| message.id)).unwrap();
+            });
+            let result = received.recv_timeout(Duration::from_secs(2));
+            shutdown.raise();
+            claims.stop();
+            assert_eq!(result, Ok(Some(expected)));
+        });
+    }
+
+    #[test]
+    fn one_failed_listing_does_not_strand_an_unrelated_conversation() {
         let claims = ChatClaims::default();
         let shutdown = ShutdownSignal::install().unwrap();
         let (ready, idle) = mpsc::channel();
         let (error, failed) = mpsc::channel();
         let (send, received) = mpsc::channel();
         let pending = Mutex::new((Vec::<ClaimedMessage>::new(), false));
-        let message = |ts| {
-            let conversation = Conversation {
-                adapter: ChatAdapter::new("slack"),
-                workspace: ChatId::parse("T1").unwrap(),
-                channel: ChatId::parse("D1").unwrap(),
-                root: MessageTs::parse(ts).unwrap(),
-            };
-            ClaimedMessage {
-                id: MessageId::derive(&conversation, &conversation.root),
-                conversation,
-            }
-        };
 
         thread::scope(|scope| {
             for _ in 0..3 {
                 scope.spawn(|| {
-                    if let Some((_, message)) = claims.next(&shutdown, |_| {
+                    if let Some((_, message)) = claims.next(&shutdown, CLAIM_RETRY, |_| {
                         let (queue, fail_once) = &mut *pending.lock().unwrap();
                         if std::mem::take(fail_once) {
                             error.send(()).unwrap();
@@ -609,7 +640,7 @@ mod tests {
             shutdown.raise();
             claims.stop();
             let roots = result.expect("both messages must be claimed before listing retries");
-            let mut roots = roots.each_ref().map(MessageTs::as_str);
+            let mut roots = roots.each_ref().map(hex_domain::MessageTs::as_str);
             roots.sort();
             assert_eq!(roots, ["1.1", "2.1"]);
         });
