@@ -424,10 +424,10 @@ struct Body {
     bytes: Vec<u8>,
 }
 
-/// A command's untagged lines and tagged status.
+/// A command's untagged responses and tagged status.
 struct Reply {
     untagged: Vec<Vec<u8>>,
-    fetched: Vec<Vec<u8>>,
+    fetched: Vec<Fetch>,
     body: Option<Vec<u8>>,
     status: Status,
 }
@@ -753,16 +753,15 @@ impl ImapSession<'_> {
         Ok(tag)
     }
 
-    /// Notes an untagged line. An invalid or changed UIDVALIDITY ends the session.
-    fn notice(&mut self, line: &[u8], during: &'static str) -> Result<(), MailError> {
+    /// Notes an untagged line and returns any parsed FETCH metadata.
+    fn notice(&mut self, line: &[u8], during: &'static str) -> Result<Option<Fetch>, MailError> {
         let invalid = match uid_validity(line) {
             Some(Ok(validity)) => self.validity.is_some_and(|v| v != validity),
             Some(Err(())) => true,
             None => false,
         };
         if invalid {
-            self.conn.broken = true;
-            return Err(connection(during, ConnectionCause::Protocol));
+            return Err(self.conn.protocol(during));
         }
         if line.starts_with(b"* BYE") {
             return Err(self.conn.closed(during));
@@ -773,7 +772,10 @@ impl ImapSession<'_> {
         } else if untagged_count(line, b"EXPUNGE").is_some() {
             self.exists = self.exists.saturating_sub(1);
         }
-        Ok(())
+        fetch_items(line, false)
+            .and_then(|items| Fetch::parse(items, false))
+            .transpose()
+            .map_err(|()| self.conn.protocol(during))
     }
 
     /// Keeps the untagged lines, or only the first requested body, until tagged completion.
@@ -813,7 +815,7 @@ impl ImapSession<'_> {
                 };
                 return Ok(reply);
             }
-            self.notice(line, during)?;
+            let metadata = self.notice(line, during)?;
             if let Some((uid, _)) = body {
                 if let Some(found) = response.body
                     && reply.body.is_none()
@@ -824,8 +826,8 @@ impl ImapSession<'_> {
                 }
             } else {
                 room -= response.held;
-                if fetch_items(line, false).is_some() {
-                    reply.fetched.push(response.line);
+                if let Some(fetch) = metadata {
+                    reply.fetched.push(fetch);
                 } else {
                     reply.untagged.push(response.line);
                 }
@@ -1070,14 +1072,7 @@ impl InboxSession for ImapSession<'_> {
         }
         let sizes = self.command(during, "UID FETCH 1:* (UID RFC822.SIZE)", None)?;
         let mut listed = Vec::new();
-        for line in &sizes.fetched {
-            let Some(fetch) = fetch_items(line, false)
-                .and_then(|items| Fetch::parse(items, false))
-                .transpose()
-                .map_err(|()| self.conn.protocol(during))?
-            else {
-                continue;
-            };
+        for fetch in &sizes.fetched {
             let uid = fetch
                 .uid
                 .and_then(|uid| u32::try_from(uid).ok())
@@ -1089,8 +1084,13 @@ impl InboxSession for ImapSession<'_> {
                 });
             }
         }
-        sizes.ok(during)?;
         listed.sort_by_key(|listed| listed.delivery.uid);
+        if listed.windows(2).any(|pair| {
+            pair[0].delivery.uid == pair[1].delivery.uid && pair[0].size != pair[1].size
+        }) {
+            return Err(self.conn.protocol(during));
+        }
+        sizes.ok(during)?;
         listed.dedup_by_key(|listed| listed.delivery.uid);
         Ok(listed)
     }
@@ -1214,7 +1214,10 @@ mod tests {
         let (port, _) = peer(|tag, command| match command {
             "UID SEARCH ALL" => format!("* SEARCH 4\r\n{tag} OK\r\n"),
             "UID FETCH 1:* (UID RFC822.SIZE)" => {
-                format!("* 1 FETCH (UID 4 RFC822.SIZE 22 UID 4 RFC822.SIZE 22)\r\n{tag} OK\r\n")
+                format!(
+                    "* 1 FETCH (UID 4 RFC822.SIZE 22 UID 4 RFC822.SIZE 22)\r\n\
+                     * 1 FETCH (UID 4 RFC822.SIZE 22)\r\n{tag} OK\r\n"
+                )
             }
             _ => session(tag, command),
         });
@@ -1651,6 +1654,22 @@ mod tests {
         let mut tail = "* OK harmless progress\r\n".repeat(1024);
         tail.push_str("* OK [UIDVALIDITY 2] recreated\r\n");
         responses_behind_completion(tail, Some(ConnectionCause::Protocol));
+    }
+
+    #[test]
+    fn conflicting_uids_behind_completion_end_the_session_before_sending() {
+        responses_behind_completion(
+            "* 1 FETCH (UID 1 UID 2)\r\n".to_owned(),
+            Some(ConnectionCause::Protocol),
+        );
+    }
+
+    #[test]
+    fn conflicting_sizes_behind_completion_end_the_session_before_sending() {
+        responses_behind_completion(
+            "* 1 FETCH (RFC822.SIZE 5 RFC822.SIZE 6)\r\n".to_owned(),
+            Some(ConnectionCause::Protocol),
+        );
     }
 
     #[test]

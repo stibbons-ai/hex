@@ -29,7 +29,7 @@ CREATE TABLE intakes (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     -- The current attempt; a retry (#86) replaces it.
     run BLOB NOT NULL UNIQUE CHECK (length(run) = 16),
-    state TEXT NOT NULL CHECK (state IN ('pending', 'extracted', 'failed')),
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'extracted', 'failed')),
     cause TEXT CHECK (cause IN ('no-documents', 'unreadable-email'))
         CHECK ((state = 'failed') = (cause IS NOT NULL)),
     source TEXT NOT NULL,

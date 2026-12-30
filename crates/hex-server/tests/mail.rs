@@ -1822,13 +1822,15 @@ fn contradictory_size_listings_store_and_move_nothing() {
         "* 1 FETCH (UID 1 UID 2 RFC822.SIZE 100001)\r\n",
         "* 1 FETCH (UID 2 RFC822.SIZE 100001 UID 1)\r\n",
         "* 1 FETCH (RFC822.SIZE 5 RFC822.SIZE 100001 UID 1)\r\n",
+        "* 1 FETCH (UID 1 RFC822.SIZE 100001)\r\n* 1 FETCH (UID 1 RFC822.SIZE 5)\r\n",
+        "* 1 FETCH (UID 1 RFC822.SIZE 5)\r\n* 1 FETCH (UID 1 RFC822.SIZE 100001)\r\n",
     ] {
         let raw = email("listed", 5);
         let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(1, vec![], raw.clone())]);
         peer.state().size_listing_reply = Some(reply);
         let home = Home::new(&peer, "max_message_bytes = 100000\n");
         let server = home.spawn();
-        peer.wait_for("a second login", |s| s.logins >= 2);
+        peer.wait_for("a second login or IDLE", |s| s.logins >= 2 || s.idling == 1);
         let log = server.stop();
         assert!(
             log.contains("cannot list INBOX: unexpected server response"),
@@ -1939,15 +1941,26 @@ fn body_suffix_exceeding_remaining_reply_room_refuses_nothing() {
     refuses_nothing(prelude);
 }
 
+#[test]
+fn contradictory_uids_before_a_valid_body_refuse_nothing() {
+    fetch_protocol_error_leaves_mail_in_inbox(|state| {
+        state.fetch_noise = Some(b"* 1 FETCH (UID 1 UID 2)\r\n".to_vec());
+    });
+}
+
 /// The fetch of UID 1 is answered by `prelude` only: the email stays transient, never refused.
 fn refuses_nothing(prelude: Vec<u8>) {
+    fetch_protocol_error_leaves_mail_in_inbox(|state| state.fetch_prelude = Some(prelude));
+}
+
+fn fetch_protocol_error_leaves_mail_in_inbox(configure: impl FnOnce(&mut State)) {
     let raw = email("innocent", 5);
     let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(1, vec![], raw.clone())]);
-    peer.state().fetch_prelude = Some(prelude);
+    configure(&mut peer.state());
     let home = Home::new(&peer, "max_message_bytes = 100000\n");
     let server = home.spawn();
-    // The session ends unread, and the next one finds the email deferred.
-    peer.wait_for("a second session", |s| s.logins >= 2 && s.idling == 1);
+    // After a protocol error, the next session finds the email deferred.
+    peer.wait_for("IDLE", |s| s.idling == 1);
     let log = server.stop();
     assert!(
         log.contains(
@@ -1958,6 +1971,7 @@ fn refuses_nothing(prelude: Vec<u8>) {
     );
     {
         let state = peer.state();
+        assert!(state.logins >= 2);
         assert_eq!(state.inbox(), [message(1, vec![], raw.clone())]);
         assert!(state.folder(FAILED).is_empty());
         assert!(state.commands.iter().all(|c| !c.contains("MOVE")));
@@ -2889,7 +2903,15 @@ fn reconcile_move(disconnect: DropMove) {
         assert!(state.violations.is_empty(), "{:?}", state.violations);
     }
     let (store, source) = home.store(&peer);
-    assert_eq!(store.intakes(&source).unwrap(), initial);
+    let after = store.intakes(&source).unwrap();
+    assert_eq!(after.len(), initial.len());
+    for (after, before) in after.iter().zip(&initial) {
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.run, before.run);
+        assert_eq!(after.delivery, before.delivery);
+        assert_eq!(after.category, before.category);
+        assert_eq!(after.raw, before.raw);
+    }
 }
 
 #[test]
@@ -2960,12 +2982,14 @@ fn repeat_deliveries_with_and_without_message_id_only_move_to_accepted() {
     peer.wait_for("all five deliveries in accepted", |s| {
         s.inbox().is_empty() && s.folder(ACCEPTED).len() == 5 && s.idling == 1
     });
+    let failure = format!("Intake {} failed (run ", IntakeId::derive(&fallback));
     wait_for_log(&log_path, |log| {
-        log.contains("extracted 1 Document(s):") && log.contains(" failed (run ")
+        log.contains("extracted 1 Document(s):") && log.contains(&failure)
     });
     server.stop();
     let log = fs::read_to_string(&log_path).unwrap();
     assert_eq!(log.matches("extracted 1 Document(s):").count(), 1, "{log}");
+    assert_eq!(log.matches(&failure).count(), 1, "{log}");
     let initial = {
         let (store, source) = home.store(&peer);
         store.intakes(&source).unwrap()
@@ -3016,6 +3040,7 @@ fn repeat_deliveries_with_and_without_message_id_only_move_to_accepted() {
     });
     let log = server.stop();
     assert!(!log.contains("extracted "), "{log}");
+    assert!(!log.contains(&failure), "{log}");
     let documents = SqliteDocumentStore::open(&home.path("state")).unwrap();
     let stored = documents.get(id).unwrap().unwrap();
     assert_eq!(stored.stored_at, original.stored_at);

@@ -487,8 +487,8 @@ fn scanning_pending_intakes_advances_past_corruption_in_acceptance_order() {
     rusqlite::Connection::open(&path)
         .unwrap()
         .execute(
-            "INSERT INTO intakes (id, run, state, source, uid_validity, uid, category, raw, accepted_at)
-             VALUES (zeroblob(16), ?1, 'pending', ?2, 1, 1, 'ER', X'00', 1)",
+            "INSERT INTO intakes (id, run, source, uid_validity, uid, category, raw, accepted_at)
+             VALUES (zeroblob(16), ?1, ?2, 1, 1, 'ER', X'00', 1)",
             (RunId::generate().to_bytes(), source.as_str()),
         )
         .unwrap();
@@ -553,7 +553,7 @@ fn corrupt_run_and_state_are_reported_without_row_values() {
 
 #[test]
 fn other_intake_schema_versions_are_refused_unchanged() {
-    for version in [1, 2, 4] {
+    for version in [0, 1, 2, 4] {
         let dir = private_dir();
         let path = dir.path().join(FILE);
         let db = rusqlite::Connection::open(&path).unwrap();
@@ -567,18 +567,17 @@ fn other_intake_schema_versions_are_refused_unchanged() {
         let documents = dir.path().join("documents.sqlite");
         fs::write(&documents, b"existing documents").unwrap();
         let before = fs::read(&path).unwrap();
-        let error = SqliteIntakeStore::open(dir.path()).err().unwrap();
+        let error = SqliteIntakeStore::open(dir.path())
+            .err()
+            .unwrap_or_else(|| panic!("opened populated schema version {version}"));
         let mut expected =
             format!("stored schema version {version} is not supported (this build reads 3)");
-        if version < 3 {
+        if matches!(version, 1 | 2) {
             expected.push_str("; stop hex and remove intake.sqlite and documents.sqlite together");
         } else {
             assert!(matches!(
                 error,
-                LedgerError::UnsupportedSchema {
-                    found: 4,
-                    expected: 3
-                }
+                LedgerError::UnsupportedSchema { found, expected: 3 } if found == version
             ));
         }
         assert_eq!(error.to_string(), expected);

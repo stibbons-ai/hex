@@ -240,9 +240,9 @@ extension; without `MOVE` nothing is moved and the service keeps reporting why.
   `hex/accepted`, logged as `repeat delivery for Intake intake_…`. Reusing a usable Message-ID
   counts as a repeat even when the content differs. An email is never marked read and its flags
   are kept: it is fetched with
-  `BODY.PEEK[]` and moved with IMAP `MOVE`, never copied and deleted. A complete, nonempty
-  fetched body within the limit is kept byte for byte even if it is shorter or longer than
-  listed ([#87](https://github.com/stibbons-ai/hex/issues/87#issuecomment-8144158668)).
+  `BODY.PEEK[]` and moved with IMAP `MOVE`, never copied and deleted. On first acceptance,
+  a complete, nonempty fetched body within the limit is kept byte for byte even if it is
+  shorter or longer than listed ([#87](https://github.com/stibbons-ai/hex/issues/87#issuecomment-8144158668)).
 - **Failed**: a listing above `max_message_bytes` (25 MiB by default), but within IMAP's
   size range, is refused without fetching the body, even if the listing overstates its size.
   If a fetch announces that the requested body exceeds the limit, hex records the refusal
@@ -256,8 +256,8 @@ extension; without `MOVE` nothing is moved and the service keeps reporting why.
   bytes is logged as an invalid size and no fetch is attempted. A fetch announcing a body
   above IMAP's largest size, 2^63 - 1 bytes, ends the session as a protocol error, not a
   size refusal. Size entries the adapter cannot parse (for example missing, negative, or at
-  least 2^64) are skipped without a per-delivery log; conflicting UID or size items within
-  one FETCH response end the session.
+  least 2^64) are skipped without a per-delivery log. Conflicting UID or size items within
+  one FETCH response end the session, as do different sizes for the same UID in one listing.
   A logged delivery failure is eligible again on the first scan after a growing delay
   (1 minute, doubling up to an hour) or after a restart; other mail can still proceed. With IDLE
   and a quiet INBOX, scans come only every 5 minutes, so a retry may wait that long past its
@@ -278,10 +278,12 @@ extension; without `MOVE` nothing is moved and the service keeps reporting why.
   there is eligible for retry, after the same delay or a restart. An already recorded delivery
   is only moved, not fetched or accepted again. Accepted mail put back in INBOX under new
   delivery coordinates is fetched to identify it, then moved without another Intake.
-- This build reads only its own Intake store version. An `intake.sqlite` of version 1 or 2
-  is refused unchanged. Stop hex and remove `intake.sqlite` and `documents.sqlite` together.
-  This discards the stored mail and Documents. The emails themselves are still in
-  `hex/accepted`; move them back to INBOX to accept them again.
+- This build reads only its own Intake store version. Other versions and existing databases
+  hex did not create are refused unchanged. For version 1 or 2, stop hex and remove
+  `intake.sqlite` and `documents.sqlite` together. Removing them discards the stored mail and
+  Documents. Before removing them, check that the emails are still on the server in INBOX
+  or the configured accepted folder, or back up both files. To accept the emails again,
+  move those in the accepted folder back to INBOX.
 - INBOX size: each scan lists all of INBOX in one search and one size listing, each bounded
   (1 MiB per line, 16 MiB per reply). An INBOX of very many emails, roughly a hundred thousand,
   exceeds them: every scan then fails with `cannot list INBOX: unexpected server response` and
