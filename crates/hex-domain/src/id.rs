@@ -285,9 +285,9 @@ impl RunId {
 const INTAKE_NAMESPACE: Uuid = Uuid::from_u128(0x4e3aaf0e_6a7b_480a_8634_759702e2eb15);
 
 impl IntakeId {
-    /// UUIDv5 of `01 || id` when exactly one Message-ID is usable. Strip one optional
-    /// bracket pair, preserve case, and require visible ASCII other than `<>()` with
-    /// nonempty parts around the last `@`.
+    /// UUIDv5 of `01 || id` when exactly one Message-ID field exists and its value is
+    /// usable. Strip one optional bracket pair, preserve case, and require visible ASCII
+    /// other than `<>()` with nonempty parts around the last `@`.
     ///
     /// Headers end at the first empty line. LF (with an optional preceding CR) ends a
     /// line; SP/TAB at the start continues a field by dropping only the line end.

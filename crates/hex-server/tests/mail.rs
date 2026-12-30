@@ -1819,6 +1819,8 @@ fn an_email_gone_before_its_fetch_is_skipped_while_the_next_is_accepted() {
 #[test]
 fn contradictory_size_listings_store_and_move_nothing() {
     for reply in [
+        "* 1 FETCH (UID 1 RFC822.SIZE 100001 INTERNALDATE \"17-Jul-1996 02:44:25 -0700\" UID 2)\r\n\
+         * 1 FETCH (UID 1 RFC822.SIZE 5)\r\n",
         "* 1 FETCH (UID 1 UID 2 RFC822.SIZE 100001)\r\n",
         "* 1 FETCH (UID 2 RFC822.SIZE 100001 UID 1)\r\n",
         "* 1 FETCH (RFC822.SIZE 5 RFC822.SIZE 100001 UID 1)\r\n",
@@ -1943,9 +1945,15 @@ fn body_suffix_exceeding_remaining_reply_room_refuses_nothing() {
 
 #[test]
 fn contradictory_uids_before_a_valid_body_refuse_nothing() {
-    fetch_protocol_error_leaves_mail_in_inbox(|state| {
-        state.fetch_noise = Some(b"* 1 FETCH (UID 1 UID 2)\r\n".to_vec());
-    });
+    for reply in [
+        "* 1 FETCH (UID 1 UID 2)\r\n",
+        "* 1 FETCH (UID 1 INTERNALDATE \"17-Jul-1996 02:44:25 -0700\" UID 2)\r\n",
+        "* 1 FETCH (UID 1 X \"open UID 2)\r\n",
+    ] {
+        fetch_protocol_error_leaves_mail_in_inbox(|state| {
+            state.fetch_noise = Some(reply.as_bytes().to_vec());
+        });
+    }
 }
 
 /// The fetch of UID 1 is answered by `prelude` only: the email stays transient, never refused.

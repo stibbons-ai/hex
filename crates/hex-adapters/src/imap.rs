@@ -652,9 +652,7 @@ impl Conn<'_> {
                 .and_then(|s| s.strip_suffix(b")"))
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| self.protocol(during))?;
-            Fetch::parse(items, true)
-                .and_then(Result::ok)
-                .ok_or_else(|| self.protocol(during))?
+            Fetch::parse(items, true).ok_or_else(|| self.protocol(during))?
         };
         if !before.agrees_with(&after) {
             return Err(self.protocol(during));
@@ -772,10 +770,13 @@ impl ImapSession<'_> {
         } else if untagged_count(line, b"EXPUNGE").is_some() {
             self.exists = self.exists.saturating_sub(1);
         }
-        fetch_items(line, false)
-            .and_then(|items| Fetch::parse(items, false))
-            .transpose()
-            .map_err(|()| self.conn.protocol(during))
+        if let Some(fetch) = fetch_items(line, false).and_then(|items| Fetch::parse(items, false)) {
+            Ok(Some(fetch))
+        } else if is_fetch_response(line) {
+            Err(self.conn.protocol(during))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Keeps the untagged lines, or only the first requested body, until tagged completion.
@@ -815,7 +816,12 @@ impl ImapSession<'_> {
                 };
                 return Ok(reply);
             }
-            let metadata = self.notice(line, during)?;
+            // The literal's announcement and continuation were already checked together.
+            let metadata = if response.body.is_some() {
+                None
+            } else {
+                self.notice(line, during)?
+            };
             if let Some((uid, _)) = body {
                 if let Some(found) = response.body
                     && reply.body.is_none()
@@ -864,6 +870,22 @@ impl ImapSession<'_> {
     }
 }
 
+/// Recognize FETCH even with malformed separators or a missing item list.
+fn is_fetch_response(line: &[u8]) -> bool {
+    let mut words = line.split(|&b| matches!(b, b' ' | b'\t'));
+    if words.next() != Some(b"*") {
+        return false;
+    }
+    let mut words = words.filter(|word| !word.is_empty());
+    words
+        .next()
+        .is_some_and(|word| word.iter().all(u8::is_ascii_digit))
+        && words
+            .next()
+            .and_then(|word| word.split(|b: &u8| !b.is_ascii_alphanumeric()).next())
+            .is_some_and(|word| word.eq_ignore_ascii_case(b"FETCH"))
+}
+
 /// The `FETCH (…)` item list of `* <n> FETCH (…)`.
 fn fetch_items(line: &[u8], strict: bool) -> Option<&[u8]> {
     let rest = line.strip_prefix(b"* ")?;
@@ -871,7 +893,7 @@ fn fetch_items(line: &[u8], strict: bool) -> Option<&[u8]> {
     let sequence = &rest[..space];
     if strict {
         nz_number(sequence)?;
-    } else if !sequence.iter().all(u8::is_ascii_digit) {
+    } else if sequence.is_empty() || !sequence.iter().all(u8::is_ascii_digit) {
         return None;
     }
     keyword(&rest[space + 1..], b"FETCH")?.strip_prefix(b"(")
@@ -886,7 +908,7 @@ fn body_prefix(prefix: &[u8]) -> Option<Fetch> {
         .then_some(())?;
     match parts.next() {
         Some([]) => None,
-        Some(items) => Fetch::parse(items, true)?.ok(),
+        Some(items) => Fetch::parse(items, true),
         None => Some(Fetch::default()),
     }
 }
@@ -921,10 +943,9 @@ struct Fetch {
 }
 
 impl Fetch {
-    /// Literal framing requires strict RFC 3501 spacing and only known items; size-only
-    /// responses keep their lenient parsing, ignoring unneeded items. `Err` is a
-    /// contradiction, not an entry the caller may skip.
-    fn parse(mut items: &[u8], strict: bool) -> Option<Result<Self, ()>> {
+    /// Literal framing requires strict RFC 3501 spacing and only known items.
+    /// Without literals, read through unneeded values to check all the metadata.
+    fn parse(mut items: &[u8], strict: bool) -> Option<Self> {
         let mut uid = None;
         let mut size = None;
         loop {
@@ -934,39 +955,29 @@ impl Fetch {
                 }
             } else {
                 items = trim_spaces(items);
-                if items.starts_with(b")") {
+                if let Some(tail) = items.strip_prefix(b")") {
+                    if !trim_spaces(tail).is_empty() {
+                        return None;
+                    }
                     break;
                 }
             }
             let name = fetch_token(&mut items, strict)?;
-            items = if strict {
-                items.strip_prefix(b" ")?
-            } else {
-                trim_spaces(items)
-            };
-            let value = match items.first()? {
-                b'(' => {
-                    let mut depth = 0;
-                    let mut end = None;
-                    for (i, &b) in items.iter().enumerate() {
-                        match b {
-                            b'(' => depth += 1,
-                            b'"' => return None,
-                            b')' => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    end = Some(i + 1);
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    let (list, rest) = items.split_at(end?);
-                    items = rest;
-                    list
+            items = items.strip_prefix(b" ")?;
+            if !strict {
+                items = trim_spaces(items);
+            }
+            let start = items;
+            let value = match items {
+                [b'(', rest @ ..] => {
+                    items = after_fetch_list(rest, strict)?;
+                    &start[..start.len() - items.len()]
                 }
-                b'"' => return None,
+                [b'"', rest @ ..] if !strict => {
+                    items = after_fetch_quote(rest)?;
+                    &start[..start.len() - items.len()]
+                }
+                [b'"', ..] => return None,
                 _ => fetch_token(&mut items, strict)?,
             };
             let is_uid = name.eq_ignore_ascii_case(b"UID");
@@ -984,22 +995,25 @@ impl Fetch {
                         .and_then(|value| value.parse().ok())
                 };
                 if *slot.get_or_insert(number) != number {
-                    return Some(Err(()));
+                    return None;
                 }
             } else if strict && !(name.eq_ignore_ascii_case(b"FLAGS") && valid_flags(value)) {
                 return None;
             }
-            if strict && !items.is_empty() {
+            if strict && items.is_empty() {
+                break;
+            }
+            if strict || !items.starts_with(b")") {
                 items = items.strip_prefix(b" ")?;
                 if items.is_empty() {
                     return None;
                 }
             }
         }
-        Some(Ok(Self {
+        Some(Self {
             uid: uid.flatten(),
             size: size.flatten(),
-        }))
+        })
     }
 
     fn agrees_with(&self, other: &Self) -> bool {
@@ -1012,21 +1026,64 @@ fn trim_spaces(items: &[u8]) -> &[u8] {
     &items[items.iter().take_while(|&&b| b == b' ').count()..]
 }
 
+/// Scan from just after an opening quote; an escape consumes the next byte.
+fn after_fetch_quote(mut bytes: &[u8]) -> Option<&[u8]> {
+    while let Some((&byte, rest)) = bytes.split_first() {
+        bytes = match byte {
+            b'"' => return Some(rest),
+            b'\\' => rest.get(1..)?,
+            _ => rest,
+        };
+    }
+    None
+}
+
+/// Scan from just after the opening parenthesis. Brackets in values are ordinary bytes.
+fn after_fetch_list(mut bytes: &[u8], strict: bool) -> Option<&[u8]> {
+    let mut depth = 1;
+    while let Some((&byte, rest)) = bytes.split_first() {
+        bytes = match byte {
+            b'(' => {
+                depth += 1;
+                rest
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(rest);
+                }
+                rest
+            }
+            b'"' if strict => return None,
+            b'"' => after_fetch_quote(rest)?,
+            _ => rest,
+        };
+    }
+    None
+}
+
 fn fetch_token<'a>(items: &mut &'a [u8], strict: bool) -> Option<&'a [u8]> {
     let mut depth = 0usize;
-    let mut end = 0;
-    for &b in *items {
-        match b {
-            b'[' if !strict => depth += 1,
-            b']' if !strict => depth = depth.checked_sub(1)?,
+    let mut bytes = *items;
+    while let Some((&byte, rest)) = bytes.split_first() {
+        bytes = match byte {
+            b'[' if !strict => {
+                depth += 1;
+                rest
+            }
+            b']' if !strict => {
+                depth = depth.checked_sub(1)?;
+                rest
+            }
+            b'"' if depth != 0 => after_fetch_quote(rest)?,
+            b'"' | b'\t' if !strict && depth == 0 => return None,
             b' ' | b')' | b'(' if depth == 0 => break,
-            _ => {}
-        }
-        end += 1;
+            _ => rest,
+        };
     }
-    let (token, rest) = items.split_at(end);
-    *items = rest;
-    (!token.is_empty()).then_some(token)
+    let token = &items[..items.len() - bytes.len()];
+    *items = bytes;
+    (depth == 0 && !token.is_empty()).then_some(token)
 }
 
 fn decimal_u32(bytes: &[u8]) -> Option<u32> {
@@ -1171,11 +1228,8 @@ mod tests {
 
     #[test]
     fn size_fetch_items_are_read_by_name_without_literal_framing_rules() {
-        let line =
-            b"* 03 FETCH (FLAGS (\\Seen \\Flagged) X[TEXT] token  UID 017 RFC822.SIZE 42) ignored";
-        let fetch = Fetch::parse(fetch_items(line, false).unwrap(), false)
-            .unwrap()
-            .unwrap();
+        let line = b"* 03 FETCH (FLAGS (\\Seen $a[) X[TEXT] token  UID 017 RFC822.SIZE 42)  ";
+        let fetch = Fetch::parse(fetch_items(line, false).unwrap(), false).unwrap();
         assert_eq!(fetch.uid, Some(17));
         assert_eq!(fetch.size, Some(42));
         assert!(fetch_items(b"* OK [UIDVALIDITY 3] ok", false).is_none());
@@ -1191,10 +1245,7 @@ mod tests {
             ] {
                 let terminated = [items, b")"].concat();
                 let input = if strict { items } else { &terminated };
-                assert!(
-                    matches!(Fetch::parse(input, strict), Some(Err(()))),
-                    "{input:?}"
-                );
+                assert!(Fetch::parse(input, strict).is_none(), "{input:?}");
             }
         }
         for items in [
@@ -1202,10 +1253,26 @@ mod tests {
             b"UID x UID 7)",
             b"RFC822.SIZE x RFC822.SIZE 22)",
         ] {
-            assert!(
-                matches!(Fetch::parse(items, false), Some(Err(()))),
-                "{items:?}"
-            );
+            assert!(Fetch::parse(items, false).is_none(), "{items:?}");
+        }
+        assert_eq!(Fetch::parse(b"UID x)", false).unwrap().uid, None);
+    }
+
+    #[test]
+    fn quoted_fetch_values_do_not_hide_later_items() {
+        for value in [
+            r#"X "escaped \" quote""#,
+            r#"X "escaped backslash\\""#,
+            r#"X (("))"))"#,
+            r#"X ("(")"#,
+            r#"BODY[HEADER.FIELDS ("X]Y")] NIL"#,
+        ] {
+            let items = format!("UID 7 {value} RFC822.SIZE 22)");
+            let fetch = Fetch::parse(items.as_bytes(), false).unwrap_or_else(|| panic!("{items}"));
+            assert_eq!(fetch.uid, Some(7), "{items}");
+            assert_eq!(fetch.size, Some(22), "{items}");
+            let items = format!("UID 7 {value} UID 8)");
+            assert!(Fetch::parse(items.as_bytes(), false).is_none(), "{items}");
         }
     }
 
@@ -1234,30 +1301,36 @@ mod tests {
 
     #[test]
     fn conflicting_listing_metadata_is_a_protocol_error_even_on_refusal() {
-        let (port, _) = peer(|tag, command| match command {
-            "UID SEARCH ALL" => format!("* SEARCH 4\r\n{tag} OK\r\n"),
-            "UID FETCH 1:* (UID RFC822.SIZE)" => {
-                format!("* 1 FETCH (UID 4 RFC822.SIZE 22 RFC822.SIZE 23)\r\n{tag} NO\r\n")
-            }
-            _ => session(tag, command),
-        });
-        let dir = tempfile::tempdir().unwrap();
-        let settings = settings(port, dir.path());
-        let stop = Stop::new();
-        let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
-        let mut session = mailbox.open().unwrap();
-        assert!(matches!(
-            session.list(),
-            Err(MailError::Connection {
-                during: "list INBOX",
-                cause: ConnectionCause::Protocol,
-            })
-        ));
+        for listing in [
+            "* 1 FETCH (UID 4 RFC822.SIZE 22 RFC822.SIZE 23)\r\n",
+            "* 1 FETCH (UID 4 RFC822.SIZE 22)\r\n* 1 FETCH (UID 4 RFC822.SIZE 23)\r\n",
+        ] {
+            let (port, _) = peer(move |tag, command| match command {
+                "UID SEARCH ALL" => format!("* SEARCH 4\r\n{tag} OK\r\n"),
+                "UID FETCH 1:* (UID RFC822.SIZE)" => format!("{listing}{tag} NO\r\n"),
+                _ => session(tag, command),
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let settings = settings(port, dir.path());
+            let stop = Stop::new();
+            let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+            let mut session = mailbox.open().unwrap();
+            assert!(
+                matches!(
+                    session.list(),
+                    Err(MailError::Connection {
+                        during: "list INBOX",
+                        cause: ConnectionCause::Protocol,
+                    })
+                ),
+                "{listing:?}"
+            );
+        }
     }
 
     #[test]
     fn fetch_metadata_across_segments_must_agree() {
-        let parse = |items| Fetch::parse(items, true).unwrap().unwrap();
+        let parse = |items| Fetch::parse(items, true).unwrap();
         let before = parse(b"UID 7 RFC822.SIZE 22");
         assert!(before.agrees_with(&parse(b"UID 7 RFC822.SIZE 22")));
         assert!(before.agrees_with(&parse(b"FLAGS ()")));
@@ -1665,6 +1738,23 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_fetches_behind_completion_end_the_session_before_sending() {
+        for line in [
+            "* 1 FETCH (UID 1) ignored",
+            "* 1 FeTcH(UID 1)",
+            "*  1 FETCH (UID 1)",
+            "* 1\tFETCH (UID 1)",
+            "* 1 FETCH (UID 1 X \"open UID 2)",
+            "* 1 FETCH (UID 1 X (open UID 2",
+            "* 1 FETCH (UID 1 X[open UID 2)",
+            "* 1 FETCH (UID 1 X] NIL)",
+            "* 1 FETCH (UID 1 X bogus\tUID\t2)",
+        ] {
+            responses_behind_completion(format!("{line}\r\n"), Some(ConnectionCause::Protocol));
+        }
+    }
+
+    #[test]
     fn conflicting_sizes_behind_completion_end_the_session_before_sending() {
         responses_behind_completion(
             "* 1 FETCH (RFC822.SIZE 5 RFC822.SIZE 6)\r\n".to_owned(),
@@ -1676,7 +1766,13 @@ mod tests {
     fn harmless_responses_behind_completion_keep_the_session_and_announce_mail() {
         let mut tail = "* OK harmless progress\r\n".repeat(1024);
         // EXISTS only grows the known count if EXPUNGE was handled; the stray tag is not h6's reply.
-        tail.push_str("* 1 EXPUNGE\r\n* 1 EXISTS\r\n+ stray\r\nh6 NO stray\r\n");
+        tail.push_str(
+            "* 1 EXPUNGE\r\n* 1 EXISTS\r\n+ stray\r\nh6 NO stray\r\n\
+             * 99 FETCH (UID 999 X NIL FLAGS ($a[) BODY[] \"\" MODSEQ (12) EXT ((\"((]\")))\r\n\
+             * 1 FETCH (UID 1 INTERNALDATE \"17-Jul-1996 02:44:25 -0700\")\r\n\
+             * 1 FETCH (UID x)\r\n\
+             * 1 FETCHX (UID 1 UID 2)\r\n",
+        );
         responses_behind_completion(tail, None);
     }
 
@@ -2081,6 +2177,55 @@ mod tests {
                 .iter()
                 .any(|line| line.ends_with(" IDLE"))
         );
+    }
+
+    #[test]
+    fn an_unreadable_fetch_during_idle_ends_the_session() {
+        let (port, _) = peer(|tag, command| match command {
+            "IDLE" => format!("+ idling\r\n* 1 FETCH (UID 1 X \"open UID 2)\r\n{tag} OK\r\n"),
+            _ => session(tag, command),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(port, dir.path());
+        let stop = Stop::new();
+        let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+        let mut session = mailbox.open().unwrap();
+        assert!(matches!(
+            session.wait(),
+            Err(MailError::Connection {
+                during: "wait for new mail",
+                cause: ConnectionCause::Protocol,
+            })
+        ));
+        assert!(matches!(
+            session.list(),
+            Err(MailError::Connection {
+                cause: ConnectionCause::Closed,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_quoted_empty_body_is_refused_without_ending_the_session() {
+        let (port, _) = peer(|tag, command| match command {
+            "UID FETCH 4 (UID BODY.PEEK[])" => {
+                format!("* 1 FETCH (UID 4 BODY[] \"\")\r\n{tag} OK\r\n")
+            }
+            _ => session(tag, command),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(port, dir.path());
+        let stop = Stop::new();
+        let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+        let mut session = mailbox.open().unwrap();
+        assert!(matches!(
+            session.fetch(body_delivery(), 1024),
+            Err(MailError::Refused {
+                during: "fetch the email"
+            })
+        ));
+        assert!(session.list().unwrap().is_empty());
     }
 
     #[test]

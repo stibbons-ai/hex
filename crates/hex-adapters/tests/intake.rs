@@ -517,15 +517,15 @@ fn scanning_pending_intakes_advances_past_corruption_in_acceptance_order() {
 #[test]
 fn corrupt_run_and_state_are_reported_without_row_values() {
     let source = MailSource::new("hex", "imap.example.com", 993);
-    for (corruption, field, pending) in [
-        ("run = zeroblob(16)", "run id", true),
-        ("state = 'failed'", "Intake failure cause", false),
+    for (corruption, field) in [
+        ("run = zeroblob(16)", "run id"),
+        ("category = 'private value'", "category"),
+        ("state = 'failed'", "Intake failure cause"),
         (
             "state = 'failed', cause = 'private value'",
             "Intake failure cause",
-            false,
         ),
-        ("cause = 'no-documents'", "Intake state", false),
+        ("cause = 'no-documents'", "Intake state"),
     ] {
         let dir = private_dir();
         let mail = accepted(delivery(1, 1), b"private mail");
@@ -545,23 +545,60 @@ fn corrupt_run_and_state_are_reported_without_row_values() {
             assert_eq!(error.to_string(), format!("stored {field} is invalid"));
         };
         assert_corrupt(store.intakes(&source).unwrap_err());
-        if pending {
+        if field == "run id" {
             assert_corrupt(store.load_pending(mail.intake).unwrap_err());
+        }
+        if matches!(field, "run id" | "category") {
+            let repeat = accepted(delivery(2, 2), b"private mail");
+            assert_corrupt(store.accept(&source, &repeat, b"private mail").unwrap_err());
+            drop(store);
+            let db = rusqlite::Connection::open(dir.path().join(FILE)).unwrap();
+            let repeats: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM repeat_deliveries WHERE source = ?1 AND uid_validity = ?2 AND uid = ?3",
+                    (source.as_str(), repeat.delivery.validity.get(), repeat.delivery.uid.get()),
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(repeats, 0);
         }
     }
 }
 
 #[test]
+fn a_zero_byte_file_can_be_initialized() {
+    let dir = private_dir();
+    fs::File::create(dir.path().join(FILE)).unwrap();
+    let source = MailSource::new("hex", "imap.example.com", 993);
+    let raw = b"mail";
+    let mail = accepted(delivery(1, 1), raw);
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    assert_eq!(
+        store.accept(&source, &mail, raw).unwrap(),
+        Recorded::Accepted {
+            intake: mail.intake,
+            run: mail.run,
+            category: Category::Er,
+            repeat: false,
+        }
+    );
+}
+
+#[test]
 fn other_intake_schema_versions_are_refused_unchanged() {
-    for version in [0, 1, 2, 4] {
+    for (version, header_only) in [(0, true), (0, false), (1, false), (2, false), (4, false)] {
         let dir = private_dir();
         let path = dir.path().join(FILE);
         let db = rusqlite::Connection::open(&path).unwrap();
-        db.execute_batch(
-            "CREATE TABLE preserved (value TEXT); INSERT INTO preserved VALUES ('kept')",
-        )
-        .unwrap();
-        db.pragma_update(None, "user_version", version).unwrap();
+        if header_only {
+            db.pragma_update(None, "application_id", 1234).unwrap();
+        } else {
+            db.execute_batch(
+                "CREATE TABLE preserved (value TEXT); INSERT INTO preserved VALUES ('kept')",
+            )
+            .unwrap();
+            db.pragma_update(None, "user_version", version).unwrap();
+        }
         drop(db);
 
         let documents = dir.path().join("documents.sqlite");
