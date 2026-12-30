@@ -316,6 +316,8 @@ expired bytes. Existing accepted mail is left pending when the Intake store is u
   `document_retention_days` to an integer from 1 to 3650. Cleanup runs at startup and daily (UTC)
   while the service runs with `[mailbox]`, even for pending or failed work. Lowering retention
   removes older bytes irreversibly at the next cleanup; metadata and deduplication history stay.
+  Corrupt records with invalid SQLite storage types or negative storage times can keep their bytes
+  past the retention period.
   Expired input must be supplied again; hex does not refetch it. Raw accepted mail in
   `intake.sqlite` (including attachments), the Outbox and the Archive are not covered.
 - A v1 Document store is upgraded in place. It reuses cleared space rather than shrinking;
