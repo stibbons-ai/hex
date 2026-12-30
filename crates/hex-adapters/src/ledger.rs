@@ -95,7 +95,7 @@ pub(crate) fn open_exclusive(
     version: i64,
     upgrade_v1: Option<SchemaUpgrade>,
 ) -> Result<Connection, LedgerError> {
-    let mut connection = Connection::open(path).map_err(storage("open the state file"))?;
+    let connection = Connection::open(path).map_err(storage("open the state file"))?;
     // Refusing a file with an uncheckpointed WAL must not checkpoint it on close.
     // Even after a clean close, a WAL can contain committed data needed for backups.
     connection
@@ -113,20 +113,24 @@ pub(crate) fn open_exclusive(
             )
         })
         .map_err(storage("configure the state file"))?;
-    // Auto-vacuum must be enabled before creating any tables.
-    if connection
+    // Auto-vacuum must be enabled before creating any tables. SQLite sets its
+    // connection flags when preparing the pragma; stepping it can write the header.
+    let empty = connection
         .pragma_query_one::<i64>(None, "page_count")
         .map_err(storage("read the state file size"))?
-        == 0
-    {
-        connection
-            .execute_batch("PRAGMA auto_vacuum = INCREMENTAL")
-            .map_err(storage("configure the state file"))?;
-    }
+        == 0;
+    let mut auto_vacuum = empty
+        .then(|| connection.prepare("PRAGMA auto_vacuum = INCREMENTAL"))
+        .transpose()
+        .map_err(storage("configure the state file"))?;
     // A write transaction takes the exclusive lock, which then stays held.
-    let tx = connection
-        .transaction_with_behavior(TransactionBehavior::Exclusive)
-        .map_err(storage("lock the state file"))?;
+    let tx = Transaction::new_unchecked(&connection, TransactionBehavior::Exclusive).map_err(
+        storage(if empty {
+            "configure the state file"
+        } else {
+            "lock the state file"
+        }),
+    )?;
     let found: i64 = tx
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(storage("read the schema version"))?;
@@ -145,9 +149,15 @@ pub(crate) fn open_exclusive(
                 expected: version,
             });
         }
+        if let Some(pragma) = &mut auto_vacuum {
+            pragma
+                .execute([])
+                .map_err(storage("configure the state file"))?;
+        }
         tx.execute_batch(schema)
             .map_err(storage("create the schema"))?;
     }
+    drop(auto_vacuum);
     if let Some(upgrade) = upgrade_v1.filter(|_| matches!(found, 0 | 1)) {
         upgrade(&tx)?;
     } else if found != 0 && found != version {
