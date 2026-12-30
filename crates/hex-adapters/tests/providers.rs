@@ -14,7 +14,7 @@ use hex_adapters::secret::Secret;
 use hex_adapters::slack::{ADAPTER, SlackWeb};
 use hex_application::{
     ChannelError, ChatChannel, ChatMessage, Continuation, LanguageModel, ModelError, ModelTurn,
-    RecordedCall, ToolCall, ToolCalls, ToolDescription, ToolOutcome, Turn,
+    ProviderCallId, RecordedCall, ToolCall, ToolCalls, ToolDescription, ToolOutcome, Turn,
 };
 use hex_domain::{ChatId, Conversation, MessageText, MessageTs};
 use serde_json::{Value, json};
@@ -249,6 +249,13 @@ fn rejects_inconsistent_tool_stops_bad_ids_and_non_object_arguments() {
         ("end_turn", json!([valid.clone()])),
         ("max_tokens", json!([valid.clone()])),
         ("tool_use", json!([block("", json!({}))])),
+        ("tool_use", json!([block("\0a", json!({}))])),
+        ("tool_use", json!([block("a\0b", json!({}))])),
+        ("tool_use", json!([block("a\nb", json!({}))])),
+        (
+            "tool_use",
+            json!([{"type":"text","text":"x".repeat(hex_domain::MAX_TEXT + 1)}, valid.clone()]),
+        ),
         ("tool_use", json!([valid.clone(), valid])),
         ("tool_use", json!([block("a", json!([LEAK]))])),
         ("end_turn", json!([{"type":"text"}])),
@@ -279,6 +286,14 @@ fn rejects_inconsistent_tool_stops_bad_ids_and_non_object_arguments() {
 }
 
 #[test]
+fn stop_sequence_returns_an_answer() {
+    assert!(matches!(
+        ask(200, turn("stop_sequence", "answer")),
+        Ok(Turn::Answer { text, .. }) if text.as_str() == "answer"
+    ));
+}
+
+#[test]
 fn invalid_local_tool_history_and_schema_never_reach_the_provider() {
     let (listener, api) = untouched();
     let model = model(Url::http(&api).unwrap(), "m");
@@ -288,6 +303,8 @@ fn invalid_local_tool_history_and_schema_never_reach_the_provider() {
         (None, "{}", None, "{}"),
         (None, "[]", Some("ok"), "{}"),
         (None, "{}", Some("ok"), "[]"),
+        (None, "{broken", Some("ok"), "{}"),
+        (None, "{}", Some("ok"), "{broken"),
     ] {
         let history = [
             question(),
@@ -295,7 +312,7 @@ fn invalid_local_tool_history_and_schema_never_reach_the_provider() {
                 text: None,
                 calls: ToolCalls::new(vec![RecordedCall {
                     call: ToolCall {
-                        provider_id: "a".into(),
+                        provider_id: ProviderCallId::parse("a").unwrap(),
                         name: "lookup".into(),
                         arguments: arguments.into(),
                     },

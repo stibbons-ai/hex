@@ -3,11 +3,13 @@
 //!
 //! Only a plain, unedited `message` from the allowed human in the configured workspace and
 //! Main channel is admitted. Accept it before acknowledging; a redelivery is deduplicated by
-//! the store. A failed acceptance gets one best-effort apology after acknowledgement.
+//! the store. After acknowledgement, one worker attempts apologies for failed acceptances.
+//! Overflow and work left after the shutdown drain budget are dropped and logged. Only if the
+//! worker cannot start does the receiver post directly.
 
 use std::fmt;
 use std::io;
-use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,6 +27,8 @@ use crate::signal::ShutdownSignal;
 
 /// Deadline for a Web API call that posts or opens a connection.
 pub const API_DEADLINE: Duration = Duration::from_secs(10);
+/// Number of acceptance apologies that can wait behind a post.
+const APOLOGY_CAPACITY: usize = 1024;
 /// Deadline for the best-effort typing indication; a stall delays an answer at most this long.
 pub const TYPING_DEADLINE: Duration = Duration::from_secs(3);
 /// Deadline for connecting, name resolution, TLS and the WebSocket handshake together, and for
@@ -368,14 +372,18 @@ impl SocketMode<'_> {
     /// [`Self::run`] with liveness thresholds `silence`, so tests need not wait a minute.
     fn run_with(&self, accept: &dyn Fn(&ChatRequest) -> Result<(), LedgerError>, silence: Silence) {
         thread::scope(|scope| {
-            let (send, receive) = sync_channel(4);
-            if let Err(error) = thread::Builder::new().spawn_scoped(scope, move || {
-                for conversation in receive {
-                    self.apologize(&conversation);
-                }
-            }) {
-                diagnose!("hex-server: slack: cannot start acceptance apology worker: {error}");
-            }
+            let send = start_apology_worker(|receive| {
+                thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        post_apologies(
+                            receive,
+                            || self.shutdown.wait(Duration::ZERO),
+                            API_DEADLINE,
+                            |conversation| self.apologize(conversation),
+                        );
+                    })
+                    .map(drop)
+            });
             let hand_off = |conversation| {
                 hand_off_apology(&send, conversation, |conversation| {
                     self.apologize(conversation)
@@ -534,7 +542,7 @@ impl SocketMode<'_> {
         Ok(socket)
     }
 
-    /// Attempt acceptance before ACK; schedule a failed acceptance's apology only after ACK.
+    /// Attempt acceptance before ACK; hand off any apology after ACK, without waiting for space.
     fn envelope(
         settings: &SlackSettings,
         socket: &mut WebSocket<impl io::Read + io::Write>,
@@ -592,15 +600,48 @@ impl SocketMode<'_> {
     }
 }
 
+fn start_apology_worker(
+    start: impl FnOnce(Receiver<Conversation>) -> io::Result<()>,
+) -> SyncSender<Conversation> {
+    let (send, receive) = sync_channel(APOLOGY_CAPACITY);
+    if let Err(error) = start(receive) {
+        diagnose!("hex-server: slack: cannot start acceptance apology worker: {error}");
+    }
+    send
+}
+
+fn post_apologies(
+    receive: Receiver<Conversation>,
+    shutdown: impl Fn() -> bool,
+    budget: Duration,
+    post: impl Fn(&Conversation),
+) {
+    let mut deadline = None;
+    for conversation in &receive {
+        if deadline.is_some() || shutdown() {
+            let now = Instant::now();
+            if now >= *deadline.get_or_insert(now + budget) {
+                // The receiver drops its sender on shutdown; count any last handoffs too.
+                let dropped = 1 + receive.into_iter().count();
+                diagnose!("hex-server: slack: dropped {dropped} acceptance apologies on shutdown");
+                return;
+            }
+        }
+        post(&conversation);
+    }
+}
+
 fn hand_off_apology(
     send: &SyncSender<Conversation>,
     conversation: Conversation,
     apologize: impl FnOnce(&Conversation),
 ) {
-    if let Err(TrySendError::Full(conversation) | TrySendError::Disconnected(conversation)) =
-        send.try_send(conversation)
-    {
-        apologize(&conversation);
+    match send.try_send(conversation) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) => {
+            diagnose!("hex-server: slack: acceptance apology queue full; dropped apology")
+        }
+        Err(TrySendError::Disconnected(conversation)) => apologize(&conversation),
     }
 }
 
@@ -679,6 +720,47 @@ mod tests {
         event
     }
 
+    fn apology_target(root: &str) -> Conversation {
+        Conversation {
+            adapter: ADAPTER,
+            workspace: settings().team,
+            channel: settings().main_channel,
+            root: MessageTs::parse(root).unwrap(),
+        }
+    }
+
+    #[test]
+    fn full_apology_queue_drops_without_posting_directly() {
+        let (send, receive) = sync_channel(1);
+        let first = apology_target("1.1");
+        send.send(first.clone()).unwrap();
+        hand_off_apology(&send, apology_target("2.1"), |_| {
+            panic!("posted on receiver")
+        });
+        assert_eq!(receive.try_recv().unwrap(), first);
+        assert!(receive.try_recv().is_err());
+    }
+
+    #[test]
+    fn apology_worker_drops_remaining_work_after_shutdown_budget() {
+        let (send, receive) = sync_channel(3);
+        for root in ["1.1", "2.1", "3.1"] {
+            send.send(apology_target(root)).unwrap();
+        }
+        drop(send);
+        let stopped = std::cell::Cell::new(false);
+        post_apologies(
+            receive,
+            || stopped.get(),
+            Duration::ZERO,
+            |conversation| {
+                assert_eq!(conversation.root.as_str(), "1.1");
+                assert!(!stopped.replace(true));
+            },
+        );
+        assert!(stopped.get());
+    }
+
     #[test]
     fn acknowledgement_follows_acceptance_and_precedes_the_failure_apology() {
         use std::cell::RefCell;
@@ -703,8 +785,7 @@ mod tests {
         }
 
         let events = RefCell::new(Vec::new());
-        let (send, receive) = sync_channel(4);
-        drop(receive);
+        let send = start_apology_worker(|_| Err(io::ErrorKind::WouldBlock.into()));
         let envelope = serde_json::json!({
             "envelope_id":"e1", "type":"events_api", "payload":payload(dm(serde_json::json!({}))),
         })

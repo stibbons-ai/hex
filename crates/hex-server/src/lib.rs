@@ -565,6 +565,33 @@ mod tests {
     }
 
     #[test]
+    fn only_chat_panic_payloads_are_suppressed() {
+        const CHILD: &str = "HEX_TEST_CHAT_PANIC_HOOK";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(!run_chat(|| panic!("private chat panic payload")));
+            assert!(
+                std::thread::spawn(|| panic!("ordinary panic payload"))
+                    .join()
+                    .is_err()
+            );
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::only_chat_panic_payloads_are_suppressed",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stderr}");
+        assert!(!stderr.contains("private chat panic payload"));
+        assert!(stderr.contains("ordinary panic payload"), "{stderr}");
+    }
+
+    #[test]
     fn one_worker_retries_a_failed_listing_without_notification() {
         let claims = ChatClaims::default();
         let shutdown = ShutdownSignal::install().unwrap();

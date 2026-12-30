@@ -12,10 +12,24 @@ pub struct Continuation {
     pub data: String,
 }
 
+/// An opaque, nonempty provider ID without control characters.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProviderCallId(String);
+
+impl ProviderCallId {
+    pub fn parse(text: &str) -> Option<Self> {
+        (!text.is_empty() && !text.chars().any(char::is_control)).then(|| Self(text.into()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// An ordered request in a model turn. Arguments are a JSON object in text form.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ToolCall {
-    pub provider_id: String,
+    pub provider_id: ProviderCallId,
     pub name: String,
     pub arguments: String,
 }

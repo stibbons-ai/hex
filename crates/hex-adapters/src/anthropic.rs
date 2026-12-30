@@ -1,12 +1,13 @@
 //! The language model over Anthropic's Messages API: one unary, non-streamed request per
-//! Conversation turn, with the configured model and output limit and no fallback.
+//! model attempt, with the configured model and output limit and no fallback. A message
+//! can take multiple attempts and tool rounds.
 
 use std::collections::HashSet;
 use std::time::Duration;
 
 use hex_application::{
-    ChatMessage, Continuation, LanguageModel, ModelError, ModelTurn, RecordedTurn, ToolCall,
-    ToolCalls, ToolDescription, ToolOutcome, Turn,
+    ChatMessage, Continuation, LanguageModel, ModelError, ModelTurn, ProviderCallId, RecordedTurn,
+    ToolCall, ToolCalls, ToolDescription, ToolOutcome, Turn,
 };
 use hex_domain::MessageText;
 use serde::{Deserialize, Serialize};
@@ -176,7 +177,7 @@ impl Anthropic {
                                     None => return Err(ModelError::InvalidResponse),
                                 };
                                 Ok(RequestBlock::ToolResult {
-                                    tool_use_id: &record.call.provider_id,
+                                    tool_use_id: record.call.provider_id.as_str(),
                                     content,
                                     is_error,
                                 })
@@ -221,7 +222,7 @@ impl Anthropic {
                 for record in calls.as_slice() {
                     let call = &record.call;
                     blocks.push(RequestBlock::ToolUse {
-                        id: &call.provider_id,
+                        id: call.provider_id.as_str(),
                         name: &call.name,
                         input: object(&call.arguments)?,
                     });
@@ -246,11 +247,9 @@ impl Anthropic {
                     answer.push_str(block.text.as_deref().ok_or(ModelError::InvalidResponse)?)
                 }
                 "tool_use" => {
-                    let id = block
-                        .id
-                        .as_deref()
-                        .filter(|id| !id.is_empty())
-                        .ok_or(ModelError::InvalidResponse)?;
+                    let id = block.id.as_deref().ok_or(ModelError::InvalidResponse)?;
+                    let provider_id =
+                        ProviderCallId::parse(id).ok_or(ModelError::InvalidResponse)?;
                     if stop != Some("tool_use") || !ids.insert(id) {
                         return Err(ModelError::InvalidResponse);
                     }
@@ -264,7 +263,7 @@ impl Anthropic {
                         .filter(|input| input.get().starts_with('{'))
                         .ok_or(ModelError::InvalidResponse)?;
                     calls.push(ToolCall {
-                        provider_id: id.into(),
+                        provider_id,
                         name: name.clone(),
                         arguments: input.get().into(),
                     });

@@ -394,12 +394,16 @@ impl Home {
     }
 
     pub fn spawn_with(&self, mut command: Command, env: &[(&str, &str)]) -> Service {
+        let log = self.log();
+        if log.exists() {
+            assert_clean(&fs::read_to_string(&log).unwrap());
+        }
         command
             .env_remove("HEX_SLACK_APP_TOKEN")
             .env_remove("HEX_SLACK_BOT_TOKEN")
             .env_remove("HEX_ANTHROPIC_API_KEY")
             .stdout(Stdio::null())
-            .stderr(File::create(self.log()).unwrap());
+            .stderr(File::create(log).unwrap());
         for (name, value) in env {
             command.env(name, value);
         }

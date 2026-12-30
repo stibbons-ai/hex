@@ -8,8 +8,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use hex_application::{
     ChatMessage, ChatProgress, ChatRequest, ChatState, ClaimedMessage, Continuation,
-    ConversationStore, LedgerError, ModelTurn, PendingCall, RecordedCall, RecordedTurn,
-    StorageCause, ToolCall, ToolCalls, ToolOutcome, Turn, UNRECORDED_OUTCOME,
+    ConversationStore, LedgerError, ModelTurn, PendingCall, ProviderCallId, RecordedCall,
+    RecordedTurn, StorageCause, ToolCall, ToolCalls, ToolOutcome, Turn, UNRECORDED_OUTCOME,
 };
 use hex_domain::{
     ChatAdapter, ChatId, Conversation, ConversationId, MessageId, MessageText, MessageTs,
@@ -199,9 +199,10 @@ impl SqliteConversationStore {
         accepted_after_commit(&connection, message, committed)
     }
 
-    /// Finds the oldest claimable message in scope. Pending messages with an invalid
-    /// Conversation root or ID, or a missing Conversation row, are skipped and reported
-    /// once per process without modification. A missing row has no scope to check.
+    /// Finds the oldest claimable message in scope. A thread head with an invalid message
+    /// ID, an invalid Conversation root or ID, or a missing Conversation row is skipped
+    /// unchanged and reported once per process. Later messages in that thread stay blocked.
+    /// A missing Conversation row has no scope to check.
     /// The scheduler serializes this with changes to `busy`.
     pub fn claim(
         &self,
@@ -507,23 +508,46 @@ impl ConversationStore for SqliteConversationStore {
             .ok_or(LedgerError::Corrupt("open message"))?;
         let state = match (state.as_str(), failed) {
             ("working", false) => {
-                let turns = connection
+                let (turns, first, last): (u32, Option<i64>, Option<i64>) = connection
                     .query_row(
-                        "SELECT count(*) FROM turns WHERE message = ?1",
+                        "SELECT count(*), min(position), max(position) FROM turns WHERE message = ?1",
                         [message],
-                        |row| row.get(0),
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     )
                     .map_err(storage(during))?;
                 let mut statement = connection
                     .prepare(
-                        "SELECT position, provider_id, name, arguments, turn FROM calls
-                     WHERE message = ?1 AND outcome IS NULL ORDER BY turn, position LIMIT 1",
+                        "SELECT c.position, c.provider_id, c.name, c.arguments, c.turn,
+                                coalesce(t.kind = 'tools', 0)
+                         FROM calls c LEFT JOIN turns t ON t.message = c.message AND t.position = c.turn
+                         WHERE c.message = ?1 AND c.outcome IS NULL ORDER BY c.turn, c.position LIMIT 1",
                     )
                     .map_err(storage(during))?;
                 let mut rows = statement.query([message]).map_err(storage(during))?;
                 let pending = if let Some(row) = rows.next().map_err(storage(during))? {
+                    if !row.get::<_, bool>(5).map_err(storage(during))? {
+                        return Err(LedgerError::Corrupt("turn kind"));
+                    }
+                    let turn = row.get(4).map_err(storage(during))?;
+                    if Some(i64::from(turn)) != last
+                        || first != Some(0)
+                        || last != Some(i64::from(turns) - 1)
+                    {
+                        return Err(LedgerError::Corrupt("turn position"));
+                    }
+                    let contiguous: bool = connection
+                        .query_row(
+                            "SELECT min(position) = 0 AND max(position) = count(*) - 1
+                             FROM calls WHERE message = ?1 AND turn = ?2",
+                            (message, turn),
+                            |row| row.get(0),
+                        )
+                        .map_err(storage(during))?;
+                    if !contiguous {
+                        return Err(LedgerError::Corrupt("call position"));
+                    }
                     Some(PendingCall {
-                        turn: row.get(4).map_err(storage(during))?,
+                        turn,
                         position: row.get(0).map_err(storage(during))?,
                         call: tool_call(row, during)?,
                     })
@@ -677,7 +701,7 @@ impl ConversationStore for SqliteConversationStore {
                         message,
                         position,
                         index,
-                        &call.provider_id,
+                        call.provider_id.as_str(),
                         &call.name,
                         &call.arguments,
                     ))
@@ -873,7 +897,8 @@ fn calls(
 
 fn tool_call(row: &Row<'_>, during: &'static str) -> Result<ToolCall, LedgerError> {
     Ok(ToolCall {
-        provider_id: text(column(row, 1, during)?, "provider call id")?.into(),
+        provider_id: ProviderCallId::parse(text(column(row, 1, during)?, "provider call id")?)
+            .ok_or(LedgerError::Corrupt("provider call id"))?,
         name: text(column(row, 2, during)?, "tool name")?.into(),
         arguments: text(column(row, 3, during)?, "tool arguments")?.into(),
     })

@@ -377,10 +377,12 @@ fn four_interrupted_attempts_leave_no_fifth_model_request() {
     slack.dm(USER, "QUESTION-uncertain", ROOT, None);
     peer.wait_for(MODEL, 1);
     service.kill();
+    assert_private(&home);
     for count in 2..=4 {
         let service = home.spawn(&config, &TOKENS);
         peer.wait_for(MODEL, count);
         service.kill();
+        assert_private(&home);
     }
     assert!(peer.seen(POST).is_empty());
 

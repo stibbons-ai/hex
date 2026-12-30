@@ -14,8 +14,8 @@ use crate::LedgerError;
 mod boundaries;
 pub use boundaries::{
     ChatMessage, ChatProgress, ChatState, ClaimedMessage, Continuation, ConversationStore,
-    LanguageModel, ModelTurn, PendingCall, RecordedCall, RecordedTurn, Tool, ToolCall, ToolCalls,
-    ToolDescription, ToolOutcome, ToolUnavailable, Turn,
+    LanguageModel, ModelTurn, PendingCall, ProviderCallId, RecordedCall, RecordedTurn, Tool,
+    ToolCall, ToolCalls, ToolDescription, ToolOutcome, ToolUnavailable, Turn,
 };
 
 /// Replied when an answer could not be produced or stored. Never gives failure details.

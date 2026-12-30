@@ -69,7 +69,7 @@ fn tools(names: &[&str]) -> ModelTurn {
                 .enumerate()
                 .map(|(i, name)| ToolCall {
                     name: (*name).into(),
-                    provider_id: format!("p{i}"),
+                    provider_id: ProviderCallId::parse(&format!("p{i}")).unwrap(),
                     arguments: format!(r#"{{"index":{i}}}"#),
                 })
                 .collect(),
@@ -829,6 +829,32 @@ fn shutdown_after_an_answer_defers_posting_without_requesting_the_model_again() 
 #[test]
 fn shutdown_during_backoff_leaves_the_message_open() {
     let peer = Peer {
+        turns: RefCell::new(vec![Turn::Answer {
+            text: text("answer"),
+            continuation: None,
+        }]),
+        post_failures: Cell::new(1),
+        stop_at_wait: Some(1),
+        ..Peer::default()
+    };
+    peer.run([]);
+    assert_eq!(peer.waits(), [1]);
+    assert_eq!(*peer.post_attempts.borrow(), [1]);
+    assert_eq!(peer.attempts.get(), 1);
+    assert!(!peer.closed.get());
+
+    peer.run([]);
+    assert_eq!(*peer.post_attempts.borrow(), [1, 2]);
+    assert!(
+        peer.replies
+            .borrow()
+            .iter()
+            .all(|(_, text)| text.as_str() == "answer")
+    );
+    assert!(peer.closed.get());
+    assert!(peer.seen.borrow().is_empty());
+
+    let peer = Peer {
         stop_on_wait: true,
         ..Peer::default()
     };
@@ -854,7 +880,7 @@ fn tool_and_continuation_content_is_not_debugged() {
             }),
             calls: ToolCalls::new(vec![RecordedCall {
                 call: ToolCall {
-                    provider_id: sensitive.into(),
+                    provider_id: ProviderCallId::parse(sensitive).unwrap(),
                     name: sensitive.into(),
                     arguments: sensitive.into(),
                 },

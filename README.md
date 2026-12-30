@@ -176,12 +176,14 @@ of recorded questions are ignored. The loop can run tools, but none are enabled 
   Startup checks credential format, not whether the provider accepts the credentials.
   `allowed_users` must list exactly one user, and `main_channel` must be a direct message.
 - Only a plain message from that user, in the `main_channel` DM in the configured workspace,
-  can reach the model. Hex commits admitted questions before acknowledging them to Slack.
-  If acceptance fails, hex acknowledges and queues one best-effort apology in the original
-  thread. If the four-slot queue is full or its worker cannot start, the receiver posts
-  directly. Shutdown drains the queue, with each post bounded by its deadline. If both commit
-  and verification fail, Slack may receive the apology and later an answer if the question
-  did commit.
+  can reach the model. An acknowledgement waits for its own question's commit. If acceptance
+  fails, hex acknowledges and makes one best-effort apology attempt in the original thread.
+  A separate worker posts these apologies, with up to 1024 waiting. Overflow is dropped and
+  logged. At shutdown, the worker drops and logs apologies not started within 10 seconds of
+  first seeing shutdown between posts. If the worker cannot start, the receiver posts
+  directly, which can delay later acknowledgements by up to 10 seconds per apology. If both
+  commit and verification fail, Slack may receive the apology and later an answer if the
+  question did commit.
   Other users, channels, bots, edits and workspaces are neither stored nor sent to the model.
   Denials log the reason, not the content. The model gets `&`,
   `<` and `>` as typed (Slack's `&amp;`, `&lt;` and `&gt;` decoded); mentions and links stay in
@@ -210,10 +212,11 @@ of recorded questions are ignored. The loop can run tools, but none are enabled 
   bounded to 10 seconds; a silent connection is pinged after 30 seconds and replaced after 60,
   reconnecting with backoff up to 30 seconds.
 - Startup resumes accepted work for the configured workspace and channel without waiting for
-  redelivery. Other pending Conversations stay untouched. Hex skips a pending message whose
-  Conversation has an invalid root or ID, or whose Conversation row is missing, reports it
-  once per start, and leaves it unchanged. If the row is missing, new questions in that thread
-  get an apology and are refused until the row is repaired. Hex does not repeat recorded
+  redelivery. Other pending Conversations stay untouched. Hex skips a pending message if its
+  ID, or its Conversation's root or ID, is invalid, or the Conversation row is missing. Hex
+  reports the first blocked message of each such thread once per start and leaves it unchanged;
+  later messages in the thread wait behind it. If the row is missing, hex refuses new questions
+  in that thread and attempts one apology, which might not arrive. Hex does not repeat recorded
   model turns or tool outcomes. An unrecorded attempt may repeat, including a reply
   Slack received just before timeout or termination. If hex stops between every reservation
   and send, no reply reaches Slack. Messages that never reached hex and are not redelivered

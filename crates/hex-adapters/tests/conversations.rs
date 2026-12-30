@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use hex_adapters::conversations::SqliteConversationStore;
 use hex_application::{
     ChatMessage, ChatRequest, ChatState, ClaimedMessage, Continuation, ConversationStore,
-    LedgerError, ModelTurn, StorageCause, ToolCall, ToolCalls, ToolOutcome, Turn,
+    LedgerError, ModelTurn, ProviderCallId, StorageCause, ToolCall, ToolCalls, ToolOutcome, Turn,
     UNRECORDED_OUTCOME,
 };
 use hex_domain::{ChatAdapter, ChatId, Conversation, ConversationId, MessageText, MessageTs};
@@ -767,12 +767,12 @@ fn checkpoints_round_trip_and_terminal_failure_completes_only_pending_calls() {
     };
     let calls = [
         ToolCall {
-            provider_id: "one".into(),
+            provider_id: ProviderCallId::parse("one").unwrap(),
             name: "test".into(),
             arguments: r#"{"c":1}"#.into(),
         },
         ToolCall {
-            provider_id: "two".into(),
+            provider_id: ProviderCallId::parse("two").unwrap(),
             name: "test".into(),
             arguments: r#"{"c":2}"#.into(),
         },
@@ -880,11 +880,108 @@ fn checkpoints_round_trip_and_terminal_failure_completes_only_pending_calls() {
 }
 
 #[test]
+fn successful_fourth_attempt_resets_the_next_steps_budget_across_reopen() {
+    let dir = private_dir();
+    let question = request("1.1", "1.1", "first");
+    let id = question.id();
+    let open = || SqliteConversationStore::open(dir.path()).unwrap();
+    let reserve_all = |store: &SqliteConversationStore| {
+        for previous in 0..4 {
+            store.count_attempt(id, previous).unwrap();
+        }
+    };
+    let store = open();
+    store.accept(&question).unwrap();
+    reserve_all(&store);
+    let turn = Turn::Tools {
+        text: None,
+        calls: ToolCalls::new(
+            ["one", "two"]
+                .map(|provider_id| ToolCall {
+                    provider_id: ProviderCallId::parse(provider_id).unwrap(),
+                    name: "test".into(),
+                    arguments: "{}".into(),
+                })
+                .into(),
+        )
+        .unwrap(),
+        continuation: None,
+    };
+    store.record_turn(id, 0, &turn).unwrap();
+    drop(store);
+
+    for position in 0..2 {
+        let store = open();
+        let progress = store.load(id).unwrap();
+        assert_eq!(progress.attempts, 0, "before call {position}");
+        assert!(matches!(progress.state,
+            ChatState::Working { turns: 1, pending: Some(call) }
+                if (call.turn, call.position) == (0, position)));
+        if position == 0 {
+            reserve_all(&store);
+        }
+        store
+            .record_outcome(id, 0, position, &ToolOutcome::Succeeded("effect".into()))
+            .unwrap();
+    }
+
+    let store = open();
+    reserve_all(&store);
+    store.record_turn(id, 1, &answer("answer")).unwrap();
+    drop(store);
+    let store = open();
+    let progress = store.load(id).unwrap();
+    assert_eq!(progress.attempts, 0, "before posting");
+    assert_eq!(
+        progress.state,
+        ChatState::Replying(Some(MessageText::parse("answer").unwrap()))
+    );
+    store.count_attempt(id, 0).unwrap();
+    assert_eq!(store.load(id).unwrap().attempts, 1);
+}
+
+#[test]
 fn corrupt_claim_progress_and_history_are_refused_without_writes() {
     for (sql, operation, label) in [
         ("UPDATE conversations SET root = 'bad'", "claim", "conversation root"),
         ("UPDATE conversations SET root = '2.1'", "claim", "conversation id"),
         ("UPDATE messages SET state = 'replying'", "load", "answer turn"),
+        ("UPDATE messages SET state = 'replying';
+          INSERT INTO turns SELECT id, 0, 'tools', 'not an answer', NULL, NULL FROM messages",
+            "load", "answer turn"),
+        ("DELETE FROM messages", "history", "message history"),
+        ("PRAGMA ignore_check_constraints = ON; UPDATE messages SET state = 'unknown'",
+            "load", "message state"),
+        ("PRAGMA ignore_check_constraints = ON;
+          INSERT INTO turns SELECT id, 0, 'unknown', NULL, NULL, NULL FROM messages",
+            "history", "turn kind"),
+        ("PRAGMA ignore_check_constraints = ON;
+          INSERT INTO turns SELECT id, 0, 'tools', NULL, NULL, NULL FROM messages;
+          INSERT INTO calls SELECT id, 0, 0, 'p', 'tool', '{}', 'unknown', 'body' FROM messages",
+            "history", "tool outcome kind"),
+        ("INSERT INTO turns SELECT id, 0, 'tools', NULL, NULL, NULL FROM messages;
+          INSERT INTO calls SELECT id, 0, 0, char(1), 'tool', '{}', NULL, NULL FROM messages",
+            "both", "provider call id"),
+        ("INSERT INTO turns SELECT id, 0, 'tools', NULL, NULL, NULL FROM messages;
+          INSERT INTO calls SELECT id, 0, 1, 'p', 'tool', '{}', NULL, NULL FROM messages",
+            "load", "call position"),
+        ("INSERT INTO turns SELECT id, 0, 'tools', NULL, NULL, NULL FROM messages;
+          INSERT INTO calls SELECT id, 0, 0, 'p', 'tool', '{}', NULL, NULL FROM messages;
+          INSERT INTO calls SELECT id, 0, 2, 'q', 'tool', '{}', NULL, NULL FROM messages",
+            "load", "call position"),
+        ("INSERT INTO turns SELECT id, 0, 'answer', 'answer', NULL, NULL FROM messages;
+          INSERT INTO calls SELECT id, 0, 0, 'p', 'tool', '{}', NULL, NULL FROM messages",
+            "load", "turn kind"),
+        ("PRAGMA foreign_keys = OFF;
+          INSERT INTO calls SELECT id, 0, 0, 'p', 'tool', '{}', NULL, NULL FROM messages",
+            "load", "turn kind"),
+        ("INSERT INTO turns SELECT id, 0, 'tools', NULL, NULL, NULL FROM messages;
+          INSERT INTO turns SELECT id, 1, 'answer', 'answer', NULL, NULL FROM messages;
+          INSERT INTO calls SELECT id, 0, 0, 'p', 'tool', '{}', NULL, NULL FROM messages",
+            "load", "turn position"),
+        ("INSERT INTO turns SELECT id, 1, 'tools', NULL, NULL, NULL FROM messages;
+          INSERT INTO calls SELECT id, 1, 0, 'p', 'tool', '{}', NULL, NULL FROM messages",
+            "load", "turn position"),
         ("INSERT INTO turns SELECT id, 1, 'answer', 'gap', NULL, NULL FROM messages", "history", "turn position"),
         ("INSERT INTO turns SELECT id, 0, 'tools', NULL, NULL, NULL FROM messages", "history", "tool turn without calls"),
         ("INSERT INTO turns SELECT id, 0, 'answer', 'answer', 'format', CAST(X'80' AS TEXT) FROM messages",
@@ -909,11 +1006,16 @@ fn corrupt_claim_progress_and_history_are_refused_without_writes() {
             let result = store.claim(SLACK, &first.conversation.workspace, &first.conversation.channel, &[]);
             assert!(matches!(result, Ok(None)), "{sql}: {result:?}");
         } else {
-            let result = match operation {
-                "load" => store.load(first.id()).map(drop),
-                _ => store.history(first.id()).map(drop),
+            let refused = |result| {
+                assert!(matches!(result, Err(LedgerError::Corrupt(cause)) if cause == label),
+                    "{operation}: {sql}: {result:?}");
             };
-            assert!(matches!(result, Err(LedgerError::Corrupt(cause)) if cause == label), "{sql}: {result:?}");
+            if matches!(operation, "load" | "both") {
+                refused(store.load(first.id()).map(drop));
+            }
+            if matches!(operation, "history" | "both") {
+                refused(store.history(first.id()).map(drop));
+            }
         }
         drop(store);
         assert_eq!(fs::read(path).unwrap(), before);
@@ -935,7 +1037,7 @@ fn illegal_writes_leave_progress_unchanged_and_repeated_failure_keeps_attempts()
         text: None,
         calls: ToolCalls::new(vec![ToolCall {
             name: "test".into(),
-            provider_id: "p".into(),
+            provider_id: ProviderCallId::parse("p").unwrap(),
             arguments: "{}".into(),
         }])
         .unwrap(),
@@ -979,25 +1081,37 @@ fn checkpoint_replays_preserve_recorded_content_across_reopen() {
     let next = request("1.1", "1.2", "next");
     let id = first.id();
     let outcome = ToolOutcome::Succeeded("effect".into());
-    let turn = Turn::Tools {
-        text: Some(MessageText::parse("before tools").unwrap()),
-        continuation: Some(Continuation {
-            format: "test".into(),
-            data: "opaque".into(),
-        }),
-        calls: ToolCalls::new(vec![ToolCall {
-            name: "test".into(),
-            provider_id: "one".into(),
-            arguments: "{}".into(),
-        }])
-        .unwrap(),
+    let calls = ["one", "two"].map(|provider_id| ToolCall {
+        name: "test".into(),
+        provider_id: ProviderCallId::parse(provider_id).unwrap(),
+        arguments: "{}".into(),
+    });
+    let opaque = Continuation {
+        format: "test".into(),
+        data: "opaque".into(),
     };
+    let different_opaque = Continuation {
+        data: "different".into(),
+        ..opaque.clone()
+    };
+    let tool_turn = |text, continuation, calls: [ToolCall; 2]| Turn::Tools {
+        text: Some(MessageText::parse(text).unwrap()),
+        continuation: Some(continuation),
+        calls: ToolCalls::new(calls.into()).unwrap(),
+    };
+    let turn = tool_turn("before tools", opaque.clone(), calls.clone());
+    let answer_turn = |text, continuation| Turn::Answer {
+        text: MessageText::parse(text).unwrap(),
+        continuation: Some(continuation),
+    };
+    let final_turn = answer_turn("answer", opaque.clone());
     {
         let store = SqliteConversationStore::open(dir.path()).unwrap();
         store.accept(&first).unwrap();
         store.accept(&next).unwrap();
         store.record_turn(id, 0, &turn).unwrap();
         store.record_outcome(id, 0, 0, &outcome).unwrap();
+        store.record_outcome(id, 0, 1, &outcome).unwrap();
         store.count_attempt(id, 0).unwrap();
     }
     {
@@ -1018,12 +1132,48 @@ fn checkpoint_replays_preserve_recorded_content_across_reopen() {
             store.record_outcome(id, 0, 0, &ToolOutcome::Failed("effect".into())),
             Err(LedgerError::Corrupt(_))
         ));
-        store.record_turn(id, 1, &answer("answer")).unwrap();
+        store.record_turn(id, 1, &final_turn).unwrap();
+        let progress = store.load(id).unwrap();
+        let history = store.history(id).unwrap();
+        let [one, two] = calls.clone();
+        let changed_arguments = ToolCall {
+            arguments: r#"{"changed":true}"#.into(),
+            ..one.clone()
+        };
+        for (position, conflicting) in [
+            (0, tool_turn("different", opaque.clone(), calls.clone())),
+            (
+                0,
+                tool_turn("before tools", different_opaque.clone(), calls),
+            ),
+            (
+                0,
+                tool_turn(
+                    "before tools",
+                    opaque.clone(),
+                    [changed_arguments, two.clone()],
+                ),
+            ),
+            (0, tool_turn("before tools", opaque.clone(), [two, one])),
+            (1, answer_turn("different", opaque)),
+            (1, answer_turn("answer", different_opaque)),
+        ] {
+            assert!(matches!(
+                store.record_turn(id, position, &conflicting),
+                Err(LedgerError::Corrupt(_))
+            ));
+        }
+        assert!(matches!(
+            store.record_outcome(id, 0, 0, &ToolOutcome::Succeeded("different".into())),
+            Err(LedgerError::Corrupt(_))
+        ));
+        assert_eq!(store.load(id).unwrap(), progress);
+        assert!(store.history(id).unwrap() == history);
         store.close(id).unwrap();
     }
     let store = SqliteConversationStore::open(dir.path()).unwrap();
     store.close(id).unwrap();
-    store.record_turn(id, 1, &answer("answer")).unwrap();
+    store.record_turn(id, 1, &final_turn).unwrap();
     assert!(matches!(
         store.close(next.id()),
         Err(LedgerError::Corrupt(_))
