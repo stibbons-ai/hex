@@ -451,7 +451,14 @@ impl Session {
                     if let Some((replacement, notice)) = state.recreate_after_sizes.take() {
                         state.validity = RECREATED_VALIDITY;
                         *state.folders.get_mut("INBOX").unwrap() = vec![replacement];
-                        reply.push_str(&notice);
+                        if let Some(code) = notice.strip_prefix("TAGGED ") {
+                            let from = format!("{tag} OK done\r\n");
+                            assert!(reply.ends_with(&from));
+                            reply.truncate(reply.len() - from.len());
+                            reply.push_str(&format!("{tag} {code}\r\n"));
+                        } else {
+                            reply.push_str(&notice);
+                        }
                     }
                     reply
                 }
@@ -1969,6 +1976,46 @@ fn contradictory_uids_before_a_valid_body_refuse_nothing() {
     }
 }
 
+#[test]
+fn contradictory_bodies_store_nothing() {
+    fetch_protocol_error_leaves_mail_in_inbox(|state| {
+        state.fetch_noise = Some(b"* 9 FETCH (UID 1 BODY[] {5}\r\nother)\r\n".to_vec());
+    });
+}
+
+#[test]
+fn a_body_inside_a_nonsync_literal_is_not_stored() {
+    fetch_protocol_error_leaves_mail_in_inbox(|state| {
+        state.fetch_noise = Some(
+            b"* LIST () \"/\" {37+}\r\n* 1 FETCH (UID 1 BODY[] {5}\r\nother)\r\n\r\n".to_vec(),
+        );
+    });
+}
+
+#[test]
+fn a_body_inside_a_literal_of_a_malformed_line_is_not_stored() {
+    fetch_protocol_error_leaves_mail_in_inbox(|state| {
+        state.fetch_noise = Some(
+            b" * 9 FETCH (UID 9 BODY[] {37}\r\n* 1 FETCH (UID 1 BODY[] {5}\r\nother)\r\n)\r\n"
+                .to_vec(),
+        );
+    });
+}
+
+#[test]
+fn a_signed_size_refuses_nothing() {
+    let raw = email("listed", 5);
+    let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(1, vec![], raw.clone())]);
+    peer.state().size_listing_reply = Some("* 1 FETCH (UID 1 RFC822.SIZE +100001)\r\n");
+    let home = Home::new(&peer, "max_message_bytes = 100000\n");
+    let server = home.spawn();
+    peer.wait_for("IDLE", |s| s.idling == 1);
+    server.stop();
+    assert_eq!(peer.state().inbox(), [message(1, vec![], raw)]);
+    let (store, source) = home.store(&peer);
+    assert!(store.failures(&source).unwrap().is_empty());
+}
+
 /// The fetch of UID 1 is answered by `prelude` only: the email stays transient, never refused.
 fn refuses_nothing(prelude: Vec<u8>) {
     fetch_protocol_error_leaves_mail_in_inbox(|state| state.fetch_prelude = Some(prelude));
@@ -2187,6 +2234,29 @@ fn an_invalid_uidvalidity_in_the_greeting_ends_the_session_before_login() {
     );
     let state = peer.state();
     assert!(state.commands.is_empty(), "{:?}", state.commands);
+    assert_eq!(state.inbox(), [message(1, vec![], raw)]);
+}
+
+#[test]
+fn a_uidvalidity_from_the_greeting_must_agree_with_select() {
+    let raw = email("greeting", 5);
+    let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(1, vec![], raw.clone())]);
+    peer.state().greeting = Some("* OK [UIDVALIDITY 1] hello\r\n");
+    let home = Home::new(&peer, "");
+    let server = home.spawn();
+    peer.wait_for("a second connection", |s| s.greeted >= 2);
+    let log = server.stop();
+    assert!(
+        log.contains("mailbox: cannot select INBOX: unexpected server response; reconnecting"),
+        "{log}"
+    );
+    let state = peer.state();
+    assert!(
+        !state
+            .commands
+            .iter()
+            .any(|command| command.starts_with("UID "))
+    );
     assert_eq!(state.inbox(), [message(1, vec![], raw)]);
 }
 
@@ -2601,6 +2671,38 @@ fn an_exists_literal_behind_the_size_reply_requires_a_new_session() {
 #[test]
 fn invalid_uidvalidity_behind_the_size_reply_prevents_a_move_on_the_old_outcome() {
     reused_uid_after_sizes("* OK [UIDVALIDITYX 2] invalid\r\n".to_owned());
+}
+
+#[test]
+fn changed_uidvalidity_in_the_tagged_size_reply_prevents_a_move_on_the_old_outcome() {
+    reused_uid_after_sizes(format!("TAGGED OK [UIDVALIDITY {RECREATED_VALIDITY}] done"));
+}
+
+#[test]
+fn stray_tagged_uidvalidity_behind_the_size_reply_prevents_a_move_on_the_old_outcome() {
+    reused_uid_after_sizes(format!("h7 OK [UIDVALIDITY {RECREATED_VALIDITY}] done\r\n"));
+}
+
+#[test]
+fn continuation_uidvalidity_behind_the_size_reply_prevents_a_move_on_the_old_outcome() {
+    reused_uid_after_sizes(format!("+ [UIDVALIDITY {RECREATED_VALIDITY}] go\r\n"));
+}
+
+#[test]
+fn status_uidvalidity_behind_the_size_reply_prevents_a_move_on_the_old_outcome() {
+    reused_uid_after_sizes(format!(
+        "* STATUS INBOX (UIDVALIDITY {RECREATED_VALIDITY})\r\n"
+    ));
+}
+
+#[test]
+fn a_leading_space_before_uidvalidity_prevents_a_move_on_the_old_outcome() {
+    reused_uid_after_sizes(format!(" * OK [UIDVALIDITY {RECREATED_VALIDITY}] x\r\n"));
+}
+
+#[test]
+fn a_blank_before_the_uidvalidity_code_name_prevents_a_move_on_the_old_outcome() {
+    reused_uid_after_sizes(format!("* OK [ UIDVALIDITY {RECREATED_VALIDITY}] x\r\n"));
 }
 
 fn reused_uid_after_sizes(notice: String) {
