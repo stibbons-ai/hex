@@ -24,6 +24,8 @@ struct Peer {
     reservations: RefCell<Vec<u32>>,
     stop_at: Option<Duration>,
     stop_at_wait: Option<usize>,
+    stop_after_write: Cell<Option<Write>>,
+    stopped: Cell<bool>,
     descriptions: Option<Cell<usize>>,
     unavailable_tool_calls: std::ops::Range<usize>,
     typing_fails: bool,
@@ -303,8 +305,8 @@ impl ChatChannel for Peer {
 
 impl ChatRuntime for Peer {
     fn stopped(&self, wait: Duration) -> bool {
-        if wait.is_zero() {
-            return false;
+        if self.stopped.get() || wait.is_zero() {
+            return self.stopped.get();
         }
         self.waits.borrow_mut().push(wait);
         self.stop_on_wait
@@ -319,6 +321,10 @@ impl ChatRuntime for Peer {
 
 impl Peer {
     fn after_write(&self, write: Write) -> Result<(), LedgerError> {
+        if self.stop_after_write.get() == Some(write) {
+            self.stop_after_write.set(None);
+            self.stopped.set(true);
+        }
         if self.ambiguous.get() == Some(write) {
             self.ambiguous.set(None);
             if write == Write::Count {
@@ -755,6 +761,69 @@ fn decided_replies_respect_the_durable_post_budget() {
             );
         }
     }
+}
+
+#[test]
+fn shutdown_after_a_tool_turn_defers_dispatch_without_regenerating_the_turn() {
+    let peer = Peer {
+        stop_after_write: Cell::new(Some(Write::Turn)),
+        ..Peer::default()
+    };
+    let id = peer.run([Ok(tools(&["tool"]))]);
+    assert!(peer.calls.borrow().is_empty());
+    assert_eq!(*peer.reservations.borrow(), [1]);
+    assert!(peer.replies.borrow().is_empty());
+    assert!(!peer.closed.get());
+
+    peer.stopped.set(false);
+    peer.run([Ok(answer())]);
+    assert_eq!(*peer.calls.borrow(), [ToolCallId::derive(id, 0, 0)]);
+    assert_eq!(peer.seen.borrow().len(), 2);
+    peer.assert_reply("answer");
+}
+
+#[test]
+fn shutdown_after_an_outcome_defers_the_model_without_repeating_the_call() {
+    let peer = Peer {
+        stop_after_write: Cell::new(Some(Write::Outcome)),
+        ..Peer::default()
+    };
+    let id = peer.run([Ok(tools(&["tool"]))]);
+    assert_eq!(peer.seen.borrow().len(), 1);
+    assert_eq!(*peer.reservations.borrow(), [1; 2]);
+    assert!(peer.replies.borrow().is_empty());
+    assert!(!peer.closed.get());
+
+    peer.stopped.set(false);
+    peer.run([Ok(answer())]);
+    assert_eq!(*peer.calls.borrow(), [ToolCallId::derive(id, 0, 0)]);
+    let seen = peer.seen.borrow();
+    assert_eq!(seen.len(), 2);
+    let Some(ChatMessage::Turn(Turn::Tools { calls, .. })) = seen[1].last() else {
+        panic!("expected the recorded tool turn");
+    };
+    assert_eq!(
+        calls.as_slice()[0].outcome,
+        Some(ToolOutcome::Failed("business failure".into()))
+    );
+    peer.assert_reply("answer");
+}
+
+#[test]
+fn shutdown_after_an_answer_defers_posting_without_requesting_the_model_again() {
+    let peer = Peer {
+        stop_after_write: Cell::new(Some(Write::Turn)),
+        ..Peer::default()
+    };
+    peer.run([Ok(answer())]);
+    assert!(peer.replies.borrow().is_empty());
+    assert_eq!(*peer.reservations.borrow(), [1]);
+    assert!(!peer.closed.get());
+
+    peer.stopped.set(false);
+    peer.run([]);
+    assert_eq!(peer.seen.borrow().len(), 1);
+    peer.assert_reply("answer");
 }
 
 #[test]
