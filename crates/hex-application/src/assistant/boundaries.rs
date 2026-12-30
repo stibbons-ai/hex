@@ -1,0 +1,156 @@
+use std::fmt;
+
+use hex_domain::{Conversation, MessageId, MessageText, ToolCallId};
+
+use super::ModelError;
+use crate::LedgerError;
+
+/// Adapter-owned replay data. The loop never inspects it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Continuation {
+    pub format: String,
+    pub data: String,
+}
+
+/// An ordered request in a model turn. Arguments are a JSON object in text form.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    pub provider_id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum ToolOutcome {
+    Succeeded(String),
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedCall {
+    pub call: ToolCall,
+    pub outcome: Option<ToolOutcome>,
+}
+
+impl fmt::Debug for Continuation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Continuation(..)")
+    }
+}
+
+impl fmt::Debug for ToolCall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ToolCall(..)")
+    }
+}
+
+impl fmt::Debug for ToolOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Succeeded(_) => "Succeeded(..)",
+            Self::Failed(_) => "Failed(..)",
+        })
+    }
+}
+
+/// One or more calls, in the order the model requested them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCalls<C>(Vec<C>);
+
+impl<C> ToolCalls<C> {
+    pub fn new(calls: Vec<C>) -> Option<Self> {
+        (!calls.is_empty()).then_some(Self(calls))
+    }
+
+    pub fn as_slice(&self) -> &[C] {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Turn<C> {
+    Answer {
+        text: MessageText,
+        continuation: Option<Continuation>,
+    },
+    Tools {
+        text: Option<MessageText>,
+        calls: ToolCalls<C>,
+        continuation: Option<Continuation>,
+    },
+}
+
+pub type ModelTurn = Turn<ToolCall>;
+pub type RecordedTurn = Turn<RecordedCall>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatMessage {
+    Question(MessageText),
+    Turn(RecordedTurn),
+}
+
+pub struct ToolDescription {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub schema: &'static str,
+}
+
+/// Technical failure, never visible to the model. A failed operation may have taken effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolUnavailable;
+
+pub trait Tool {
+    fn description(&self) -> &ToolDescription;
+    /// A tool must enforce its own deadline and deduplicate its effects by `id`.
+    fn run(&self, id: ToolCallId, arguments: &str) -> Result<ToolOutcome, ToolUnavailable>;
+}
+
+/// Produces the next model turn. All calls in the supplied history have outcomes.
+pub trait LanguageModel {
+    fn turn(
+        &self,
+        history: &[ChatMessage],
+        tools: &[&ToolDescription],
+    ) -> Result<ModelTurn, ModelError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedMessage {
+    pub id: MessageId,
+    pub conversation: Conversation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatProgress {
+    pub attempts: u32,
+    pub state: ChatState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatState {
+    Working(Vec<RecordedTurn>),
+    /// No text means to post the fixed apology, which is not a model turn.
+    Replying(Option<MessageText>),
+}
+
+pub trait ConversationStore {
+    fn load(&self, id: MessageId) -> Result<ChatProgress, LedgerError>;
+    fn history(&self, through: MessageId) -> Result<Vec<ChatMessage>, LedgerError>;
+    fn count_attempt(&self, id: MessageId) -> Result<(), LedgerError>;
+    fn record_turn(
+        &self,
+        id: MessageId,
+        position: u32,
+        turn: &ModelTurn,
+    ) -> Result<(), LedgerError>;
+    fn record_outcome(
+        &self,
+        id: MessageId,
+        turn: u32,
+        call: u32,
+        outcome: &ToolOutcome,
+    ) -> Result<(), LedgerError>;
+    /// Resolves outstanding calls and selects the apology atomically. Returns its used attempts.
+    fn record_failure(&self, id: MessageId) -> Result<u32, LedgerError>;
+    fn close(&self, id: MessageId) -> Result<(), LedgerError>;
+}
