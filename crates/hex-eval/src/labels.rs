@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::fmt;
 use std::fs;
 use std::io;
+use std::marker::PhantomData;
 use std::path::Path;
 
 use serde::{Deserialize, Deserializer, de};
@@ -9,6 +11,7 @@ use serde::{Deserialize, Deserializer, de};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Labels {
+    #[serde(deserialize_with = "object_list")]
     intakes: Vec<ExpectedIntake>,
 }
 
@@ -18,6 +21,7 @@ pub struct ExpectedIntake {
     pub file: String,
     #[serde(default, rename = "description")]
     _description: String,
+    #[serde(deserialize_with = "object_list")]
     pub documents: Vec<ExpectedDocument>,
 }
 
@@ -27,6 +31,35 @@ pub struct ExpectedDocument {
     pub file_name: String,
     #[serde(rename = "documentDate", deserialize_with = "document_date")]
     _document_date: (),
+}
+
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> de::Visitor<'de> for ObjectVisitor<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(de::value::MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor(PhantomData))
+    }
+}
+
+fn object_list<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error> {
+    Vec::<Object<T>>::deserialize(deserializer)
+        .map(|objects| objects.into_iter().map(|Object(value)| value).collect())
 }
 
 fn document_date<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
@@ -88,7 +121,7 @@ fn load_set(folder: &Path, path: &Path) -> Result<Vec<ExpectedIntake>, String> {
         return Err("not a regular file".into());
     }
     let bytes = fs::read(path).map_err(io_message)?;
-    let Labels { intakes } = serde_json::from_slice(&bytes).map_err(|error| {
+    let Object(Labels { intakes }) = serde_json::from_slice(&bytes).map_err(|error| {
         let reason = if error.is_data() {
             "invalid labels data"
         } else {

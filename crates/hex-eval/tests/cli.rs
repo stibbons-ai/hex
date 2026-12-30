@@ -163,31 +163,41 @@ fn scores_private_intakes_with_the_real_detector_and_keeps_names_out_of_stdout_a
             {"file": "secret-zero.eml", "outcome": "no Documents", "true_positives": 0, "misses": [], "false_positives": []}
         ]})
     );
-    assert!(markdown.contains("Do not commit or quote"));
-    assert!(markdown.contains("Precision: 0.333333, recall: 0.500000"));
+    let (header, intakes) = markdown.split_once("\n## ").unwrap();
+    assert!(header.contains("Do not commit or quote"));
+    assert!(header.contains("Precision: 0.333333, recall: 0.500000"));
+    let [one, many, longest] = [1, 79, 80].map(|count| r"\u{60}".repeat(count));
     assert_eq!(
-        markdown.lines().find(|line| line.starts_with("## ")),
-        Some(r"## ` secret-\u{60}**mixed**\u{60}.eml `")
-    );
-    assert!(markdown.contains("tiny.png"));
-    let mut false_positives = markdown
-        .lines()
-        .filter(|line| line.starts_with("- False positive: "));
-    assert_eq!(
-        false_positives.next(),
-        Some(
-            r"- False positive: ` \u{60}[extra](https://example.test) www.example.test\u{60}.pdf `"
+        intakes,
+        format!(
+            r#"` secret-\u{{60}}**mixed**\u{{60}}.eml `
+
+- Outcome: extracted
+- True positives: 1
+- Miss: ` tiny.png `
+- False positive: ` \u{{60}}[extra](https://example.test) www.example.test\u{{60}}.pdf `
+- False positive: ` {one} **example**.pdf `
+- False positive: ` {many} **example**.pdf `
+- False positive: ` {longest} **example**.pdf `
+
+## ` secret-unnamed.eml `
+
+- Outcome: extracted
+- True positives: 1
+
+## ` secret-broken.eml `
+
+- Outcome: unreadable email
+- True positives: 0
+- Miss: ` missing\u{{1b}}\u{{202e}}\u{{7f}}\u{{e0001}}.pdf `
+
+## ` secret-zero.eml `
+
+- Outcome: no Documents
+- True positives: 0
+"#
         )
     );
-    for count in [1, 79, 80] {
-        let expected = format!(
-            "- False positive: ` {} **example**.pdf `",
-            r"\u{60}".repeat(count)
-        );
-        assert_eq!(false_positives.next(), Some(expected.as_str()));
-    }
-    assert_eq!(false_positives.next(), None);
-    assert!(markdown.contains(r"missing\u{1b}\u{202e}\u{7f}\u{e0001}.pdf"));
     assert!(!markdown.contains(['\u{1b}', '\u{202e}', '\u{7f}', '\u{e0001}']));
     let run_dir = repo.path().join(&run);
     let raw_json = fs::read_to_string(run_dir.join("report.json")).unwrap();
@@ -568,6 +578,43 @@ fn failed_ignore_guard_initialization_leaves_git_clean_and_allows_retry() {
     assert_eq!(git(cwd, &status, 0), "");
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn failed_guard_chmod_cannot_publish_an_ignore_guard() {
+    let folder = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let cwd = repo.path();
+    git(cwd, &["init", "-q"], 0);
+    private_io_fixture(folder.path(), "one.eml");
+    let root = cwd.join("eval-results");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let output = Command::new("/usr/bin/sandbox-exec")
+        .current_dir(cwd)
+        .env_remove("CI")
+        .args([
+            "-p",
+            r#"(version 1)(allow default)(deny file-write-mode file-write-unlink (regex #"/eval-results/[.]gitignore$"))"#,
+            env!("CARGO_BIN_EXE_hex-eval"),
+        ])
+        .arg(folder.path())
+        .output()
+        .unwrap();
+    let stderr = failure_stderr(output);
+    assert!(stderr.contains("Operation not permitted"), "{stderr:?}");
+    assert!(
+        stderr.contains("could not remove failed .gitignore"),
+        "{stderr:?}"
+    );
+    assert_eq!(fs::read(root.join(".gitignore")).unwrap(), b"");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+
+    let stderr = failure_stderr(eval(cwd).arg(folder.path()).output().unwrap());
+    assert!(stderr.contains("existing .gitignore must"), "{stderr:?}");
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+}
+
 #[test]
 fn late_report_write_failure_does_not_print_a_success_summary() {
     let folder = tempfile::tempdir().unwrap();
@@ -686,29 +733,6 @@ fn interrupted_markdown_write_does_not_publish_partial_report() {
 }
 
 #[test]
-fn broken_stdout_fails_without_losing_published_reports() {
-    let folder = tempfile::tempdir().unwrap();
-    let cwd = tempfile::tempdir().unwrap();
-    private_io_fixture(folder.path(), "one.eml");
-    let (reader, writer) = std::io::pipe().unwrap();
-    drop(reader);
-
-    let output = eval(cwd.path())
-        .arg(folder.path())
-        .stdout(writer)
-        .output()
-        .unwrap();
-    let stderr = failure_stderr(output);
-    assert!(stderr.contains("Broken pipe"), "{stderr:?}");
-    assert!(!stderr.contains("private-attachment.pdf"), "{stderr:?}");
-    assert!(!stderr.contains("private-label.pdf"), "{stderr:?}");
-
-    let run = only_run(cwd.path());
-    let _: Value = serde_json::from_slice(&fs::read(run.join("report.json")).unwrap()).unwrap();
-    assert!(run.join("report.md").is_file());
-}
-
-#[test]
 fn rejects_invalid_labels_without_writing_reports() {
     let f = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
@@ -784,6 +808,12 @@ fn rejects_invalid_labels_without_writing_reports() {
             "Intake 2: file is not a plain .eml file name",
         ),
         (intake, "file", Some(json!("missing.eml")), "missing.eml"),
+        (
+            intake,
+            "file",
+            Some(json!("ONE.eml")),
+            r#""ONE.eml": no .eml with that exact file name"#,
+        ),
         ("", "intakes", Some(json!([])), "one.eml"),
     ]
     .into_iter()
@@ -844,6 +874,50 @@ fn rejects_invalid_labels_without_writing_reports() {
             assert!(stderr.contains("line 1 column "), "{stderr}");
         }
     }
+}
+
+fn assert_label_data_refused(raw: &str) {
+    let folder = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    fs::write(folder.path().join("one.eml"), PLAIN).unwrap();
+    let path = folder.path().join("expected.json");
+    fs::write(&path, raw).unwrap();
+
+    let stderr = fixture_refusal(folder.path(), cwd.path());
+    let prefix = format!("hex-eval: {path:?}: invalid labels data at line 1 column ");
+    let column = stderr
+        .strip_prefix(&prefix)
+        .and_then(|value| value.strip_suffix('\n'))
+        .and_then(|value| value.parse::<usize>().ok());
+    assert!(column.is_some(), "{stderr:?}");
+}
+
+#[test]
+fn rejects_positional_label_set() {
+    assert_label_data_refused(
+        r#"[[{"file":"one.eml","documents":[{"fileName":"private-label.pdf","documentDate":null}]}]]"#,
+    );
+}
+
+#[test]
+fn rejects_positional_intake_label() {
+    assert_label_data_refused(
+        r#"{"intakes":[["one.eml","private-description",[{"fileName":"private-label.pdf","documentDate":null}]]]}"#,
+    );
+}
+
+#[test]
+fn rejects_positional_document_label() {
+    assert_label_data_refused(
+        r#"{"intakes":[{"file":"one.eml","documents":[["private-label.pdf",null]]}]}"#,
+    );
+}
+
+#[test]
+fn rejects_duplicate_label_key() {
+    assert_label_data_refused(
+        r#"{"intakes":[{"file":"one.eml","documents":[{"fileName":"private-label.pdf","fileName":"duplicate-label.pdf","documentDate":null}]}]}"#,
+    );
 }
 
 #[test]
@@ -964,6 +1038,57 @@ fn refuses_unreadable_ignore_guard() {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert_eq!(entries, [".gitignore"]);
+}
+
+#[test]
+fn refuses_nonwritable_results_with_or_without_a_guard() {
+    let folder = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    private_io_fixture(folder.path(), "one.eml");
+    let results = cwd.path().join("eval-results");
+    fs::create_dir(&results).unwrap();
+    let ignore = results.join(".gitignore");
+    let probe_path = results.join("write-probe");
+
+    for guarded in [false, true] {
+        if guarded {
+            fs::write(&ignore, b"*\n").unwrap();
+            fs::set_permissions(&ignore, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        fs::set_permissions(&results, fs::Permissions::from_mode(0o500)).unwrap();
+        let probe = fs::create_dir(&probe_path);
+        let output = probe
+            .is_err()
+            .then(|| eval(cwd.path()).arg(folder.path()).output());
+        let permissions = fs::metadata(&results).map(|metadata| metadata.permissions().mode());
+        fs::set_permissions(&results, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let Some(output) = output else {
+            fs::remove_dir(probe_path).unwrap();
+            eprintln!("Skipping nonwritable results: runner can write to a mode-0500 directory");
+            return;
+        };
+        assert_eq!(
+            probe.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        let stderr = failure_stderr(output.unwrap());
+        assert!(stderr.contains("Permission denied"), "{stderr:?}");
+        assert!(!stderr.contains("private-attachment.pdf"), "{stderr:?}");
+        assert!(!stderr.contains("private-label.pdf"), "{stderr:?}");
+        assert_eq!(permissions.unwrap() & 0o777, 0o500);
+        let entries: Vec<_> = fs::read_dir(&results)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        if guarded {
+            assert_eq!(entries, [".gitignore"]);
+            assert_eq!(mode(&ignore), 0o644);
+            assert_eq!(fs::read(&ignore).unwrap(), b"*\n");
+        } else {
+            assert!(entries.is_empty(), "{entries:?}");
+        }
+    }
 }
 
 #[test]

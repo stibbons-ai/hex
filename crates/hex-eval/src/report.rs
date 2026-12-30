@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -11,9 +12,25 @@ const PRIVATE_WARNING: &str = "Private fixtures. Do not commit or quote this rep
 const IGNORE: &[u8] = b"*\n";
 
 #[derive(Serialize)]
+pub enum Outcome {
+    #[serde(rename = "extracted")]
+    Extracted,
+    #[serde(rename = "no Documents")]
+    NoDocuments,
+    #[serde(rename = "unreadable email")]
+    UnreadableEmail,
+}
+
+impl fmt::Display for Outcome {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.serialize(formatter)
+    }
+}
+
+#[derive(Serialize)]
 pub struct Row {
     pub file: String,
-    pub outcome: &'static str,
+    pub outcome: Outcome,
     pub true_positives: usize,
     pub misses: Vec<String>,
     pub false_positives: Vec<String>,
@@ -213,9 +230,10 @@ fn new_run(root: &Path, millis: u64) -> io::Result<PathBuf> {
         .open(&ignore)
     {
         Ok(mut file) => {
+            // Complete the chmod before another run can accept the guard.
             if let Err(error) = file
-                .write_all(IGNORE)
-                .and_then(|()| file.set_permissions(fs::Permissions::from_mode(0o644)))
+                .set_permissions(fs::Permissions::from_mode(0o644))
+                .and_then(|()| file.write_all(IGNORE))
             {
                 return Err(match fs::remove_file(&ignore) {
                     Ok(()) => error,

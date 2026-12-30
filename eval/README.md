@@ -79,7 +79,7 @@ attachments are not Documents and carry no label; Intakes 11 and 12 have zero Do
   zero-based MIME position, including containers and body parts but not parts of attached
   emails. A label matching more than one candidate is rejected as ambiguous;
 - unknown (mistyped) keys at any level are rejected;
-- use objects with these keys; positional arrays may decode but are unsupported.
+- the label set, each Intake and each Document must be JSON objects; positional arrays are rejected.
 
 ## Reproduce the synthetic set
 

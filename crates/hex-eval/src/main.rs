@@ -17,7 +17,7 @@ use hex_domain::{
 };
 
 use labels::ExpectedIntake;
-use report::{Report, Row};
+use report::{Outcome, Report, Row};
 
 fn main() -> ExitCode {
     if env::var_os("CI").is_some_and(|value| !value.is_empty()) {
@@ -80,15 +80,15 @@ fn score(mime: &MimeEmail, raw: Vec<u8>, expected: ExpectedIntake) -> Result<Row
         .map_err(|error| error.to_string())?
         .ok_or("Intake not pending")?;
     let (outcome, detected): (_, HashSet<_>) = match extraction {
-        Extraction::Extracted(ids) => ("extracted", ids.into_iter().collect()),
+        Extraction::Extracted(ids) => (Outcome::Extracted, ids.into_iter().collect()),
         Extraction::Failed {
             cause: IntakeFailure::NoDocuments,
             ..
-        } => ("no Documents", HashSet::new()),
+        } => (Outcome::NoDocuments, HashSet::new()),
         Extraction::Failed {
             cause: IntakeFailure::UnreadableEmail,
             ..
-        } => ("unreadable email", HashSet::new()),
+        } => (Outcome::UnreadableEmail, HashSet::new()),
     };
     let mut labels: HashMap<_, _> = expected
         .documents
