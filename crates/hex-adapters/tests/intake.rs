@@ -187,6 +187,33 @@ fn repeats_under_new_uid_validity_or_source_keep_the_original_intake_and_run() {
             raw: raw.to_vec(),
         }]
     );
+    drop(store);
+
+    let db = rusqlite::Connection::open(dir.path().join(FILE)).unwrap();
+    let mut statement = db
+        .prepare("SELECT id, kind, intake, run FROM intake_events")
+        .unwrap();
+    let events = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, [u8; 16]>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<[u8; 16]>>(2)?,
+                row.get::<_, [u8; 16]>(3)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        events,
+        [(
+            first.id.to_bytes(),
+            "accepted".into(),
+            Some(first.intake.to_bytes()),
+            first.run.to_bytes(),
+        )]
+    );
 }
 
 #[test]

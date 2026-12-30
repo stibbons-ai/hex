@@ -960,6 +960,45 @@ fn combined_service(fd_limit: Option<libc::rlim_t>) -> (Home, Running) {
 }
 
 #[test]
+fn a_flag_containing_uidvalidity_does_not_block_intake() {
+    let flagged = email("flagged", 5);
+    let unflagged = email("unflagged", 5);
+    let peer = Peer::start(
+        "IMAP4rev1 MOVE IDLE",
+        vec![
+            message(1, vec!["OldUidValidityBackup"], flagged.clone()),
+            message(2, vec![], unflagged.clone()),
+        ],
+    );
+    let home = Home::new(&peer, "");
+    let server = home.spawn();
+    // The peer includes each message's FLAGS in its default size listing.
+    peer.wait_for("both moves or a reconnect", |s| {
+        s.folder(ACCEPTED).len() == 2 || s.greeted >= 2
+    });
+    let log = server.stop();
+
+    let (store, source) = home.store(&peer);
+    let intakes = store.intakes(&source).unwrap();
+    let raws: Vec<_> = intakes.iter().map(|i| i.raw.as_slice()).collect();
+    assert_eq!(raws, [flagged.as_slice(), unflagged.as_slice()], "{log}");
+    let state = peer.state();
+    assert!(state.inbox().is_empty());
+    let accepted: Vec<_> = state
+        .folder(ACCEPTED)
+        .iter()
+        .map(|m| (m.flags.clone(), m.raw.as_slice()))
+        .collect();
+    assert_eq!(
+        accepted,
+        [
+            (vec!["OldUidValidityBackup"], flagged.as_slice()),
+            (vec![], unflagged.as_slice()),
+        ]
+    );
+}
+
+#[test]
 fn combined_service_stops_on_sigterm() {
     let (home, server) = combined_service(None);
     assert!(home.status().starts_with("status running"));
@@ -2217,6 +2256,48 @@ fn a_server_disabling_login_never_receives_the_password() {
     let state = peer.state();
     assert!(state.login_times.is_empty(), "{:?}", state.commands);
     assert!(state.commands.iter().all(|c| c == "CAPABILITY"));
+}
+
+#[test]
+fn a_lowercase_ok_greeting_allows_login_and_acceptance() {
+    let raw = email("greeting", 5);
+    let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(1, vec![], raw.clone())]);
+    peer.state().greeting = Some("* ok ready\r\n");
+    let home = Home::new(&peer, "");
+    let server = home.spawn();
+    peer.wait_for("a move or a reconnect", |s| {
+        !s.folder(ACCEPTED).is_empty() || s.greeted >= 2
+    });
+    let log = server.stop();
+
+    let state = peer.state();
+    assert_eq!(state.logins, 1, "{log}");
+    assert!(state.inbox().is_empty());
+    assert_eq!(state.folder(ACCEPTED)[0].raw, raw);
+    drop(state);
+    let (store, source) = home.store(&peer);
+    assert_eq!(store.intakes(&source).unwrap()[0].raw, raw);
+}
+
+#[test]
+fn an_okay_greeting_closes_the_session_before_any_command() {
+    let raw = email("greeting", 5);
+    let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(1, vec![], raw.clone())]);
+    peer.state().greeting = Some("* OKAY ready\r\n");
+    let home = Home::new(&peer, "");
+    let server = home.spawn();
+    peer.wait_for("a reconnect or a command", |s| {
+        s.greeted >= 2 || !s.commands.is_empty()
+    });
+    let log = server.stop();
+
+    let state = peer.state();
+    assert!(state.commands.is_empty(), "{:?}", state.commands);
+    assert_eq!(state.inbox(), [message(1, vec![], raw)]);
+    assert!(
+        log.contains("mailbox: cannot connect: unexpected server response; reconnecting"),
+        "{log}"
+    );
 }
 
 #[test]

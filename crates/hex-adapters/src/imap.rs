@@ -351,8 +351,9 @@ fn quoted(text: &str) -> String {
     out
 }
 
-/// Only an OK status may mention UIDVALIDITY, and only with a well-formed leading code.
-/// A misspelled UIDVALIDITY cannot be recognized.
+/// Only an OK status with a well-formed leading code may contain the word UIDVALIDITY
+/// or the prefix `[UIDVALIDITY`. ASCII letters, digits, `-`, `_` and `$` join words.
+/// A misspelling, including UIDVALIDITY with letters attached outside a code, can go undetected.
 fn uid_validity(line: &[u8], status: Option<&[u8]>) -> Result<Option<UidValidity>, ()> {
     const NAME: &[u8] = b"UIDVALIDITY";
     let parsed = (|| {
@@ -365,10 +366,15 @@ fn uid_validity(line: &[u8], status: Option<&[u8]>) -> Result<Option<UidValidity
         }
         UidValidity::new(nz_number(&value[..end])?)
     })();
+    let word_byte = |&b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'$');
     if parsed.is_none()
-        && line
-            .windows(NAME.len())
-            .any(|word| word.eq_ignore_ascii_case(NAME))
+        && line.windows(NAME.len()).enumerate().any(|(start, word)| {
+            let before = line[..start].last();
+            word.eq_ignore_ascii_case(NAME)
+                && (before == Some(&b'[')
+                    || (!before.is_some_and(word_byte)
+                        && !line.get(start + NAME.len()).is_some_and(word_byte)))
+        })
     {
         return Err(());
     }
@@ -1661,6 +1667,48 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_delivery_is_refused_before_any_uid_command() {
+        let (port, received) = peer(session);
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(port, dir.path());
+        let stop = Stop::new();
+        let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+        let mut inbox = mailbox.open().unwrap();
+        let delivery = MailDelivery {
+            validity: UidValidity::new(2).unwrap(),
+            uid: Uid::new(4).unwrap(),
+        };
+
+        let fetch = inbox.fetch(delivery, settings.max_bytes);
+        let moved = inbox.move_to(delivery, Placement::Accepted);
+        drop(inbox);
+        assert!(closed(&received), "peer did not see the connection close");
+        assert!(
+            matches!(
+                fetch,
+                Err(MailError::Refused {
+                    during: "fetch the email"
+                })
+            ),
+            "{fetch:?}"
+        );
+        assert!(
+            matches!(
+                moved,
+                Err(MailError::Refused {
+                    during: "move the email"
+                })
+            ),
+            "{moved:?}"
+        );
+        let received = received.lock().unwrap();
+        assert!(
+            !received.iter().any(|line| line.contains(" UID ")),
+            "{received:?}"
+        );
+    }
+
+    #[test]
     fn only_a_private_regular_file_of_this_account_holds_the_password() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -2614,6 +2662,23 @@ mod tests {
             (b"* OK [UIDNEXT 4]", Ok(None)),
             (b"* OK see [UIDVALIDITY 5]", Err(())),
             (b"* 1 EXISTS", Ok(None)),
+            (
+                b"* 1 FETCH (FLAGS (OldUidValidityBackup UIDVALIDITY))",
+                Err(()),
+            ),
+            (b"* OK UIDVALIDITY=2", Err(())),
+            (b"* OK was UIDVALIDITY.", Err(())),
+            (b"* OK \xffUIDVALIDITY\xff", Err(())),
+            (b"* UIDVALIDITY", Err(())),
+            (b"* 1 FETCH (FLAGS (OldUidValidityBackup))", Ok(None)),
+            (
+                b"* FLAGS (Old-UidValidity $UidValidity UidValidity_2)",
+                Ok(None),
+            ),
+            (
+                b"* OK [PERMANENTFLAGS (OldUidValidityBackup \\*)] ok",
+                Ok(None),
+            ),
             (b"* 1 FETCH (X \"[UIDVALIDITY 5]\")", Err(())),
             (b"h1 OK [UIDVALIDITY 5]", Ok(Some(5))),
             (b"+ OK [UIDVALIDITY 5]", Err(())),
