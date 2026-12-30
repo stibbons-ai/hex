@@ -978,11 +978,7 @@ fn a_full_apology_queue_posts_directly_and_drains_on_shutdown() {
     let released = Mutex::new(released);
     let peer = HttpPeer::scripted(ws.port, move |request| {
         if request.path == "/api/chat.postMessage" && request.body["thread_ts"] == "1.1" {
-            released
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(8))
-                .unwrap();
+            let _ = released.lock().unwrap().recv();
         }
         None
     });
@@ -1004,8 +1000,16 @@ fn a_full_apology_queue_posts_directly_and_drains_on_shutdown() {
         slack.socket.read().unwrap(),
         tungstenite::Message::Close(_)
     ));
+    let posts = peer.seen("/api/chat.postMessage");
+    let roots: Vec<_> = posts
+        .iter()
+        .map(|post| post.body["thread_ts"].as_str().unwrap())
+        .collect();
+    assert_eq!(roots, ["1.1", "6.1"], "posts before release");
     release.send(()).unwrap();
     assert_eq!(service.exit_code(), Some(0));
+    let log = home.stderr();
+    assert!(!log.contains("acceptance apology not posted"), "{log}");
     let posts = peer.seen("/api/chat.postMessage");
     let mut roots = posts
         .iter()
