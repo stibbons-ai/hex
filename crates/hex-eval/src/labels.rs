@@ -135,26 +135,28 @@ fn load_set(folder: &Path, path: &Path) -> Result<Vec<ExpectedIntake>, String> {
     })?;
     let mut files = HashSet::new();
     for (index, intake) in intakes.iter().enumerate() {
+        let intake_number = index + 1;
         let file = &intake.file;
         if file.len() <= 4 || !is_eml(file.as_ref()) || file.contains(['/', '\\', '\0']) {
             return Err(format!(
-                "Intake {}: file is not a plain .eml file name",
-                index + 1
+                "Intake {intake_number}: file is not a plain .eml file name"
             ));
         }
         if !files.insert(OsStr::new(file)) {
-            return Err(format!("duplicate file {file:?}"));
+            return Err(format!("Intake {intake_number}: duplicate file"));
         }
         let mut names = HashSet::new();
         for (index, document) in intake.documents.iter().enumerate() {
+            let document_number = index + 1;
             let name = &document.file_name;
             if name.is_empty() {
-                return Err(format!("{file:?}: Document {}: empty fileName", index + 1));
+                return Err(format!(
+                    "Intake {intake_number}: Document {document_number}: empty fileName"
+                ));
             }
             if !names.insert(name) {
                 return Err(format!(
-                    "{file:?}: Document {}: duplicate fileName",
-                    index + 1
+                    "Intake {intake_number}: Document {document_number}: duplicate fileName"
                 ));
             }
         }
@@ -176,13 +178,13 @@ fn load_set(folder: &Path, path: &Path) -> Result<Vec<ExpectedIntake>, String> {
             return Err(format!("{name:?}: not a regular file"));
         }
     }
-    if let Some(file) = intakes
+    if let Some(index) = intakes
         .iter()
-        .find(|intake| files.contains(OsStr::new(&intake.file)))
+        .position(|intake| files.contains(OsStr::new(&intake.file)))
     {
         return Err(format!(
-            "{:?}: no .eml with that exact file name",
-            file.file
+            "Intake {}: no .eml with that exact file name",
+            index + 1
         ));
     }
     if let Some(name) = unlabelled {

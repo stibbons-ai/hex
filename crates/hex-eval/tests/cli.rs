@@ -477,7 +477,7 @@ fn label_failure_escapes_control_characters_in_fixture_paths() {
     let parent = tempfile::tempdir().unwrap();
     let folder = parent.path().join(CONTROL_FOLDER);
     let cwd = tempfile::tempdir().unwrap();
-    fs::create_dir(&folder).unwrap();
+    fs::create_dir_all(folder.join(CONTROL_MAIL)).unwrap();
     labels(
         &folder,
         json!({"intakes": [{"file": CONTROL_MAIL, "documents": []}]}),
@@ -488,9 +488,8 @@ fn label_failure_escapes_control_characters_in_fixture_paths() {
         stderr.contains(r"fixtures\n\u{1b}/expected.json"),
         "{stderr:?}"
     );
-    assert!(stderr.contains(r"one\n\u{1b}.eml"), "{stderr:?}");
     assert!(
-        stderr.contains("no .eml with that exact file name"),
+        stderr.contains(r#""one\n\u{1b}.eml": not a regular file"#),
         "{stderr:?}"
     );
 }
@@ -737,7 +736,7 @@ fn rejects_invalid_labels_without_writing_reports() {
     let f = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
     fs::write(f.path().join("one.eml"), PLAIN).unwrap();
-    let control = json!({"intakes": [{
+    let mut control = json!({"intakes": [{
         "file": "one.eml",
         "description": "valid",
         "documents": [
@@ -752,8 +751,11 @@ fn rejects_invalid_labels_without_writing_reports() {
         eval(valid_cwd.path()).arg(f.path()).output().unwrap(),
     );
 
+    let marker = "PRIVATE_MARKER_NOT_AN_ACTUAL_FIXTURE.eml";
+    control["intakes"][0]["file"] = json!(marker);
     let invalid = "invalid labels";
     let invalid_file = "Intake 1: file is not a plain .eml file name";
+    let missing_file = "Intake 1: no .eml with that exact file name";
     let intake = "/intakes/0";
     let doc = "/intakes/0/documents/0";
     for (parent, key, value, diagnostic) in [
@@ -773,19 +775,19 @@ fn rejects_invalid_labels_without_writing_reports() {
             doc,
             "fileName",
             Some(json!("")),
-            r#""one.eml": Document 1: empty fileName"#,
+            "Intake 1: Document 1: empty fileName",
         ),
         (
             "/intakes/0/documents/1",
             "fileName",
             Some(json!("private-attachment.pdf")),
-            r#""one.eml": Document 2: duplicate fileName"#,
+            "Intake 1: Document 2: duplicate fileName",
         ),
         (
             "",
             "intakes",
             Some(json!([control["intakes"][0], control["intakes"][0]])),
-            "duplicate file",
+            "Intake 2: duplicate file",
         ),
         (
             intake,
@@ -807,13 +809,8 @@ fn rejects_invalid_labels_without_writing_reports() {
             ])),
             "Intake 2: file is not a plain .eml file name",
         ),
-        (intake, "file", Some(json!("missing.eml")), "missing.eml"),
-        (
-            intake,
-            "file",
-            Some(json!("ONE.eml")),
-            r#""ONE.eml": no .eml with that exact file name"#,
-        ),
+        (intake, "file", Some(json!(marker)), missing_file),
+        (intake, "file", Some(json!("ONE.eml")), missing_file),
         ("", "intakes", Some(json!([])), "one.eml"),
     ]
     .into_iter()
@@ -848,6 +845,8 @@ fn rejects_invalid_labels_without_writing_reports() {
         labels(f.path(), labels_json);
         let stderr = fixture_refusal(f.path(), cwd.path());
         for secret in [
+            marker,
+            "ONE.eml",
             "private-attachment.pdf",
             "extra-intake",
             "extra-document",
