@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use hex_adapters::conversations::SqliteConversationStore;
 use hex_application::{
-    ChatMessage, ChatRequest, ChatState, ClaimedMessage, Continuation, ConversationStore,
-    LedgerError, ModelTurn, ProviderCallId, StorageCause, ToolCall, ToolCalls, ToolOutcome, Turn,
-    UNRECORDED_OUTCOME,
+    ChatMessage, ChatProgress, ChatRequest, ChatState, ClaimedMessage, Continuation,
+    ConversationStore, LedgerError, ModelTurn, ProviderCallId, StorageCause, ToolCall, ToolCalls,
+    ToolOutcome, Turn, UNRECORDED_OUTCOME,
 };
 use hex_domain::{ChatAdapter, ChatId, Conversation, ConversationId, MessageText, MessageTs};
 use rusqlite::Connection;
@@ -87,6 +87,8 @@ fn damaged_oldest_conversation_does_not_hide_healthy_work() {
         "UPDATE conversations SET root = 'bad' WHERE root = '1.1'",
         "UPDATE conversations SET root = '3.1' WHERE root = '1.1'",
         "UPDATE conversations SET channel = 'D2' WHERE root = '1.1'",
+        "UPDATE conversations SET adapter = 'other' WHERE root = '1.1'",
+        "UPDATE conversations SET workspace = 'T2' WHERE root = '1.1'",
     ] {
         let dir = private_dir();
         let first = request("1.1", "1.1", "damaged");
@@ -1222,6 +1224,65 @@ fn successful_fourth_attempt_resets_the_next_steps_budget_across_reopen() {
 }
 
 #[test]
+fn a_failed_call_insert_leaves_no_partially_recorded_turn() {
+    let dir = private_dir();
+    let question = request("1.1", "1.1", "first");
+    let id = question.id();
+    let open = || SqliteConversationStore::open(dir.path()).unwrap();
+    let store = open();
+    store.accept(&question).unwrap();
+    store.count_attempt(id, 0).unwrap();
+    let turn = |second_id| Turn::Tools {
+        text: None,
+        calls: ToolCalls::new(
+            ["one", second_id]
+                .map(|provider_id| ToolCall {
+                    provider_id: ProviderCallId::parse(provider_id).unwrap(),
+                    name: "test".into(),
+                    arguments: "{}".into(),
+                })
+                .into(),
+        )
+        .unwrap(),
+        continuation: None,
+    };
+    assert!(matches!(
+        store.record_turn(id, 0, &turn("one")),
+        Err(LedgerError::Storage {
+            during: "record a model turn",
+            cause: StorageCause::Constraint,
+        })
+    ));
+    let assert_rolled_back = |store: &SqliteConversationStore| {
+        assert_eq!(
+            store.load(id).unwrap(),
+            ChatProgress {
+                attempts: 1,
+                state: ChatState::Working {
+                    turns: 0,
+                    pending: None
+                },
+            }
+        );
+        assert_eq!(
+            store.history(id).unwrap(),
+            [ChatMessage::Question(question.text.clone())]
+        );
+    };
+    assert_rolled_back(&store);
+    drop(store);
+
+    let store = open();
+    assert_rolled_back(&store);
+    store.record_turn(id, 0, &turn("two")).unwrap();
+    let progress = store.load(id).unwrap();
+    assert_eq!(progress.attempts, 0);
+    assert!(matches!(progress.state,
+        ChatState::Working { turns: 1, pending: Some(call) }
+            if (call.turn, call.position, call.call.provider_id.as_str()) == (0, 0, "one")));
+}
+
+#[test]
 fn corrupt_claim_progress_and_history_are_refused_without_writes() {
     for (sql, operation, label) in [
         ("UPDATE conversations SET root = 'bad'", "claim", "conversation root"),
@@ -1261,6 +1322,16 @@ fn corrupt_claim_progress_and_history_are_refused_without_writes() {
           INSERT INTO calls SELECT id, 0, 0, 'p', 'tool', '{}', NULL, NULL FROM messages",
             "load", "turn position"),
         ("INSERT INTO turns SELECT id, 1, 'tools', NULL, NULL, NULL FROM messages;
+          INSERT INTO calls SELECT id, 1, 0, 'p', 'tool', '{}', NULL, NULL FROM messages",
+            "load", "turn position"),
+        ("INSERT INTO turns SELECT id, 0, 'tools', NULL, NULL, NULL FROM messages;
+          INSERT INTO turns SELECT id, 2, 'tools', NULL, NULL, NULL FROM messages;
+          INSERT INTO calls SELECT id, 0, 0, 'p', 'tool', '{}', 'succeeded', 'done' FROM messages;
+          INSERT INTO calls SELECT id, 2, 0, 'q', 'tool', '{}', NULL, NULL FROM messages",
+            "load", "turn position"),
+        ("PRAGMA ignore_check_constraints = ON;
+          INSERT INTO turns SELECT id, -1, 'tools', NULL, NULL, NULL FROM messages;
+          INSERT INTO turns SELECT id, 1, 'tools', NULL, NULL, NULL FROM messages;
           INSERT INTO calls SELECT id, 1, 0, 'p', 'tool', '{}', NULL, NULL FROM messages",
             "load", "turn position"),
         ("INSERT INTO turns SELECT id, 1, 'answer', 'gap', NULL, NULL FROM messages", "history", "turn position"),

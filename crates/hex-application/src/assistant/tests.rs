@@ -537,6 +537,34 @@ fn unavailable_tool_retries_the_same_identity_four_times_then_apologizes() {
 }
 
 #[test]
+fn resumed_tool_call_respects_the_remaining_attempt_budget() {
+    for used in [3, 4] {
+        let peer = Peer {
+            unavailable_tool_calls: 1..usize::MAX,
+            ..Peer::default()
+        };
+        let conversation = conversation();
+        let id = MessageId::derive(&conversation, &conversation.root);
+        peer.record_turn(id, 0, &tools(&["tool"])).unwrap();
+        peer.attempts.set(used);
+
+        peer.run([]);
+        let calls = peer.calls.borrow();
+        let reservations = peer.reservations.borrow();
+        if used == 3 {
+            assert_eq!(*calls, [ToolCallId::derive(id, 0, 0)]);
+            assert_eq!(*reservations, [4, 1]);
+        } else {
+            assert!(calls.is_empty());
+            assert_eq!(*reservations, [1]);
+        }
+        assert!(peer.seen.borrow().is_empty());
+        assert_eq!(*peer.post_attempts.borrow(), [1]);
+        peer.assert_reply(FAILURE_REPLY);
+    }
+}
+
+#[test]
 fn retries_each_retryable_model_error_and_not_terminal_errors() {
     for error in [
         ModelError::Timeout,
@@ -586,13 +614,24 @@ fn eight_tool_turns_or_exhausted_durable_attempts_end_the_loop() {
     assert_eq!(peer.seen.borrow().len(), 8);
     peer.assert_reply(FAILURE_REPLY);
 
-    let peer = Peer {
+    let resumed = Peer {
+        attempts: Cell::new(3),
+        ..Peer::default()
+    };
+    resumed.run([Err(ModelError::Timeout)]);
+    assert_eq!(resumed.seen.borrow().len(), 1);
+    assert_eq!(*resumed.reservations.borrow(), [4, 1]);
+    assert_eq!(*resumed.post_attempts.borrow(), [1]);
+    resumed.assert_reply(FAILURE_REPLY);
+
+    let exhausted = Peer {
         attempts: Cell::new(4),
         ..Peer::default()
     };
-    peer.run([]);
-    assert!(peer.seen.borrow().is_empty());
-    peer.assert_reply(FAILURE_REPLY);
+    exhausted.run([]);
+    assert!(exhausted.seen.borrow().is_empty());
+    assert_eq!(*exhausted.reservations.borrow(), [1]);
+    exhausted.assert_reply(FAILURE_REPLY);
 }
 
 #[test]
