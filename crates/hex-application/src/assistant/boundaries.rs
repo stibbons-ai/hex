@@ -157,6 +157,9 @@ pub struct PendingCall {
     pub call: ToolCall,
 }
 
+/// `AnswerChat` retries writes after uncertain commits. Replaying a recorded turn, outcome,
+/// or close succeeds without resetting later progress; conflicting or inapplicable writes
+/// return `LedgerError::Corrupt` without changes.
 pub trait ConversationStore {
     fn load(&self, id: MessageId) -> Result<ChatProgress, LedgerError>;
     fn history(&self, through: MessageId) -> Result<Vec<ChatMessage>, LedgerError>;
@@ -175,7 +178,8 @@ pub trait ConversationStore {
         call: u32,
         outcome: &ToolOutcome,
     ) -> Result<(), LedgerError>;
-    /// Resolves outstanding calls and selects the apology atomically. Returns its used attempts.
+    /// Resolves outstanding calls and selects the apology atomically. Returns its used attempts,
+    /// preserving them on replay. Requires an open message, even on replay.
     fn record_failure(&self, id: MessageId) -> Result<u32, LedgerError>;
     fn close(&self, id: MessageId) -> Result<(), LedgerError>;
 }
