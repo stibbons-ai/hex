@@ -1,7 +1,7 @@
 //! Error mapping of the model and Slack Web API adapters over real loopback HTTP: each provider
 //! response maps to its typed error, and no provider text reaches the error's output.
 
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpListener;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
@@ -37,21 +37,10 @@ fn request_peer(status: u16, headers: String, body: String) -> (Url, Receiver<Ve
     let port = listener.local_addr().unwrap().port();
     thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut length = 0;
-        let mut line = String::new();
-        while reader.read_line(&mut line).unwrap() > 2 {
-            if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
-                length = n.trim().parse().unwrap();
-            }
-            line.clear();
-        }
-        let mut bytes = vec![0; length];
-        reader.read_exact(&mut bytes).unwrap();
-        let _ = observed.send(bytes);
-        let mut stream = stream;
+        let mut reader = BufReader::new(stream);
+        let _ = observed.send(read_post(&mut reader).unwrap().unwrap());
         let _ = write!(
-            stream,
+            reader.get_mut(),
             "HTTP/1.1 {status} X\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
         );
@@ -60,6 +49,84 @@ fn request_peer(status: u16, headers: String, body: String) -> (Url, Receiver<Ve
         Url::http(&format!("http://127.0.0.1:{port}")).unwrap(),
         request,
     )
+}
+
+fn read_post(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
+    let mut line = String::new();
+    if reader.read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
+    assert!(line.starts_with("POST "), "{line}");
+    let mut length = None;
+    loop {
+        line.clear();
+        assert_ne!(reader.read_line(&mut line)?, 0, "incomplete POST headers");
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+            length = Some(n.trim().parse().unwrap());
+        }
+    }
+    let mut bytes = vec![0; length.expect("POST content length")];
+    reader.read_exact(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+/// Returns the connection index of each fully received POST, including any retry after loss.
+fn lost_reply_receipts(warmup: Option<&str>, call: impl FnOnce(Url)) -> Vec<usize> {
+    let (listener, url) = untouched();
+    let (finish, finished) = mpsc::channel::<()>();
+    let (mut warmup, mut receipts) = (warmup.map(str::to_owned), Vec::new());
+    let peer = thread::spawn(move || {
+        let mut connection = 0;
+        loop {
+            let stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    match finished.recv_timeout(Duration::from_millis(1)) {
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return receipts,
+                        Ok(()) => unreachable!(),
+                    }
+                }
+                Err(e) => panic!("{e}"),
+            };
+            // macOS inherits nonblocking mode from the listener, bypassing read timeouts.
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            assert!(!read_post(&mut reader).unwrap().unwrap().is_empty());
+            receipts.push(connection);
+            if let Some(body) = warmup.take() {
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                     connection: keep-alive\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                match read_post(&mut reader) {
+                    Ok(Some(body)) => {
+                        assert!(!body.is_empty());
+                        receipts.push(connection);
+                    }
+                    Ok(None) => {}
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            // Drop this stream without responding to the last complete POST.
+            connection += 1;
+        }
+    });
+    call(Url::http(&url).unwrap());
+    // Keep serving after the adapter returns so a late retry is counted, not left in the backlog.
+    thread::sleep(Duration::from_millis(100));
+    drop(finish);
+    peer.join().unwrap()
 }
 
 fn secret(value: &str) -> Secret {
@@ -88,14 +155,17 @@ fn model(api: Url, name: &str) -> Anthropic {
 }
 
 fn post_at(api: Url) -> Result<(), ChannelError> {
+    reply(&SlackWeb::new(&api, secret("xoxb-x"), None))
+}
+
+fn reply(slack: &SlackWeb) -> Result<(), ChannelError> {
     let conversation = Conversation {
         adapter: ADAPTER,
         workspace: ChatId::parse("T1").unwrap(),
         channel: ChatId::parse("D1").unwrap(),
         root: MessageTs::parse("1.2").unwrap(),
     };
-    SlackWeb::new(&api, secret("xoxb-x"), None)
-        .reply(&conversation, &MessageText::parse("a").unwrap())
+    slack.reply(&conversation, &MessageText::parse("a").unwrap())
 }
 
 /// A port nothing listens on any more.
@@ -133,6 +203,35 @@ fn turn(stop: &str, text: &str) -> String {
         "stop_reason": stop,
     })
     .to_string()
+}
+
+#[test]
+fn model_does_not_repeat_a_post_after_losing_the_reply() {
+    let answer = turn("end_turn", "fine");
+    let receipts = [None, Some(answer.as_str())].map(|warmup| {
+        lost_reply_receipts(warmup, |api| {
+            let model = model(api, "m");
+            if warmup.is_some() {
+                model.turn(&[question()], &[]).unwrap();
+            }
+            assert_eq!(model.turn(&[question()], &[]), Err(ModelError::Transport));
+        })
+    });
+    assert_eq!(receipts, [vec![0], vec![0, 0]], "POSTs by connection");
+}
+
+#[test]
+fn slack_does_not_repeat_a_post_after_losing_the_reply() {
+    let receipts = [None, Some(r#"{"ok":true}"#)].map(|warmup| {
+        lost_reply_receipts(warmup, |api| {
+            let slack = SlackWeb::new(&api, secret("xoxb-x"), None);
+            if warmup.is_some() {
+                reply(&slack).unwrap();
+            }
+            assert_eq!(reply(&slack), Err(ChannelError::Transport));
+        })
+    });
+    assert_eq!(receipts, [vec![0], vec![0, 0]], "POSTs by connection");
 }
 
 #[test]

@@ -8,7 +8,8 @@ use std::net::TcpListener;
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -553,18 +554,7 @@ fn the_mailbox_ca_file_cannot_release_the_live_conversation_store_lock() {
     assert!(matches!(error, Some(LedgerError::InUse)), "{error:?}");
 }
 
-#[test]
-fn history_and_deduplication_survive_restart_and_stay_scoped_to_workspace_and_channel() {
-    let ws = WsPeer::start();
-    let peer = HttpPeer::start(ws.port);
-    let home = Home::default();
-    let config = home.configure(peer.port, |c| c);
-    let root = "200.000100";
-
-    let service = home.spawn(&config, &TOKENS);
-    let mut slack = ws.next();
-    slack.dm(USER, "QUESTION-1 original", root, None);
-    peer.wait_for("/api/chat.postMessage", 1);
+fn wait_for_closed_answer(home: &Home) {
     let path = home.state().join("conversations.sqlite");
     let journal = path.with_extension("sqlite-journal");
     let database = format!("file:{}?immutable=1", path.display());
@@ -597,6 +587,21 @@ fn history_and_deduplication_survive_restart_and_stay_scoped_to_workspace_and_ch
         );
         sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn history_and_deduplication_survive_restart_and_stay_scoped_to_workspace_and_channel() {
+    let ws = WsPeer::start();
+    let peer = HttpPeer::start(ws.port);
+    let home = Home::default();
+    let config = home.configure(peer.port, |c| c);
+    let root = "200.000100";
+
+    let service = home.spawn(&config, &TOKENS);
+    let mut slack = ws.next();
+    slack.dm(USER, "QUESTION-1 original", root, None);
+    peer.wait_for("/api/chat.postMessage", 1);
+    wait_for_closed_answer(&home);
     service.kill();
 
     let service = home.spawn(&config, &TOKENS);
@@ -1173,7 +1178,16 @@ fn exhausted_work_does_not_post_during_a_storage_outage_across_restarts() {
 #[test]
 fn a_question_interrupted_in_the_model_resumes_without_redelivery() {
     let ws = WsPeer::start();
-    let peer = HttpPeer::start(ws.port);
+    let unavailable = Arc::new(AtomicBool::new(false));
+    let outage = unavailable.clone();
+    let (refused, refusal) = mpsc::channel();
+    let peer = HttpPeer::scripted(ws.port, move |request| {
+        if request.path == "/api/apps.connections.open" && outage.load(Ordering::Relaxed) {
+            refused.send(()).unwrap();
+            return Some((503, json!({})));
+        }
+        None
+    });
     let home = Home::default();
     let config = home.configure(peer.port, |c| c);
     let root = "200.000100";
@@ -1184,12 +1198,20 @@ fn a_question_interrupted_in_the_model_resumes_without_redelivery() {
     slack.dm(USER, "QUESTION-1 interrupted", root, None);
     peer.wait_for("/v1/messages", 1);
     service.kill();
+    unavailable.store(true, Ordering::Relaxed);
     assert!(peer.seen("/api/chat.postMessage").is_empty());
     peer.set(Typing::Unsupported, Model::Answers);
 
     let service = home.spawn(&config, &TOKENS);
-    let posts = peer.wait_for("/api/chat.postMessage", 1);
+    refusal
+        .recv_timeout(Duration::from_secs(3))
+        .expect("restart must attempt and be refused Socket Mode");
+    let posts = peer.wait_for_within("/api/chat.postMessage", 1, Duration::from_secs(5));
     assert_eq!(posts[0].body["thread_ts"], root);
+    wait_for_closed_answer(&home);
+    assert_eq!(peer.seen("/api/chat.postMessage").len(), 1);
+    unavailable.store(false, Ordering::Relaxed);
+
     let mut slack = ws.next();
     slack.dm(USER, "QUESTION-1 interrupted", root, None);
     slack.dm(USER, "QUESTION-2 follow-up", "200.000200", Some(root));

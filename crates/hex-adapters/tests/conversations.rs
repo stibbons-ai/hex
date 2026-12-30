@@ -1412,6 +1412,9 @@ fn corrupt_claim_progress_and_history_are_refused_without_writes() {
         ("UPDATE messages SET state = 'replying';
           INSERT INTO turns SELECT id, 0, 'tools', 'not an answer', NULL, NULL FROM messages",
             "load", "answer turn"),
+        ("UPDATE messages SET state = 'replying';
+          INSERT INTO turns SELECT id, 0, 'answer', ' ', NULL, NULL FROM messages",
+            "load", "answer text"),
         ("DELETE FROM messages", "history", "message history"),
         ("PRAGMA ignore_check_constraints = ON; UPDATE messages SET state = 'unknown'",
             "load", "message state"),
@@ -1425,6 +1428,12 @@ fn corrupt_claim_progress_and_history_are_refused_without_writes() {
         ("INSERT INTO turns SELECT id, 0, 'tools', NULL, NULL, NULL FROM messages;
           INSERT INTO calls SELECT id, 0, 0, char(1), 'tool', '{}', NULL, NULL FROM messages",
             "both", "provider call id"),
+        ("INSERT INTO turns SELECT id, 0, 'tools', NULL, NULL, NULL FROM messages;
+          INSERT INTO calls SELECT id, 0, 0, 'p', CAST(X'80' AS TEXT), '{}', NULL, NULL FROM messages",
+            "both", "tool name"),
+        ("INSERT INTO turns SELECT id, 0, 'tools', NULL, NULL, NULL FROM messages;
+          INSERT INTO calls SELECT id, 0, 0, 'p', 'tool', CAST(X'80' AS TEXT), NULL, NULL FROM messages",
+            "both", "tool arguments"),
         ("INSERT INTO turns SELECT id, 0, 'tools', NULL, NULL, NULL FROM messages;
           INSERT INTO calls SELECT id, 0, 1, 'p', 'tool', '{}', NULL, NULL FROM messages",
             "load", "call position"),
@@ -1478,6 +1487,11 @@ fn corrupt_claim_progress_and_history_are_refused_without_writes() {
         ("INSERT INTO turns SELECT id, 0, 'tools', NULL, NULL, NULL FROM messages", "history", "tool turn without calls"),
         ("INSERT INTO turns SELECT id, 0, 'answer', 'answer', 'format', CAST(X'80' AS TEXT) FROM messages",
             "history", "continuation data"),
+        ("INSERT INTO turns SELECT id, 0, 'answer', 'answer', CAST(X'80' AS TEXT), 'opaque' FROM messages",
+            "history", "continuation format"),
+        ("INSERT INTO turns SELECT id, 0, 'tools', ' ', NULL, NULL FROM messages;
+          INSERT INTO calls SELECT id, 0, 0, 'p', 'tool', '{}', NULL, NULL FROM messages",
+            "history", "turn text"),
         ("INSERT INTO turns SELECT id, 0, 'tools', NULL, NULL, NULL FROM messages;
           INSERT INTO calls SELECT id, 0, 1, 'p', 'tool', '{}', NULL, NULL FROM messages",
             "history", "call position"),

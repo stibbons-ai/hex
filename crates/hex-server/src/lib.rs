@@ -679,8 +679,22 @@ mod tests {
         thread::spawn(move || {
             let shutdown = ShutdownSignal::install().unwrap();
             let stop = Stop::new();
-            let started = with_workers(&stop, &shutdown, None, |scope, _| {
+            let claims = ChatClaims::default();
+            let (listed, listing) = mpsc::channel();
+            let started = with_workers(&stop, &shutdown, Some(&claims), |scope, _| {
                 scope.spawn(|| assert!(shutdown.wait(Duration::from_secs(60))));
+                let (claims, shutdown) = (&claims, &shutdown);
+                scope.spawn(move || {
+                    assert!(
+                        claims
+                            .next(shutdown, CLAIM_RETRY, |_| {
+                                listed.send(()).unwrap();
+                                Ok(None)
+                            })
+                            .is_none()
+                    );
+                });
+                listing.recv_timeout(Duration::from_secs(1)).unwrap();
                 Err(ServeError::Worker(
                     "next",
                     io::Error::from_raw_os_error(libc::EAGAIN),
