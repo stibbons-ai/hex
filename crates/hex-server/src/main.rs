@@ -12,7 +12,9 @@ const USAGE: &str = "usage: hex-server --config <file>";
 fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     match args.as_slice() {
-        [flag, config_path] if flag == "--config" => hex_server::run(Path::new(config_path), None),
+        [flag, config_path] if flag == "--config" => {
+            hex_server::run(Path::new(config_path), None, &[])
+        }
         _ => {
             diagnose!("{USAGE}");
             ExitCode::from(2)

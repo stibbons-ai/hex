@@ -8,7 +8,8 @@ mod mail;
 use std::io;
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -23,21 +24,21 @@ use hex_adapters::imap::{ImapMailbox, Stop};
 use hex_adapters::intake::SqliteIntakeStore;
 use hex_adapters::secret::Secret;
 use hex_adapters::signal::ShutdownSignal;
-use hex_adapters::slack::{SlackSettings, SlackWeb, SocketMode};
+use hex_adapters::slack::{ADAPTER, SlackSettings, SlackWeb, SocketMode};
 use hex_application::{
-    AcceptMail, AnswerChat, AnswerError, Answered, ChatRequest, Clock, DispatchAborted,
-    DispatchPending, Dispatched, FailedPage, LedgerError, OperationLedger, Perform, PerformFailed,
-    RecoverRuns, Recovery, RegisterOperation, ReportStatus, Retry, RunView, StartFailed,
-    StartOperation, Started, Unrecorded,
+    AcceptMail, AnswerChat, ChatEvent, ChatRuntime, Clock, DispatchAborted, DispatchPending,
+    Dispatched, FailedPage, LedgerError, OperationLedger, Perform, PerformFailed, RecoverRuns,
+    Recovery, RegisterOperation, ReportStatus, Retry, RunView, StartFailed, StartOperation,
+    Started, Tool, Unrecorded,
 };
-use hex_domain::{OperationId, OperationName, RunId};
+use hex_domain::{ConversationId, OperationId, OperationName, RunId};
 
 /// Environment variables holding the assistant's credentials.
 const SLACK_APP_TOKEN: &str = "HEX_SLACK_APP_TOKEN";
 const SLACK_BOT_TOKEN: &str = "HEX_SLACK_BOT_TOKEN";
 const ANTHROPIC_API_KEY: &str = "HEX_ANTHROPIC_API_KEY";
-/// Admitted requests waiting for an answer; further ones are dropped until one is answered.
-const QUEUE: usize = 16;
+const ANSWER_WORKERS: usize = 4;
+const CLAIM_RETRY: Duration = Duration::from_secs(30);
 
 /// Durable operations: started, inspected and retried over the control socket and dispatched
 /// on a worker thread, first every run left pending by an earlier process. `Sync` because the
@@ -49,7 +50,11 @@ pub struct Operations<'a> {
 }
 
 /// Runs the service with the settings at `config_path` until SIGINT or SIGTERM.
-pub fn run(config_path: &Path, operations: Option<Operations<'_>>) -> ExitCode {
+pub fn run(
+    config_path: &Path,
+    operations: Option<Operations<'_>>,
+    tools: &[&(dyn Tool + Sync)],
+) -> ExitCode {
     let settings = match config::load(config_path) {
         Ok(settings) => settings,
         Err(e) => {
@@ -85,7 +90,14 @@ pub fn run(config_path: &Path, operations: Option<Operations<'_>>) -> ExitCode {
             }
         },
     };
-    match serve(&settings, &stop, mailbox, assistant.as_ref(), operations) {
+    match serve(
+        &settings,
+        &stop,
+        mailbox,
+        assistant.as_ref(),
+        operations,
+        tools,
+    ) {
         Ok(()) => {
             diagnose!("hex-server: stopped");
             ExitCode::SUCCESS
@@ -102,6 +114,7 @@ struct Assistant<'a> {
     slack: SlackWeb,
     model: Anthropic,
     store: SqliteConversationStore,
+    claims: ChatClaims,
 }
 
 impl<'a> Assistant<'a> {
@@ -122,62 +135,136 @@ impl<'a> Assistant<'a> {
             slack: SlackWeb::new(&settings.slack.api, bot, tls.as_ref()),
             model: Anthropic::new(&settings.model, key, tls.as_ref()),
             store: SqliteConversationStore::open(state)?,
+            claims: ChatClaims::default(),
             slack_settings: &settings.slack,
             app,
             tls,
         })
     }
 
-    /// Receives Slack events on this thread until shutdown, queueing admitted requests.
-    fn receive(&self, queue: SyncSender<ChatRequest>, shutdown: &ShutdownSignal) {
+    fn receive(&self, shutdown: &ShutdownSignal) {
         let socket_mode = SocketMode {
             settings: self.slack_settings,
             app: &self.app,
             tls: self.tls.as_ref(),
             shutdown,
+            channel: &self.slack,
         };
         diagnose!("hex-server: slack: connecting over Socket Mode");
-        socket_mode.run(&|request| match queue.try_send(request) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                diagnose!("hex-server: assistant: request dropped: {QUEUE} already waiting");
+        socket_mode.run(&|request| {
+            if self.store.accept(request)? {
+                self.claims.accepted();
+            } else {
+                diagnose!("hex-server: assistant: duplicate message ignored");
             }
-            Err(TrySendError::Disconnected(_)) => {
-                diagnose!("hex-server: assistant: request dropped: not answering");
-            }
+            Ok(())
         });
     }
 
-    /// Answers queued requests one at a time until the queue closes or shutdown.
-    fn answer(&self, requests: Receiver<ChatRequest>, shutdown: &ShutdownSignal) {
-        let answer = AnswerChat::new(&self.store, &self.model, &self.slack);
-        while let Ok(request) = requests.recv() {
-            if shutdown.wait(Duration::ZERO) {
-                break;
-            }
-            match answer.answer(&request) {
-                Some(answered) => report_answer(answered),
-                None => diagnose!("hex-server: assistant: duplicate message ignored"),
+    fn answer(&self, shutdown: &ShutdownSignal, tools: &[&(dyn Tool + Sync)]) {
+        let tools: Vec<&dyn Tool> = tools.iter().map(|&tool| tool as &dyn Tool).collect();
+        let runtime = LiveChat(shutdown);
+        let answer = AnswerChat::new(&self.store, &self.model, &self.slack, &tools, &runtime);
+        let settings = self.slack_settings;
+        loop {
+            let mut active = self.claims.lock();
+            let message = loop {
+                if active.stopped || shutdown.wait(Duration::ZERO) {
+                    return;
+                }
+                match self.store.claim(
+                    ADAPTER,
+                    &settings.team,
+                    &settings.main_channel,
+                    &active.busy,
+                ) {
+                    Ok(Some(message)) => {
+                        let key = ConversationId::derive(&message.conversation);
+                        active.busy.push(key);
+                        drop(active);
+                        break Some((key, message));
+                    }
+                    Ok(None) => {
+                        active = self
+                            .claims
+                            .changed
+                            .wait(active)
+                            .unwrap_or_else(PoisonError::into_inner)
+                    }
+                    Err(e) => {
+                        drop(active);
+                        diagnose!("hex-server: assistant: cannot list pending messages: {e}");
+                        if shutdown.wait(CLAIM_RETRY) {
+                            return;
+                        }
+                        break None;
+                    }
+                }
+            };
+            if let Some((key, message)) = message {
+                answer.run(&message);
+                self.claims.release(key);
             }
         }
     }
 }
 
-/// Logs what answering a request did, without its content.
-fn report_answer(answered: Answered) {
-    if let Some(e) = answered.typing_error {
-        diagnose!("hex-server: assistant: typing indication failed: {e}");
+#[derive(Default)]
+struct ChatClaims {
+    active: Mutex<ActiveChats>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct ActiveChats {
+    stopped: bool,
+    busy: Vec<ConversationId>,
+}
+
+impl ChatClaims {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ActiveChats> {
+        self.active.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    match answered.answer {
-        Ok(()) => {}
-        Err(AnswerError::Store(e)) => {
-            diagnose!("hex-server: assistant: conversation storage failed: {e}")
+
+    fn accepted(&self) {
+        // Serialize the notification with idle workers checking the store and going to sleep.
+        let _active = self.lock();
+        self.changed.notify_one();
+    }
+
+    fn release(&self, key: ConversationId) {
+        let mut active = self.lock();
+        let position = active
+            .busy
+            .iter()
+            .position(|busy| *busy == key)
+            .expect("live claim");
+        active.busy.swap_remove(position);
+        self.changed.notify_one();
+    }
+
+    fn stop(&self) {
+        self.lock().stopped = true;
+        self.changed.notify_all();
+    }
+}
+
+struct LiveChat<'a>(&'a ShutdownSignal);
+
+impl ChatRuntime for LiveChat<'_> {
+    fn stopped(&self, wait: Duration) -> bool {
+        self.0.wait(wait)
+    }
+
+    fn report(&self, event: ChatEvent) {
+        match event {
+            ChatEvent::Retrying(failure) => diagnose!("hex-server: assistant: retrying: {failure}"),
+            ChatEvent::Terminal(failure) => diagnose!("hex-server: assistant: terminal: {failure}"),
+            ChatEvent::TypingFailed(e) => {
+                diagnose!("hex-server: assistant: typing indication failed: {e}")
+            }
+            ChatEvent::ReplyPosted => diagnose!("hex-server: assistant: reply posted"),
         }
-        Err(AnswerError::Model(e)) => diagnose!("hex-server: assistant: no answer: {e}"),
-    }
-    match answered.reply {
-        Ok(()) => diagnose!("hex-server: assistant: reply posted"),
-        Err(e) => diagnose!("hex-server: assistant: reply not posted: {e}"),
     }
 }
 
@@ -187,6 +274,7 @@ fn serve(
     mailbox: Option<(&MailboxSettings, ImapMailbox<'_>)>,
     assistant: Option<&Assistant<'_>>,
     operations: Option<Operations<'_>>,
+    tools: &[&(dyn Tool + Sync)],
 ) -> Result<(), ()> {
     let socket = settings.socket.as_path().display();
     // Before binding, so a signal as soon as the socket exists still shuts down cleanly.
@@ -208,77 +296,81 @@ fn serve(
         .map_err(|e| diagnose!("hex-server: control socket {socket}: {e}"))?;
     let status = ReportStatus::start();
     diagnose!("hex-server: serving status on {socket}");
-    let served = with_workers(stop, &shutdown, |scope, wake_extraction| {
-        if let Some(assistant) = assistant {
-            let (queue, requests) = mpsc::sync_channel(QUEUE);
-            let shutdown = &shutdown;
-            start_worker(scope, "Slack receiver", move || {
-                assistant.receive(queue, shutdown)
-            })?;
-            start_worker(scope, "Slack answerer", move || {
-                assistant.answer(requests, shutdown)
-            })?;
-        }
-        if let Some((store, imap, mailbox, state)) = &mail {
-            let (wake, woken) = mpsc::sync_channel(1);
-            start_worker(scope, "Document extraction", move || {
-                extraction::run(
-                    state,
-                    store,
-                    woken,
-                    stop,
-                    extraction::RETRY,
-                    &SystemClock,
-                    settings.document_retention,
-                );
-            })?;
-            let acceptance_wake = wake.clone();
-            *wake_extraction = Some(wake);
-            diagnose!("hex-server: accepting mail from INBOX");
-            start_worker(scope, "mail watcher", move || {
-                let intake = extraction::WakeOnAcceptance {
-                    store,
-                    wake: acceptance_wake,
-                };
-                let source = imap.source();
-                let accept = AcceptMail::new(
-                    &intake,
-                    &SystemClock,
-                    &source,
-                    mailbox.category,
-                    mailbox.max_bytes,
-                );
-                mail::watch(imap, &accept, stop);
-            })?;
-        }
-        match operations {
-            None => endpoint.serve(&status, None, None, &shutdown),
-            Some(operations) => {
-                // One pending wake-up suffices: each pass reads every pending run.
-                let (wake, woken) = mpsc::sync_channel(1);
-                start_worker(scope, "operations dispatcher", move || {
-                    let dispatch = DispatchPending::new(
-                        operations.ledger,
-                        operations.perform,
-                        operations.clock,
-                    );
-                    // Recovery is the first pass; it ends once the last wake handle is gone.
-                    loop {
-                        report(dispatch.dispatch());
-                        if woken.recv().is_err() {
-                            break;
-                        }
-                    }
-                })?;
-                let waking = Waking {
-                    operations: &operations,
-                    wake,
-                };
-                endpoint.serve(&status, Some(&waking), Some(&waking), &shutdown)
+    let served = with_workers(
+        stop,
+        &shutdown,
+        assistant.map(|a| &a.claims),
+        |scope, wake_extraction| {
+            if let Some(assistant) = assistant {
+                let shutdown = &shutdown;
+                for _ in 0..ANSWER_WORKERS {
+                    start_worker(scope, "Slack answerer", move || {
+                        assistant.answer(shutdown, tools)
+                    })?;
+                }
+                start_worker(scope, "Slack receiver", move || assistant.receive(shutdown))?;
             }
-        }
-        .map_err(ServeError::Control)
-    });
+            if let Some((store, imap, mailbox, state)) = &mail {
+                let (wake, woken) = mpsc::sync_channel(1);
+                start_worker(scope, "Document extraction", move || {
+                    extraction::run(
+                        state,
+                        store,
+                        woken,
+                        stop,
+                        extraction::RETRY,
+                        &SystemClock,
+                        settings.document_retention,
+                    );
+                })?;
+                let acceptance_wake = wake.clone();
+                *wake_extraction = Some(wake);
+                diagnose!("hex-server: accepting mail from INBOX");
+                start_worker(scope, "mail watcher", move || {
+                    let intake = extraction::WakeOnAcceptance {
+                        store,
+                        wake: acceptance_wake,
+                    };
+                    let source = imap.source();
+                    let accept = AcceptMail::new(
+                        &intake,
+                        &SystemClock,
+                        &source,
+                        mailbox.category,
+                        mailbox.max_bytes,
+                    );
+                    mail::watch(imap, &accept, stop);
+                })?;
+            }
+            match operations {
+                None => endpoint.serve(&status, None, None, &shutdown),
+                Some(operations) => {
+                    // One pending wake-up suffices: each pass reads every pending run.
+                    let (wake, woken) = mpsc::sync_channel(1);
+                    start_worker(scope, "operations dispatcher", move || {
+                        let dispatch = DispatchPending::new(
+                            operations.ledger,
+                            operations.perform,
+                            operations.clock,
+                        );
+                        // Recovery is the first pass; it ends once the last wake handle is gone.
+                        loop {
+                            report(dispatch.dispatch());
+                            if woken.recv().is_err() {
+                                break;
+                            }
+                        }
+                    })?;
+                    let waking = Waking {
+                        operations: &operations,
+                        wake,
+                    };
+                    endpoint.serve(&status, Some(&waking), Some(&waking), &shutdown)
+                }
+            }
+            .map_err(ServeError::Control)
+        },
+    );
     drop(endpoint);
     served.map_err(|error| match error {
         ServeError::Worker(name, e) => diagnose!("hex-server: cannot start {name} worker: {e}"),
@@ -305,6 +397,7 @@ fn start_worker<'scope>(
 fn with_workers<'env>(
     stop: &Stop,
     shutdown: &ShutdownSignal,
+    claims: Option<&ChatClaims>,
     start_and_serve: impl for<'scope> FnOnce(
         &'scope thread::Scope<'scope, 'env>,
         &mut Option<SyncSender<()>>,
@@ -316,6 +409,9 @@ fn with_workers<'env>(
         // Keep this inside the scope, before joining even a partially started service.
         stop.trigger();
         shutdown.raise();
+        if let Some(claims) = claims {
+            claims.stop();
+        }
         if let Some(wake) = wake_extraction {
             let _ = wake.try_send(());
         }
@@ -433,7 +529,7 @@ mod tests {
         thread::spawn(move || {
             let shutdown = ShutdownSignal::install().unwrap();
             let stop = Stop::new();
-            let started = with_workers(&stop, &shutdown, |scope, _| {
+            let started = with_workers(&stop, &shutdown, None, |scope, _| {
                 scope.spawn(|| assert!(shutdown.wait(Duration::from_secs(60))));
                 Err(ServeError::Worker(
                     "next",
