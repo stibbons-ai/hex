@@ -9,8 +9,9 @@ use std::{env, fs};
 
 use hex_adapters::{clock::SystemClock, diagnose, mime::MimeEmail};
 use hex_application::{
-    CandidatePart, Document, DocumentStore, DocumentStoreError, ExtractDocuments, Extraction,
-    IntakeWork, LedgerError, PendingIntakeRow, ReadEmail, StoredDocument, UnreadableEmail,
+    CandidatePart, Document, DocumentReadError, DocumentStore, DocumentStoreError,
+    ExtractDocuments, Extraction, IntakeWork, LedgerError, PendingIntakeRow, ReadEmail,
+    StoredDocument, UnreadableEmail,
 };
 use hex_domain::{
     DocumentId, IntakeFailure, IntakeId, IntakeState, OccurredAt, PartPosition, RunId,
@@ -232,7 +233,11 @@ impl DocumentStore for MemoryDocuments {
         }
     }
 
-    fn get(&self, id: DocumentId) -> Result<Option<StoredDocument>, LedgerError> {
+    fn get(&self, id: DocumentId) -> Result<Option<StoredDocument>, DocumentReadError> {
         Ok(self.0.borrow().get(&id).cloned())
+    }
+
+    fn purge_through(&self, _cutoff: OccurredAt) -> Result<usize, LedgerError> {
+        unreachable!("the eval never expires Documents")
     }
 }
