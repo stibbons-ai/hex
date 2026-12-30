@@ -441,9 +441,13 @@ impl Service {
 }
 
 impl Service {
-    pub fn stop(self) {
+    pub fn terminate(&self) {
         // SAFETY: plain kill(2) on our own child's pid.
         assert_eq!(unsafe { libc::kill(self.pid(), libc::SIGTERM) }, 0);
+    }
+
+    pub fn stop(self) {
+        self.terminate();
         assert_eq!(self.exit_code(), Some(0));
     }
 }

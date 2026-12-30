@@ -7,7 +7,7 @@
 
 use std::fmt;
 use std::io;
-use std::sync::mpsc::{TrySendError, sync_channel};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -369,18 +369,17 @@ impl SocketMode<'_> {
     fn run_with(&self, accept: &dyn Fn(&ChatRequest) -> Result<(), LedgerError>, silence: Silence) {
         thread::scope(|scope| {
             let (send, receive) = sync_channel(4);
-            scope.spawn(move || {
+            if let Err(error) = thread::Builder::new().spawn_scoped(scope, move || {
                 for conversation in receive {
                     self.apologize(&conversation);
                 }
-            });
+            }) {
+                diagnose!("hex-server: slack: cannot start acceptance apology worker: {error}");
+            }
             let hand_off = |conversation| {
-                if let Err(
-                    TrySendError::Full(conversation) | TrySendError::Disconnected(conversation),
-                ) = send.try_send(conversation)
-                {
-                    self.apologize(&conversation);
-                }
+                hand_off_apology(&send, conversation, |conversation| {
+                    self.apologize(conversation)
+                });
             };
             let agent = http::agent(self.tls, API_DEADLINE);
             let mut dialer = Dialer::default();
@@ -593,6 +592,18 @@ impl SocketMode<'_> {
     }
 }
 
+fn hand_off_apology(
+    send: &SyncSender<Conversation>,
+    conversation: Conversation,
+    apologize: impl FnOnce(&Conversation),
+) {
+    if let Err(TrySendError::Full(conversation) | TrySendError::Disconnected(conversation)) =
+        send.try_send(conversation)
+    {
+        apologize(&conversation);
+    }
+}
+
 /// What a quiet connection does next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Liveness {
@@ -692,6 +703,8 @@ mod tests {
         }
 
         let events = RefCell::new(Vec::new());
+        let (send, receive) = sync_channel(4);
+        drop(receive);
         let envelope = serde_json::json!({
             "envelope_id":"e1", "type":"events_api", "payload":payload(dm(serde_json::json!({}))),
         })
@@ -713,8 +726,10 @@ mod tests {
                     Err(LedgerError::InUse)
                 },
                 &|conversation| {
-                    assert_eq!(conversation.root.as_str(), "1.000200");
-                    events.borrow_mut().push("apologize");
+                    hand_off_apology(&send, conversation, |conversation| {
+                        assert_eq!(conversation.root.as_str(), "1.000200");
+                        events.borrow_mut().push("apologize");
+                    });
                 },
             );
             if ack_fails {

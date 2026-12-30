@@ -999,8 +999,13 @@ fn a_full_apology_queue_posts_directly_and_drains_on_shutdown() {
     }
     let posts = peer.wait_for_within("/api/chat.postMessage", 2, Duration::from_secs(4));
     assert_eq!(posts[1].body["thread_ts"], "6.1");
+    service.terminate();
+    assert!(matches!(
+        slack.socket.read().unwrap(),
+        tungstenite::Message::Close(_)
+    ));
     release.send(()).unwrap();
-    service.stop();
+    assert_eq!(service.exit_code(), Some(0));
     let posts = peer.seen("/api/chat.postMessage");
     let mut roots = posts
         .iter()

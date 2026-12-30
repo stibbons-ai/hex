@@ -82,6 +82,27 @@ fn frozen_v1(dir: &TempDir) {
 }
 
 #[test]
+fn claims_report_a_recorded_failure_after_reopening() {
+    let dir = private_dir();
+    let question = request("1.1", "1.1", "question");
+    {
+        let store = SqliteConversationStore::open(dir.path()).unwrap();
+        assert!(store.accept(&question).unwrap());
+    }
+    {
+        let store = SqliteConversationStore::open(dir.path()).unwrap();
+        let pending = claim(&store, &question.conversation, &[]).unwrap();
+        assert_eq!(pending.id, question.id());
+        assert!(!pending.failure_recorded);
+        store.record_failure(question.id()).unwrap();
+    }
+    let store = SqliteConversationStore::open(dir.path()).unwrap();
+    let pending = claim(&store, &question.conversation, &[]).unwrap();
+    assert_eq!(pending.id, question.id());
+    assert!(pending.failure_recorded);
+}
+
+#[test]
 fn reopening_keeps_first_text_root_and_processing_order() {
     let dir = private_dir();
     let root = request("2.1", "2.1", "first <&>\n");

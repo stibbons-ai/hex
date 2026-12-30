@@ -17,11 +17,14 @@ struct Peer {
     record_failures: Cell<usize>,
     close_failures: Cell<usize>,
     load_failures: Cell<usize>,
+    load_failures_after_count: usize,
     history_failures: Cell<usize>,
     outcome_failures: Cell<usize>,
     ambiguous: Cell<Option<Write>>,
     reservations: RefCell<Vec<u32>>,
     stop_at: Option<Duration>,
+    stop_at_wait: Option<usize>,
+    descriptions: Option<Cell<usize>>,
     tool_unavailable: bool,
     typing_fails: bool,
     post_fails: bool,
@@ -234,6 +237,13 @@ impl LanguageModel for Peer {
 
 impl Tool for Peer {
     fn description(&self) -> &ToolDescription {
+        if let Some(reads) = &self.descriptions {
+            assert_eq!(
+                reads.replace(reads.get() + 1),
+                0,
+                "tool metadata read twice"
+            );
+        }
         static DESCRIPTION: ToolDescription = ToolDescription {
             name: "tool",
             description: "test",
@@ -294,7 +304,9 @@ impl ChatRuntime for Peer {
             return false;
         }
         self.waits.borrow_mut().push(wait);
-        self.stop_on_wait || self.stop_at == Some(wait)
+        self.stop_on_wait
+            || self.stop_at == Some(wait)
+            || self.stop_at_wait == Some(self.waits.borrow().len())
     }
 
     fn report(&self, event: ChatEvent) {
@@ -306,6 +318,9 @@ impl Peer {
     fn after_write(&self, write: Write) -> Result<(), LedgerError> {
         if self.ambiguous.get() == Some(write) {
             self.ambiguous.set(None);
+            if write == Write::Count {
+                self.load_failures.set(self.load_failures_after_count);
+            }
             Err(LedgerError::InUse)
         } else {
             Ok(())
@@ -314,16 +329,12 @@ impl Peer {
 
     fn run(&self, models: impl IntoIterator<Item = Result<ModelTurn, ModelError>>) -> MessageId {
         self.models.borrow_mut().extend(models);
-        let conversation = Conversation {
-            adapter: ChatAdapter::new("slack"),
-            workspace: ChatId::parse("T1").unwrap(),
-            channel: ChatId::parse("D1").unwrap(),
-            root: MessageTs::parse("1.2").unwrap(),
-        };
+        let conversation = conversation();
         let id = MessageId::derive(&conversation, &conversation.root);
         AnswerChat::new(self, self, self, &[self], self).run(&ClaimedMessage {
             id,
             conversation: conversation.clone(),
+            failure_recorded: self.failed.get(),
         });
         assert!(self.models.borrow().is_empty());
         for (root, _) in &*self.replies.borrow() {
@@ -342,6 +353,55 @@ impl Peer {
         assert_eq!(replies[0].1.as_str(), reply);
         assert!(self.closed.get());
     }
+}
+
+fn conversation() -> Conversation {
+    Conversation {
+        adapter: ChatAdapter::new("slack"),
+        workspace: ChatId::parse("T1").unwrap(),
+        channel: ChatId::parse("D1").unwrap(),
+        root: MessageTs::parse("1.2").unwrap(),
+    }
+}
+
+#[test]
+fn tool_metadata_is_not_read_again_when_dispatching_a_call() {
+    let peer = Peer {
+        descriptions: Some(Cell::new(0)),
+        models: RefCell::new(VecDeque::from([
+            Ok(tools(&["tool"])),
+            Ok(answer()),
+            Ok(answer()),
+        ])),
+        ..Peer::default()
+    };
+    let tools: [&dyn Tool; 1] = [&peer];
+    let chat = AnswerChat::new(&peer, &peer, &peer, &tools, &peer);
+    let conversation = conversation();
+    let first = MessageId::derive(&conversation, &conversation.root);
+    chat.run(&ClaimedMessage {
+        id: first,
+        conversation: conversation.clone(),
+        failure_recorded: false,
+    });
+    peer.assert_reply("answer");
+    assert_eq!(*peer.calls.borrow(), [ToolCallId::derive(first, 0, 0)]);
+    assert_eq!(*peer.reservations.borrow(), [1; 4]);
+
+    // Present the next question in the same Conversation with fresh progress.
+    peer.closed.set(false);
+    peer.attempts.set(0);
+    peer.turns.borrow_mut().clear();
+    peer.replies.borrow_mut().clear();
+    chat.run(&ClaimedMessage {
+        id: MessageId::derive(&conversation, &MessageTs::parse("1.3").unwrap()),
+        conversation,
+        failure_recorded: false,
+    });
+    peer.assert_reply("answer");
+    assert_eq!(peer.calls.borrow().len(), 1);
+    assert_eq!(*peer.reservations.borrow(), [1; 6]);
+    assert!(peer.models.borrow().is_empty());
 }
 
 #[test]
@@ -571,6 +631,54 @@ fn recorded_apology_waits_for_a_durable_reservation() {
         );
         assert_eq!(*peer.post_attempts.borrow(), [if resumed { 4 } else { 1 }]);
         peer.assert_reply(FAILURE_REPLY);
+    }
+}
+
+#[test]
+fn recorded_failure_with_unreadable_progress_never_posts_uncounted() {
+    for (used, posts) in [(4, &[][..]), (3, &[4][..])] {
+        let peer = Peer {
+            failed: Cell::new(true),
+            attempts: Cell::new(used),
+            load_failures: Cell::new(4),
+            record_failures: Cell::new(4),
+            ..Peer::default()
+        };
+        peer.run([]);
+        assert_eq!(*peer.post_attempts.borrow(), posts, "attempts used: {used}");
+        assert_eq!(*peer.reservations.borrow(), posts);
+        assert_eq!(peer.record_failures.get(), 0);
+        assert!(peer.closed.get());
+        assert!(
+            peer.replies
+                .borrow()
+                .iter()
+                .all(|(_, reply)| reply.as_str() == FAILURE_REPLY)
+        );
+    }
+}
+
+#[test]
+fn recorded_apology_reloads_a_reservation_that_applied_but_errored() {
+    for (load_failures, stop_at_wait, waits, closed) in [
+        (0, None, &([9, 1, 3, 9, 30])[..], true),
+        (4, None, &[9, 1, 3, 9, 30, 1, 3, 9, 30], true),
+        (4, Some(6), &[9, 1, 3, 9, 30, 1], false),
+    ] {
+        let peer = Peer {
+            failed: Cell::new(true),
+            attempts: Cell::new(3),
+            count_failures: Cell::new(3),
+            ambiguous: Cell::new(Some(Write::Count)),
+            load_failures_after_count: load_failures,
+            stop_at_wait,
+            ..Peer::default()
+        };
+        peer.run([]);
+        assert_eq!(*peer.reservations.borrow(), [4]);
+        assert!(peer.replies.borrow().is_empty());
+        assert_eq!(peer.closed.get(), closed);
+        assert_eq!(peer.waits(), waits);
     }
 }
 

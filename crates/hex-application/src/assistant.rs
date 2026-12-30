@@ -241,11 +241,14 @@ impl<'a> AnswerChat<'a> {
         };
         self.runtime.report(ChatEvent::Terminal(failure));
         match self.storage(|| self.store.record_failure(message.id)) {
-            Ok(attempts) => return self.post_apology(message, attempts),
+            Ok(attempts) => return self.post_apology(message, Some(attempts)),
             Err(Halt::Stopped) => return,
             Err(Halt::Failed(failure)) => {
                 self.runtime.report(ChatEvent::Terminal(failure));
             }
+        }
+        if message.failure_recorded {
+            return self.post_apology(message, None);
         }
         // Storage is down: take responsibility for one best-effort apology, then only repair state.
         if self.runtime.stopped(Duration::ZERO) {
@@ -265,7 +268,7 @@ impl<'a> AnswerChat<'a> {
                 ChatState::Working { turns, pending } => (turns, pending),
                 ChatState::Replying(Some(text)) => return self.post(message, attempts, &text),
                 ChatState::Replying(None) => {
-                    self.post_apology(message, attempts);
+                    self.post_apology(message, Some(attempts));
                     return Ok(());
                 }
             };
@@ -278,14 +281,12 @@ impl<'a> AnswerChat<'a> {
                 call,
             }) = pending
             {
-                let outcome = match self
-                    .tools
-                    .iter()
-                    .find(|t| t.description().name == call.name)
-                {
-                    Some(tool) => self.effect(message.id, attempts, || {
+                let outcome = match self.descriptions.iter().position(|d| d.name == call.name) {
+                    Some(index) => self.effect(message.id, attempts, || {
                         let id = ToolCallId::derive(message.id, turn, position);
-                        tool.run(id, &call.arguments).map_err(|_| ChatFailure::Tool)
+                        self.tools[index]
+                            .run(id, &call.arguments)
+                            .map_err(|_| ChatFailure::Tool)
                     })?,
                     None => ToolOutcome::Failed("This tool is not available.".into()),
                 };
@@ -313,31 +314,28 @@ impl<'a> AnswerChat<'a> {
         }
     }
 
-    fn post_apology(&self, message: &ClaimedMessage, mut attempts: u32) {
+    fn post_apology(&self, message: &ClaimedMessage, mut attempts: Option<u32>) {
         let apology = failure_reply();
         loop {
-            match self.post(message, attempts, &apology) {
-                Ok(()) | Err(Halt::Stopped) => return,
-                Err(Halt::Failed(failure)) => self.runtime.report(ChatEvent::Terminal(failure)),
+            if let Some(used) = attempts.take() {
+                match self.post(message, used, &apology) {
+                    Ok(()) | Err(Halt::Stopped) => return,
+                    Err(Halt::Failed(failure)) => self.runtime.report(ChatEvent::Terminal(failure)),
+                }
             }
-            loop {
-                if self.runtime.stopped(STORE_RECOVERY) {
-                    return;
-                }
-                match self.storage(|| self.store.load(message.id)) {
-                    Ok(ChatProgress {
-                        attempts: used,
-                        state: ChatState::Replying(None),
-                    }) => {
-                        attempts = used;
-                        break;
-                    }
-                    Ok(_) => self.runtime.report(ChatEvent::Retrying(ChatFailure::Store(
-                        LedgerError::Corrupt("recorded apology"),
-                    ))),
-                    Err(Halt::Stopped) => return,
-                    Err(Halt::Failed(failure)) => self.runtime.report(ChatEvent::Retrying(failure)),
-                }
+            if self.runtime.stopped(STORE_RECOVERY) {
+                return;
+            }
+            match self.storage(|| self.store.load(message.id)) {
+                Ok(ChatProgress {
+                    attempts: used,
+                    state: ChatState::Replying(None),
+                }) => attempts = Some(used),
+                Ok(_) => self.runtime.report(ChatEvent::Retrying(ChatFailure::Store(
+                    LedgerError::Corrupt("recorded apology"),
+                ))),
+                Err(Halt::Stopped) => return,
+                Err(Halt::Failed(failure)) => self.runtime.report(ChatEvent::Retrying(failure)),
             }
         }
     }

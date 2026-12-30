@@ -178,9 +178,10 @@ of recorded questions are ignored. The loop can run tools, but none are enabled 
 - Only a plain message from that user, in the `main_channel` DM in the configured workspace,
   can reach the model. Hex commits admitted questions before acknowledging them to Slack.
   If acceptance fails, hex acknowledges and queues one best-effort apology in the original
-  thread. The queue holds four; if full, the receiver posts directly. Shutdown drains the
-  queue, with each post bounded by its deadline. If both commit and verification fail,
-  Slack may receive the apology and later an answer if the question did commit.
+  thread. If the four-slot queue is full or its worker cannot start, the receiver posts
+  directly. Shutdown drains the queue, with each post bounded by its deadline. If both commit
+  and verification fail, Slack may receive the apology and later an answer if the question
+  did commit.
   Other users, channels, bots, edits and workspaces are neither stored nor sent to the model.
   Denials log the reason, not the content. The model gets `&`,
   `<` and `>` as typed (Slack's `&amp;`, `&lt;` and `&gt;` decoded); mentions and links stay in
