@@ -297,14 +297,32 @@ fn stop_sequence_returns_an_answer() {
 fn invalid_local_tool_history_and_schema_never_reach_the_provider() {
     let (listener, api) = untouched();
     let model = model(Url::http(&api).unwrap(), "m");
-    for (continuation, arguments, outcome, schema) in [
-        (Some("["), "{}", Some("ok"), "{}"),
-        (Some("{}"), "{}", Some("ok"), "{}"),
-        (None, "{}", None, "{}"),
-        (None, "[]", Some("ok"), "{}"),
-        (None, "{}", Some("ok"), "[]"),
-        (None, "{broken", Some("ok"), "{}"),
-        (None, "{}", Some("ok"), "{broken"),
+    let broken_array = format!("[\"{LEAK}\"");
+    let array = r#"["SENTINEL-provider-text"]"#;
+    let object = format!("{{\"{LEAK}\":null}}");
+    let broken_object = r#"{"SENTINEL-provider-text""#;
+    let history_error = (
+        ModelError::InvalidHistory,
+        "recorded conversation cannot be sent to the model",
+    );
+    let tool_error = (
+        ModelError::InvalidTool,
+        "tool description cannot be sent to the model",
+    );
+    for (continuation, arguments, outcome, schema, (expected, display)) in [
+        (
+            Some(broken_array.as_str()),
+            "{}",
+            Some("ok"),
+            "{}",
+            history_error,
+        ),
+        (Some(object.as_str()), "{}", Some("ok"), "{}", history_error),
+        (None, object.as_str(), None, "{}", history_error),
+        (None, array, Some("ok"), "{}", history_error),
+        (None, "{}", Some("ok"), array, tool_error),
+        (None, broken_object, Some("ok"), "{}", history_error),
+        (None, "{}", Some("ok"), broken_object, tool_error),
     ] {
         let history = [
             question(),
@@ -330,10 +348,11 @@ fn invalid_local_tool_history_and_schema_never_reach_the_provider() {
             description: "fixture",
             schema,
         };
-        assert_eq!(
-            model.turn(&history, &[&tool]),
-            Err(ModelError::InvalidResponse)
-        );
+        let error = model.turn(&history, &[&tool]).unwrap_err();
+        assert_eq!(error, expected);
+        assert_eq!(error.to_string(), display);
+        assert!(!error.is_retryable());
+        assert!(!format!("{error} {error:?}").contains(LEAK));
     }
     assert_eq!(connections(&listener), 0);
 }

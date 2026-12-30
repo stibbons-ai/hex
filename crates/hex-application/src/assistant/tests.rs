@@ -411,6 +411,75 @@ fn tool_metadata_is_not_read_again_when_dispatching_a_call() {
 }
 
 #[test]
+fn dispatches_to_the_named_tool_and_records_its_own_outcome() {
+    struct NamedTool<'a> {
+        description: ToolDescription,
+        outcome: ToolOutcome,
+        calls: &'a RefCell<Vec<(&'static str, ToolCallId, String)>>,
+    }
+
+    impl Tool for NamedTool<'_> {
+        fn description(&self) -> &ToolDescription {
+            &self.description
+        }
+
+        fn run(&self, id: ToolCallId, arguments: &str) -> Result<ToolOutcome, ToolUnavailable> {
+            self.calls
+                .borrow_mut()
+                .push((self.description.name, id, arguments.into()));
+            Ok(self.outcome.clone())
+        }
+    }
+
+    let calls = RefCell::new(Vec::new());
+    let make_tool = |name, outcome| NamedTool {
+        description: ToolDescription {
+            name,
+            description: "fixture",
+            schema: "{}",
+        },
+        outcome,
+        calls: &calls,
+    };
+    let first = make_tool("first", ToolOutcome::Succeeded("first result".into()));
+    let second = make_tool("second", ToolOutcome::Failed("second result".into()));
+    let peer = Peer {
+        models: RefCell::new(VecDeque::from([
+            Ok(tools(&["second", "first"])),
+            Ok(answer()),
+        ])),
+        ..Peer::default()
+    };
+    let conversation = conversation();
+    let id = MessageId::derive(&conversation, &conversation.root);
+    AnswerChat::new(&peer, &peer, &peer, &[&first, &second], &peer)
+        .run(&ClaimedMessage { id, conversation });
+
+    assert_eq!(
+        *calls.borrow(),
+        [
+            (
+                "second",
+                ToolCallId::derive(id, 0, 0),
+                r#"{"index":0}"#.into()
+            ),
+            (
+                "first",
+                ToolCallId::derive(id, 0, 1),
+                r#"{"index":1}"#.into()
+            ),
+        ]
+    );
+    let seen = peer.seen.borrow();
+    let ChatMessage::Turn(Turn::Tools { calls, .. }) = &seen[1][1] else {
+        panic!("expected tool outcomes in the next model request")
+    };
+    assert_eq!(calls.as_slice()[0].outcome.as_ref(), Some(&second.outcome));
+    assert_eq!(calls.as_slice()[1].outcome.as_ref(), Some(&first.outcome));
+    peer.assert_reply("answer");
+}
+
+#[test]
 fn runs_ordered_calls_and_returns_business_and_unknown_tool_failures() {
     let peer = Peer::default();
     let id = peer.run([Ok(tools(&["tool", "tool", "unknown"])), Ok(answer())]);
@@ -559,14 +628,40 @@ fn shutdown_and_restart_during_unrecordable_failure_never_post() {
 
 #[test]
 fn terminal_post_failure_closes_and_never_switches_to_an_apology() {
-    let peer = Peer {
-        post_fails: true,
-        close_failures: Cell::new(4),
-        ..Peer::default()
-    };
-    peer.run([Ok(answer())]);
-    assert_eq!(peer.waits(), [1, 3, 9, 30]);
-    peer.assert_reply("answer");
+    for (failed, want) in [(false, "answer"), (true, FAILURE_REPLY)] {
+        let peer = Peer {
+            turns: RefCell::new(if failed {
+                vec![]
+            } else {
+                vec![Turn::Answer {
+                    text: text("answer"),
+                    continuation: None,
+                }]
+            }),
+            failed: Cell::new(failed),
+            post_fails: true,
+            close_failures: Cell::new(4),
+            ..Peer::default()
+        };
+        peer.run([]);
+        assert_eq!(peer.waits(), [1, 3, 9, 30]);
+        peer.assert_reply(want);
+        let events = peer.events.borrow();
+        let finished: Vec<_> = events
+            .iter()
+            .filter(|event| matches!(event, ChatEvent::ReplyPosted | ChatEvent::Terminal(_)))
+            .collect();
+        assert!(
+            matches!(
+                finished.as_slice(),
+                [
+                    ChatEvent::Terminal(ChatFailure::Post(ChannelError::Status(404))),
+                    ChatEvent::Terminal(ChatFailure::Store(_))
+                ]
+            ),
+            "{want}: {events:?}"
+        );
+    }
 }
 
 #[test]
@@ -753,6 +848,26 @@ fn decided_replies_respect_the_durable_post_budget() {
             assert!(peer.closed.get());
             assert_eq!(*peer.post_attempts.borrow(), counts);
             assert_eq!(peer.waits(), waits);
+            let events = peer.events.borrow();
+            let finished: Vec<_> = events
+                .iter()
+                .filter(|event| matches!(event, ChatEvent::ReplyPosted | ChatEvent::Terminal(_)))
+                .collect();
+            assert!(
+                matches!(
+                    (used, failures, finished.as_slice()),
+                    (4, _, [ChatEvent::Terminal(ChatFailure::Attempts)])
+                        | (
+                            _,
+                            4,
+                            [ChatEvent::Terminal(ChatFailure::Post(
+                                ChannelError::Status(503)
+                            ))]
+                        )
+                        | (0 | 3, 0 | 1, [ChatEvent::ReplyPosted])
+                ),
+                "{want}, attempts already used: {used}, failures: {failures}, events: {events:?}"
+            );
             assert!(
                 peer.replies
                     .borrow()

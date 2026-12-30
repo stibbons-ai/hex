@@ -909,6 +909,137 @@ fn damaged_conversation(damage: Damage) {
 }
 
 #[test]
+fn broken_history_and_broken_provider_replies_have_distinct_diagnostics() {
+    let ws = WsPeer::start();
+    let messages = "/v1/messages";
+    let posts = "/api/chat.postMessage";
+    let peer = HttpPeer::scripted(ws.port, move |request| {
+        (request.path == messages && request.body.to_string().contains("QUESTION-bad reply"))
+            .then(|| (200, json!({"stop_reason": "end_turn", "content": CANARY})))
+    });
+    let home = Home::default();
+    let config = home.configure(peer.port, |c| c);
+    let service = home.spawn(&config, &TOKENS);
+    let mut slack = ws.next();
+    slack.dm(USER, "QUESTION-answer first", "1.1", None);
+    assert_eq!(peer.wait_for(posts, 1)[0].body["thread_ts"], "1.1");
+    service.stop();
+    assert_clean(&home.stderr());
+
+    let db = Connection::open(home.state().join("conversations.sqlite")).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE turns SET continuation = ?1 WHERE format IS NOT NULL",
+            [format!("[\"{CANARY}\"")],
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+
+    let service = home.spawn(&config, &TOKENS);
+    let mut slack = ws.next();
+    slack.dm(USER, "QUESTION-broken history", "1.2", Some("1.1"));
+    assert_eq!(
+        peer.wait_for(posts, 2)[1].body,
+        json!({"channel": DM, "thread_ts": "1.1", "text": FAILURE_REPLY})
+    );
+    assert_eq!(peer.seen(messages).len(), 1);
+    let log = home.stderr();
+    assert_clean(&log);
+    let history = "hex-server: assistant: terminal: no answer: recorded conversation cannot be sent to the model";
+    let response =
+        "hex-server: assistant: terminal: no answer: model response is not a valid answer";
+    assert_eq!(
+        log.lines().filter(|line| *line == history).count(),
+        1,
+        "{log}"
+    );
+    assert!(!log.contains("not a valid answer"), "{log}");
+
+    slack.dm(USER, "QUESTION-bad reply", "2.1", None);
+    assert_eq!(
+        peer.wait_for(posts, 3)[2].body,
+        json!({"channel": DM, "thread_ts": "2.1", "text": FAILURE_REPLY})
+    );
+    service.stop();
+    assert_eq!(peer.seen(messages).len(), 2);
+    assert_eq!(peer.seen(posts).len(), 3);
+    let log = home.stderr();
+    assert_clean(&log);
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.starts_with("hex-server: assistant: terminal: no answer:"))
+            .collect::<Vec<_>>(),
+        [history, response]
+    );
+}
+
+#[test]
+fn refused_answers_and_apologies_are_reported_and_release_their_conversations() {
+    let ws = WsPeer::start();
+    let messages = "/v1/messages";
+    let posts = "/api/chat.postMessage";
+    let peer = HttpPeer::scripted(ws.port, move |request| {
+        if request.path == messages {
+            let history = request.body["messages"].as_array().unwrap();
+            return (history.last().unwrap()["content"] == "QUESTION-refuse answer")
+                .then(|| (200, json!({"stop_reason": "refusal", "content": []})));
+        }
+        let text = request.body["text"].as_str().unwrap_or_default();
+        (request.path == posts && (text.starts_with("ANSWER-1 ") || text == FAILURE_REPLY))
+            .then(|| (200, json!({"ok": false, "error": CANARY})))
+    });
+    let home = Home::default();
+    let config = home.configure(peer.port, |c| c);
+    let failed =
+        "hex-server: assistant: terminal: reply not posted: channel refused the call: unknown";
+    let succeeded = "hex-server: assistant: reply posted";
+    for (root, question, rejected, followup, answer) in [
+        (
+            "1.1",
+            "QUESTION-post answer",
+            "ANSWER-1 from the model: &lt;!here&gt; &amp; co",
+            "1.2",
+            "ANSWER-2 from the model: &lt;!here&gt; &amp; co",
+        ),
+        (
+            "2.1",
+            "QUESTION-refuse answer",
+            FAILURE_REPLY,
+            "2.2",
+            "ANSWER-3 from the model: &lt;!here&gt; &amp; co",
+        ),
+    ] {
+        let sent = peer.seen(posts).len();
+        let service = home.spawn(&config, &TOKENS);
+        let mut slack = ws.next();
+        slack.dm(USER, question, root, None);
+        assert_eq!(
+            peer.wait_for(posts, sent + 1)[sent].body,
+            json!({"channel": DM, "thread_ts": root, "text": rejected})
+        );
+
+        slack.dm(USER, "QUESTION-follow up", followup, Some(root));
+        assert_eq!(
+            peer.wait_for(posts, sent + 2)[sent + 1].body,
+            json!({"channel": DM, "thread_ts": root, "text": answer})
+        );
+        service.stop();
+        assert_eq!(peer.seen(posts).len(), sent + 2);
+        let log = home.stderr();
+        assert_clean(&log);
+        assert_eq!(
+            log.lines()
+                .filter(|line| *line == failed || *line == succeeded)
+                .collect::<Vec<_>>(),
+            [failed, succeeded]
+        );
+    }
+    assert_eq!(peer.seen(messages).len(), 4);
+}
+
+#[test]
 fn exhausted_work_does_not_post_during_a_storage_outage_across_restarts() {
     struct RestoreStateMode<'a>(&'a Path);
     impl Drop for RestoreStateMode<'_> {
