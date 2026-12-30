@@ -2837,6 +2837,7 @@ fn reconcile_move(disconnect: DropMove) {
         b"Message-ID: <uncertain@example.test>\r\nContent-Type: application/pdf\r\n\r\n%PDF-original"
             .to_vec();
     let other = email("unrelated", 5);
+    let other_id = IntakeId::derive(&other);
     let peer = Peer::start(
         "IMAP4rev1 MOVE IDLE",
         vec![
@@ -2858,9 +2859,17 @@ fn reconcile_move(disconnect: DropMove) {
         s.logins >= 2 && s.idling == 1 && s.folder(ACCEPTED).iter().any(|m| m.flags.is_empty())
     });
     let extracted = format!("Intake {} extracted 1 Document(s):", IntakeId::derive(&raw));
-    wait_for_log(&log_path, |log| log.contains(&extracted));
+    let failed = format!("Intake {other_id} failed (run ");
+    // Snapshot both Intakes after their extraction outcomes are durable.
+    wait_for_log(&log_path, |log| {
+        log.contains(&extracted) && log.contains(&failed)
+    });
     server.stop();
     let log = fs::read_to_string(&log_path).unwrap();
+    assert!(
+        !log.contains(SECRET) && !log.contains(PASSWORD),
+        "first process log leaked mail content or credentials"
+    );
     let moves = |s: &State| {
         s.commands
             .iter()
