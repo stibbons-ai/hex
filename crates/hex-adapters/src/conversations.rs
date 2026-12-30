@@ -1,5 +1,6 @@
 //! Private Conversation state. Questions and model, tool and reply checkpoints commit separately.
 
+use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -83,7 +84,7 @@ CREATE TABLE calls (
 CREATE INDEX pending_calls ON calls (message, turn, position) WHERE outcome IS NULL;
 ";
 
-const CLAIM: &str = "SELECT m.id, c.id, c.root, m.failed
+const CLAIM: &str = "SELECT m.id, c.id, c.root, m.position
     FROM messages m JOIN conversations c ON m.conversation = c.id
     WHERE c.adapter = ?1 AND c.workspace = ?2 AND c.channel = ?3 AND m.state != 'closed'
         AND NOT EXISTS (SELECT 1 FROM messages earlier
@@ -93,6 +94,7 @@ const CLAIM: &str = "SELECT m.id, c.id, c.root, m.failed
 
 pub struct SqliteConversationStore {
     connection: Mutex<Connection>,
+    reported_corruption: Mutex<HashSet<i64>>,
 }
 
 impl SqliteConversationStore {
@@ -130,6 +132,7 @@ impl SqliteConversationStore {
             })?;
         Ok(Self {
             connection: Mutex::new(connection),
+            reported_corruption: Mutex::default(),
         })
     }
 
@@ -182,7 +185,8 @@ impl SqliteConversationStore {
         accepted_after_commit(&connection, message, committed)
     }
 
-    /// Finds the oldest claimable message. The scheduler serializes this with changes to `busy`.
+    /// Finds the oldest claimable message, skipping damaged rows without modifying them.
+    /// The scheduler serializes this with changes to `busy`.
     pub fn claim(
         &self,
         adapter: ChatAdapter,
@@ -197,31 +201,47 @@ impl SqliteConversationStore {
             .query((adapter.as_str(), workspace.as_str(), channel.as_str()))
             .map_err(storage(during))?;
         while let Some(row) = rows.next().map_err(storage(during))? {
-            let key = id(
-                column(row, 1, during)?,
-                ConversationId::from_bytes,
-                "conversation id",
-            )?;
-            if busy.contains(&key) {
-                continue;
+            let decoded = (|| {
+                let key = id(
+                    column(row, 1, during)?,
+                    ConversationId::from_bytes,
+                    "conversation id",
+                )?;
+                if busy.contains(&key) {
+                    return Ok(None);
+                }
+                let root = MessageTs::parse(text(column(row, 2, during)?, "conversation root")?)
+                    .map_err(|_| LedgerError::Corrupt("conversation root"))?;
+                let conversation = Conversation {
+                    adapter,
+                    workspace: workspace.clone(),
+                    channel: channel.clone(),
+                    root,
+                };
+                if ConversationId::derive(&conversation) != key {
+                    return Err(LedgerError::Corrupt("conversation id"));
+                }
+                let id = id(column(row, 0, during)?, MessageId::from_bytes, "message id")?;
+                Ok(Some(ClaimedMessage { id, conversation }))
+            })();
+            match decoded {
+                Ok(Some(message)) => return Ok(Some(message)),
+                Ok(None) => {}
+                Err(error @ LedgerError::Corrupt(_)) => {
+                    let position = row.get::<_, i64>(3).map_err(storage(during))?;
+                    if self
+                        .reported_corruption
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(position)
+                    {
+                        crate::diagnose!(
+                            "hex-server: assistant: skipping message at position {position}: {error}"
+                        );
+                    }
+                }
+                Err(error) => return Err(error),
             }
-            let root = MessageTs::parse(text(column(row, 2, during)?, "conversation root")?)
-                .map_err(|_| LedgerError::Corrupt("conversation root"))?;
-            let conversation = Conversation {
-                adapter,
-                workspace: workspace.clone(),
-                channel: channel.clone(),
-                root,
-            };
-            if ConversationId::derive(&conversation) != key {
-                return Err(LedgerError::Corrupt("conversation id"));
-            }
-            let id = id(column(row, 0, during)?, MessageId::from_bytes, "message id")?;
-            return Ok(Some(ClaimedMessage {
-                id,
-                conversation,
-                failure_recorded: row.get(3).map_err(storage(during))?,
-            }));
         }
         Ok(None)
     }

@@ -240,24 +240,19 @@ impl<'a> AnswerChat<'a> {
             return;
         };
         self.runtime.report(ChatEvent::Terminal(failure));
-        match self.storage(|| self.store.record_failure(message.id)) {
-            Ok(attempts) => return self.post_apology(message, Some(attempts)),
+        let record_failure = || self.store.record_failure(message.id);
+        let attempts = match self.storage(record_failure) {
+            Ok(attempts) => attempts,
             Err(Halt::Stopped) => return,
             Err(Halt::Failed(failure)) => {
                 self.runtime.report(ChatEvent::Terminal(failure));
+                let Some(attempts) = self.repair(record_failure) else {
+                    return;
+                };
+                attempts
             }
-        }
-        if message.failure_recorded {
-            return self.post_apology(message, None);
-        }
-        // Storage is down: take responsibility for one best-effort apology, then only repair state.
-        if self.runtime.stopped(Duration::ZERO) {
-            return;
-        }
-        self.report_post(self.channel.reply(&message.conversation, &failure_reply()));
-        if self.repair(|| self.store.record_failure(message.id).map(|_| ())) {
-            self.close(message.id);
-        }
+        };
+        self.post_apology(message, attempts);
     }
 
     fn process(&self, message: &ClaimedMessage) -> Result<(), Halt> {
@@ -268,7 +263,7 @@ impl<'a> AnswerChat<'a> {
                 ChatState::Working { turns, pending } => (turns, pending),
                 ChatState::Replying(Some(text)) => return self.post(message, attempts, &text),
                 ChatState::Replying(None) => {
-                    self.post_apology(message, Some(attempts));
+                    self.post_apology(message, attempts);
                     return Ok(());
                 }
             };
@@ -314,29 +309,17 @@ impl<'a> AnswerChat<'a> {
         }
     }
 
-    fn post_apology(&self, message: &ClaimedMessage, mut attempts: Option<u32>) {
+    fn post_apology(&self, message: &ClaimedMessage, mut attempts: u32) {
         let apology = failure_reply();
         loop {
-            if let Some(used) = attempts.take() {
-                match self.post(message, used, &apology) {
-                    Ok(()) | Err(Halt::Stopped) => return,
-                    Err(Halt::Failed(failure)) => self.runtime.report(ChatEvent::Terminal(failure)),
-                }
+            match self.post(message, attempts, &apology) {
+                Ok(()) | Err(Halt::Stopped) => return,
+                Err(Halt::Failed(failure)) => self.runtime.report(ChatEvent::Terminal(failure)),
             }
-            if self.runtime.stopped(STORE_RECOVERY) {
+            let Some(used) = self.repair(|| self.store.record_failure(message.id)) else {
                 return;
-            }
-            match self.storage(|| self.store.load(message.id)) {
-                Ok(ChatProgress {
-                    attempts: used,
-                    state: ChatState::Replying(None),
-                }) => attempts = Some(used),
-                Ok(_) => self.runtime.report(ChatEvent::Retrying(ChatFailure::Store(
-                    LedgerError::Corrupt("recorded apology"),
-                ))),
-                Err(Halt::Stopped) => return,
-                Err(Halt::Failed(failure)) => self.runtime.report(ChatEvent::Retrying(failure)),
-            }
+            };
+            attempts = used;
         }
     }
 
@@ -351,7 +334,7 @@ impl<'a> AnswerChat<'a> {
                 .reply(&message.conversation, text)
                 .map_err(ChatFailure::Post)
         }) {
-            Ok(()) => self.report_post(Ok(())),
+            Ok(()) => self.runtime.report(ChatEvent::ReplyPosted),
             Err(failure @ Halt::Failed(ChatFailure::Store(_))) => return Err(failure),
             Err(Halt::Failed(failure)) => self.runtime.report(ChatEvent::Terminal(failure)),
             Err(Halt::Stopped) => return Err(Halt::Stopped),
@@ -360,30 +343,23 @@ impl<'a> AnswerChat<'a> {
         Ok(())
     }
 
-    fn report_post(&self, posted: Result<(), ChannelError>) {
-        self.runtime.report(match posted {
-            Ok(()) => ChatEvent::ReplyPosted,
-            Err(e) => ChatEvent::Terminal(ChatFailure::Post(e)),
-        });
-    }
-
     fn close(&self, id: MessageId) {
         if let Err(Halt::Failed(failure)) = self.storage(|| self.store.close(id)) {
             self.runtime.report(ChatEvent::Terminal(failure));
-            self.repair(|| self.store.close(id));
+            let _ = self.repair(|| self.store.close(id));
         }
     }
 
-    fn repair(&self, mut write: impl FnMut() -> Result<(), LedgerError>) -> bool {
+    fn repair<T>(&self, mut write: impl FnMut() -> Result<T, LedgerError>) -> Option<T> {
         while !self.runtime.stopped(STORE_RECOVERY) {
             match write() {
-                Ok(()) => return true,
+                Ok(value) => return Some(value),
                 Err(e) => self
                     .runtime
                     .report(ChatEvent::Retrying(ChatFailure::Store(e))),
             }
         }
-        false
+        None
     }
 
     fn wait(&self, duration: Duration) -> Result<(), Halt> {

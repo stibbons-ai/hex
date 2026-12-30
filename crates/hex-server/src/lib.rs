@@ -568,7 +568,6 @@ mod tests {
             ClaimedMessage {
                 id: MessageId::derive(&conversation, &conversation.root),
                 conversation,
-                failure_recorded: false,
             }
         };
 

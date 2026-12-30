@@ -210,18 +210,18 @@ of recorded questions are ignored. The loop can run tools, but none are enabled 
   bounded to 10 seconds; a silent connection is pinged after 30 seconds and replaced after 60,
   reconnecting with backoff up to 30 seconds.
 - Startup resumes accepted work for the configured workspace and channel without waiting for
-  redelivery. Other pending Conversations stay untouched. Hex does not repeat recorded model
-  turns or tool outcomes. An unrecorded attempt may repeat, including a reply Slack received
-  just before timeout or termination. Messages that never reached hex and are not redelivered
+  redelivery. Other pending Conversations stay untouched. Hex skips a Conversation with a
+  damaged root or ID, reports it once per start, and leaves it unchanged. Hex does not repeat
+  recorded model turns or tool outcomes. An unrecorded attempt may repeat, including a reply
+  Slack received just before timeout or termination. If hex stops between every reservation
+  and send, no reply reaches Slack. Messages that never reached hex and are not redelivered
   by Slack are not recovered.
 - A terminal model, tool or storage failure selects a fixed in-thread apology, not part of
   history. A terminal posting failure is logged and the message is closed. Storage retries
-  repeat the write, not the model or tool. A recorded apology waits for storage to recover
-  before using one of its counted posting attempts. A panicking step is retried after a
-  30-second wait under the same attempt limit. If hex cannot even record the failure, it attempts
-  one apology and retries recording and closing every 30 seconds until stopped; a restart
-  during that outage can resume the message. An already attempted post is not repeated in
-  the same process just because closing the message fails.
+  repeat the write, not the model or tool. If hex cannot record the failure or reserve a
+  posting attempt, it posts no apology until storage recovers and it can count the attempt.
+  A panicking step is retried after a 30-second wait under the same attempt limit. An already
+  attempted post is not repeated in the same process just because closing the message fails.
 - Calls use the system's trusted root certificates, no proxy and no redirects. `api_base`
   overrides exist for local verification peers and accept plain `http` only to loopback.
 

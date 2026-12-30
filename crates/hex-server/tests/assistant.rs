@@ -694,6 +694,178 @@ fn history_and_deduplication_survive_restart_and_stay_scoped_to_workspace_and_ch
     }
 }
 
+fn seed_pending_questions(home: &Home, questions: &[(&str, &str)]) -> Connection {
+    let store = SqliteConversationStore::open(&home.state()).unwrap();
+    for &(root, question) in questions {
+        let root = MessageTs::parse(root).unwrap();
+        assert!(
+            store
+                .accept(&ChatRequest {
+                    ts: root.clone(),
+                    conversation: Conversation {
+                        adapter: ADAPTER,
+                        workspace: ChatId::parse(TEAM).unwrap(),
+                        channel: ChatId::parse(DM).unwrap(),
+                        root,
+                    },
+                    text: MessageText::parse(question).unwrap(),
+                })
+                .unwrap()
+        );
+    }
+    drop(store);
+    Connection::open(home.state().join("conversations.sqlite")).unwrap()
+}
+
+#[test]
+fn a_damaged_conversation_is_reported_once_and_does_not_delay_other_work() {
+    let ws = WsPeer::start();
+    let peer = HttpPeer::start(ws.port);
+    let home = Home::default();
+    let config = home.configure(peer.port, |c| c);
+    let db = seed_pending_questions(
+        &home,
+        &[("1.1", "QUESTION-damaged"), ("2.1", "QUESTION-healthy")],
+    );
+    db.execute(
+        "UPDATE conversations SET root = ?1 WHERE root = '1.1'",
+        [CANARY],
+    )
+    .unwrap();
+    let damaged_row = |db: &Connection| {
+        db.query_row(
+            "SELECT m.state, m.attempts, m.failed, m.question, c.root, m.id, c.id
+             FROM messages m JOIN conversations c ON m.conversation = c.id WHERE m.position = 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u32>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Vec<u8>>(5)?,
+                    row.get::<_, Vec<u8>>(6)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    let before = damaged_row(&db);
+    let posts = "/api/chat.postMessage";
+    let prompt = Duration::from_secs(4);
+    let service = home.spawn(&config, &TOKENS);
+    let mut slack = ws.next();
+    assert_eq!(
+        peer.wait_for_within(posts, 1, prompt)[0].body["thread_ts"],
+        "2.1"
+    );
+    slack.dm(USER, "QUESTION-arrived later", "3.1", None);
+    assert_eq!(
+        peer.wait_for_within(posts, 2, prompt)[1].body["thread_ts"],
+        "3.1"
+    );
+    service.stop();
+    assert_eq!(peer.seen(posts).len(), 2);
+    let asked = peer.seen("/v1/messages");
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0].body["messages"][0]["content"], "QUESTION-healthy");
+    assert_eq!(
+        asked[1].body["messages"][0]["content"],
+        "QUESTION-arrived later"
+    );
+    let log = home.stderr();
+    assert_clean(&log);
+    assert_eq!(
+        log.matches("skipping message at position 1: stored conversation root is invalid")
+            .count(),
+        1,
+        "{log}"
+    );
+    assert_eq!(damaged_row(&db), before);
+
+    db.execute(
+        "UPDATE conversations SET root = '1.1' WHERE root = ?1",
+        [CANARY],
+    )
+    .unwrap();
+    drop(db);
+    let service = home.spawn(&config, &TOKENS);
+    let _slack = ws.next();
+    assert_eq!(
+        peer.wait_for_within(posts, 3, prompt)[2].body["thread_ts"],
+        "1.1"
+    );
+    service.stop();
+    assert_eq!(peer.seen(posts).len(), 3);
+    let asked = peer.seen("/v1/messages");
+    assert_eq!(asked.len(), 3);
+    assert_eq!(asked[2].body["messages"][0]["content"], "QUESTION-damaged");
+    assert_clean(&home.stderr());
+}
+
+#[test]
+fn exhausted_work_does_not_post_during_a_storage_outage_across_restarts() {
+    struct RestoreStateMode<'a>(&'a Path);
+    impl Drop for RestoreStateMode<'_> {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let ws = WsPeer::start();
+    let peer = HttpPeer::start(ws.port);
+    let home = Home::default();
+    let config = home.configure(peer.port, |c| c);
+    let db = seed_pending_questions(&home, &[("1.1", "QUESTION-exhausted")]);
+    db.execute("UPDATE messages SET attempts = 4", []).unwrap();
+    let progress = || {
+        db.query_row("SELECT state, failed, attempts FROM messages", [], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, bool>(1)?,
+                row.get::<_, u32>(2)?,
+            ))
+        })
+        .unwrap()
+    };
+    let state = home.state();
+    let mode = RestoreStateMode(&state);
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o500)).unwrap();
+    let posts = "/api/chat.postMessage";
+    for _ in 0..2 {
+        let service = home.spawn(&config, &TOKENS);
+        let _slack = ws.next();
+        let deadline = Instant::now() + Duration::from_secs(18);
+        loop {
+            let log = home.stderr();
+            if log.contains(
+                "terminal: conversation storage failed: cannot record a chat failure: read-only",
+            ) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{log}");
+            sleep(Duration::from_millis(10));
+        }
+        service.stop();
+        assert!(peer.seen(posts).is_empty(), "{}", home.stderr());
+        assert_eq!(progress(), ("working".into(), false, 4));
+        assert_clean(&home.stderr());
+    }
+
+    drop(mode);
+    let service = home.spawn(&config, &TOKENS);
+    let _slack = ws.next();
+    let sent = peer.wait_for_within(posts, 1, Duration::from_secs(4));
+    assert_eq!(sent[0].body["thread_ts"], "1.1");
+    assert_eq!(sent[0].body["text"], FAILURE_REPLY);
+    service.stop();
+    assert_eq!(peer.seen(posts).len(), 1);
+    assert!(peer.seen("/v1/messages").is_empty());
+    assert_eq!(progress(), ("closed".into(), true, 0));
+    assert_clean(&home.stderr());
+}
+
 #[test]
 fn a_question_interrupted_in_the_model_resumes_without_redelivery() {
     let ws = WsPeer::start();

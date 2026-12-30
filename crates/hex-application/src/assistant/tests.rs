@@ -17,7 +17,7 @@ struct Peer {
     record_failures: Cell<usize>,
     close_failures: Cell<usize>,
     load_failures: Cell<usize>,
-    load_failures_after_count: usize,
+    record_failures_after_count: usize,
     history_failures: Cell<usize>,
     outcome_failures: Cell<usize>,
     ambiguous: Cell<Option<Write>>,
@@ -25,7 +25,7 @@ struct Peer {
     stop_at: Option<Duration>,
     stop_at_wait: Option<usize>,
     descriptions: Option<Cell<usize>>,
-    tool_unavailable: bool,
+    unavailable_tool_calls: std::ops::Range<usize>,
     typing_fails: bool,
     post_fails: bool,
     count_failures: Cell<usize>,
@@ -255,7 +255,10 @@ impl Tool for Peer {
     fn run(&self, id: ToolCallId, arguments: &str) -> Result<ToolOutcome, ToolUnavailable> {
         assert!(self.attempts.get() >= 1);
         self.calls.borrow_mut().push(id);
-        if self.tool_unavailable {
+        if self
+            .unavailable_tool_calls
+            .contains(&self.calls.borrow().len())
+        {
             return Err(ToolUnavailable);
         }
         if arguments == r#"{"index":0}"# {
@@ -319,7 +322,7 @@ impl Peer {
         if self.ambiguous.get() == Some(write) {
             self.ambiguous.set(None);
             if write == Write::Count {
-                self.load_failures.set(self.load_failures_after_count);
+                self.record_failures.set(self.record_failures_after_count);
             }
             Err(LedgerError::InUse)
         } else {
@@ -334,7 +337,6 @@ impl Peer {
         AnswerChat::new(self, self, self, &[self], self).run(&ClaimedMessage {
             id,
             conversation: conversation.clone(),
-            failure_recorded: self.failed.get(),
         });
         assert!(self.models.borrow().is_empty());
         for (root, _) in &*self.replies.borrow() {
@@ -382,7 +384,6 @@ fn tool_metadata_is_not_read_again_when_dispatching_a_call() {
     chat.run(&ClaimedMessage {
         id: first,
         conversation: conversation.clone(),
-        failure_recorded: false,
     });
     peer.assert_reply("answer");
     assert_eq!(*peer.calls.borrow(), [ToolCallId::derive(first, 0, 0)]);
@@ -396,7 +397,6 @@ fn tool_metadata_is_not_read_again_when_dispatching_a_call() {
     chat.run(&ClaimedMessage {
         id: MessageId::derive(&conversation, &MessageTs::parse("1.3").unwrap()),
         conversation,
-        failure_recorded: false,
     });
     peer.assert_reply("answer");
     assert_eq!(peer.calls.borrow().len(), 1);
@@ -432,9 +432,27 @@ fn runs_ordered_calls_and_returns_business_and_unknown_tool_failures() {
 }
 
 #[test]
+fn reusing_a_provider_call_id_in_a_later_turn_gets_a_distinct_stable_identity() {
+    let peer = Peer {
+        unavailable_tool_calls: 2..3,
+        ..Peer::default()
+    };
+    let id = peer.run([Ok(tools(&["tool"])), Ok(tools(&["tool"])), Ok(answer())]);
+    assert_eq!(
+        *peer.calls.borrow(),
+        [
+            ToolCallId::derive(id, 0, 0),
+            ToolCallId::derive(id, 1, 0),
+            ToolCallId::derive(id, 1, 0),
+        ]
+    );
+    peer.assert_reply("answer");
+}
+
+#[test]
 fn unavailable_tool_retries_the_same_identity_four_times_then_apologizes() {
     let peer = Peer {
-        tool_unavailable: true,
+        unavailable_tool_calls: 1..usize::MAX,
         ..Peer::default()
     };
     let id = peer.run([Ok(tools(&["tool"]))]);
@@ -500,17 +518,37 @@ fn retries_the_unwritten_turn_without_reissuing_the_model_call() {
 }
 
 #[test]
-fn unrecordable_failure_posts_one_apology_then_only_repairs_storage() {
+fn an_unrecordable_failure_waits_for_storage_then_posts_a_counted_apology() {
     let peer = Peer {
-        turn_failures: Cell::new(4),
+        attempts: Cell::new(4),
         record_failures: Cell::new(5),
         close_failures: Cell::new(4),
         ..Peer::default()
     };
-    peer.run([Ok(answer())]);
-    assert_eq!(peer.waits(), [1, 3, 9, 1, 3, 9, 30, 30, 1, 3, 9, 30]);
+    peer.run([]);
+    assert_eq!(*peer.post_attempts.borrow(), [1]);
+    assert_eq!(peer.waits(), [1, 3, 9, 30, 30, 1, 3, 9, 30]);
     assert!(peer.failed.get());
     peer.assert_reply(FAILURE_REPLY);
+}
+
+#[test]
+fn shutdown_and_restart_during_unrecordable_failure_never_post() {
+    for stop_at in [1, 3, 9, 30] {
+        let peer = Peer {
+            attempts: Cell::new(4),
+            record_failures: Cell::new(8),
+            stop_at: Some(Duration::from_secs(stop_at)),
+            ..Peer::default()
+        };
+        for _ in 0..2 {
+            peer.run([]);
+            assert!(peer.replies.borrow().is_empty(), "shutdown at {stop_at}s");
+            assert!(!peer.failed.get());
+            assert!(!peer.closed.get());
+            assert_eq!(peer.attempts.get(), 4);
+        }
+    }
 }
 
 #[test]
@@ -660,17 +698,17 @@ fn recorded_failure_with_unreadable_progress_never_posts_uncounted() {
 
 #[test]
 fn recorded_apology_reloads_a_reservation_that_applied_but_errored() {
-    for (load_failures, stop_at_wait, waits, closed) in [
+    for (record_failures, stop_at_wait, waits, closed) in [
         (0, None, &([9, 1, 3, 9, 30])[..], true),
-        (4, None, &[9, 1, 3, 9, 30, 1, 3, 9, 30], true),
-        (4, Some(6), &[9, 1, 3, 9, 30, 1], false),
+        (4, None, &[9, 1, 3, 9, 30, 30, 30, 30, 30], true),
+        (4, Some(6), &[9, 1, 3, 9, 30, 30], false),
     ] {
         let peer = Peer {
             failed: Cell::new(true),
             attempts: Cell::new(3),
             count_failures: Cell::new(3),
             ambiguous: Cell::new(Some(Write::Count)),
-            load_failures_after_count: load_failures,
+            record_failures_after_count: record_failures,
             stop_at_wait,
             ..Peer::default()
         };
@@ -735,21 +773,26 @@ fn shutdown_during_backoff_leaves_the_message_open() {
 #[test]
 fn tool_and_continuation_content_is_not_debugged() {
     let sensitive = "private payload";
-    let turn = Turn::Tools {
-        text: Some(text(sensitive)),
-        continuation: Some(Continuation {
-            format: sensitive.into(),
-            data: sensitive.into(),
-        }),
-        calls: ToolCalls::new(vec![RecordedCall {
-            call: ToolCall {
-                provider_id: sensitive.into(),
-                name: sensitive.into(),
-                arguments: sensitive.into(),
-            },
-            outcome: Some(ToolOutcome::Failed(sensitive.into())),
-        }])
-        .unwrap(),
-    };
-    assert!(!format!("{turn:?}").contains(sensitive));
+    for outcome in [
+        ToolOutcome::Succeeded(sensitive.into()),
+        ToolOutcome::Failed(sensitive.into()),
+    ] {
+        let turn = Turn::Tools {
+            text: Some(text(sensitive)),
+            continuation: Some(Continuation {
+                format: sensitive.into(),
+                data: sensitive.into(),
+            }),
+            calls: ToolCalls::new(vec![RecordedCall {
+                call: ToolCall {
+                    provider_id: sensitive.into(),
+                    name: sensitive.into(),
+                    arguments: sensitive.into(),
+                },
+                outcome: Some(outcome),
+            }])
+            .unwrap(),
+        };
+        assert!(!format!("{turn:?}").contains(sensitive));
+    }
 }

@@ -118,8 +118,6 @@ pub trait LanguageModel {
 pub struct ClaimedMessage {
     pub id: MessageId,
     pub conversation: Conversation,
-    /// The store already recorded a terminal failure for this message.
-    pub failure_recorded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

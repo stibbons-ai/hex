@@ -82,24 +82,37 @@ fn frozen_v1(dir: &TempDir) {
 }
 
 #[test]
-fn claims_report_a_recorded_failure_after_reopening() {
-    let dir = private_dir();
-    let question = request("1.1", "1.1", "question");
-    {
+fn damaged_oldest_conversation_does_not_hide_healthy_work() {
+    for damaged_root in ["bad", "3.1"] {
+        let dir = private_dir();
+        let first = request("1.1", "1.1", "damaged");
+        let later = request("1.1", "1.2", "blocked");
+        let healthy = request("2.1", "2.1", "healthy");
+        {
+            let store = SqliteConversationStore::open(dir.path()).unwrap();
+            for question in [&first, &later, &healthy] {
+                assert!(store.accept(question).unwrap());
+            }
+        }
+        let path = dir.path().join(FILE);
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE conversations SET root = ?1 WHERE root = '1.1'",
+                [damaged_root],
+            )
+            .unwrap();
+        let before = fs::read(&path).unwrap();
         let store = SqliteConversationStore::open(dir.path()).unwrap();
-        assert!(store.accept(&question).unwrap());
+        assert_eq!(
+            claim(&store, &healthy.conversation, &[]).unwrap().id,
+            healthy.id()
+        );
+        let busy = ConversationId::derive(&healthy.conversation);
+        assert!(claim(&store, &healthy.conversation, &[busy]).is_none());
+        drop(store);
+        assert_eq!(fs::read(path).unwrap(), before);
     }
-    {
-        let store = SqliteConversationStore::open(dir.path()).unwrap();
-        let pending = claim(&store, &question.conversation, &[]).unwrap();
-        assert_eq!(pending.id, question.id());
-        assert!(!pending.failure_recorded);
-        store.record_failure(question.id()).unwrap();
-    }
-    let store = SqliteConversationStore::open(dir.path()).unwrap();
-    let pending = claim(&store, &question.conversation, &[]).unwrap();
-    assert_eq!(pending.id, question.id());
-    assert!(pending.failure_recorded);
 }
 
 #[test]
@@ -697,6 +710,17 @@ fn checkpoints_round_trip_and_terminal_failure_completes_only_pending_calls() {
                 },
             )
             .unwrap();
+        let ChatState::Working {
+            turns: 1,
+            pending: Some(pending),
+        } = store.load(first.id()).unwrap().state
+        else {
+            panic!("expected the first pending call");
+        };
+        assert_eq!(
+            (pending.turn, pending.position, &pending.call),
+            (0, 0, &calls[0])
+        );
         store
             .record_outcome(first.id(), 0, 0, &ToolOutcome::Succeeded("effect".into()))
             .unwrap();
@@ -800,12 +824,16 @@ fn corrupt_claim_progress_and_history_are_refused_without_writes() {
         drop(db);
         let before = fs::read(&path).unwrap();
         let store = SqliteConversationStore::open(dir.path()).unwrap();
-        let result = match operation {
-            "claim" => store.claim(SLACK, &first.conversation.workspace, &first.conversation.channel, &[]).map(drop),
-            "load" => store.load(first.id()).map(drop),
-            _ => store.history(first.id()).map(drop),
-        };
-        assert!(matches!(result, Err(LedgerError::Corrupt(cause)) if cause == label), "{sql}: {result:?}");
+        if operation == "claim" {
+            let result = store.claim(SLACK, &first.conversation.workspace, &first.conversation.channel, &[]);
+            assert!(matches!(result, Ok(None)), "{sql}: {result:?}");
+        } else {
+            let result = match operation {
+                "load" => store.load(first.id()).map(drop),
+                _ => store.history(first.id()).map(drop),
+            };
+            assert!(matches!(result, Err(LedgerError::Corrupt(cause)) if cause == label), "{sql}: {result:?}");
+        }
         drop(store);
         assert_eq!(fs::read(path).unwrap(), before);
     }
