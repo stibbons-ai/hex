@@ -286,8 +286,10 @@ const INTAKE_NAMESPACE: Uuid = Uuid::from_u128(0x4e3aaf0e_6a7b_480a_8634_759702e
 
 impl IntakeId {
     /// UUIDv5 of `01 || id` when exactly one Message-ID field exists and its value is
-    /// usable. Strip one optional bracket pair, preserve case, and require visible ASCII
-    /// other than `<>()` with nonempty parts around the last `@`.
+    /// usable. Strip one optional bracket pair and any surrounding SP/TAB and comments.
+    /// Comments must balance, may nest, and a backslash quotes the next byte. Bare IDs
+    /// allow no comments. Preserve case and require visible ASCII other than `<>()`
+    /// with nonempty parts around the last `@`.
     ///
     /// Headers end at the first empty line. LF (with an optional preceding CR) ends a
     /// line; SP/TAB at the start continues a field by dropping only the line end.
@@ -386,12 +388,38 @@ fn trim_blanks_end(value: &[u8]) -> &[u8] {
         .map_or(&[][..], |end| &value[..=end])
 }
 
+fn skip_id_comments(mut value: &[u8]) -> Option<&[u8]> {
+    let mut depth = 0_usize;
+    while let Some((&byte, rest)) = value.split_first() {
+        value = match byte {
+            b'(' => {
+                depth += 1;
+                rest
+            }
+            b')' if depth > 0 => {
+                depth -= 1;
+                rest
+            }
+            b'\\' if depth > 0 => rest.split_first()?.1,
+            _ if depth > 0 || is_blank(byte) => rest,
+            _ => return Some(value),
+        };
+    }
+    (depth == 0).then_some(value)
+}
+
 fn usable_message_id(value: &[u8]) -> Option<&[u8]> {
     let value = trim_blanks(value);
-    let id = value
-        .strip_prefix(b"<")
-        .and_then(|value| value.strip_suffix(b">"))
-        .unwrap_or(value);
+    let id = if value.starts_with(b"<") || value.starts_with(b"(") {
+        let bracketed = skip_id_comments(value)?.strip_prefix(b"<")?;
+        let end = bracketed.iter().position(|&b| b == b'>')?;
+        if !skip_id_comments(&bracketed[end + 1..])?.is_empty() {
+            return None;
+        }
+        &bracketed[..end]
+    } else {
+        value
+    };
     let at = id.iter().rposition(|&b| b == b'@')?;
     (at > 0
         && at + 1 < id.len()

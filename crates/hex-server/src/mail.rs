@@ -157,8 +157,7 @@ fn report(delivery: MailDelivery, recorded: Recorded) {
             repeat: false,
         } => {
             diagnose!(
-                "hex-server: {delivery} accepted: Intake {intake} pending (run {run}), \
-                 Category {category}"
+                "hex-server: {delivery} accepted: Intake {intake} (run {run}), Category {category}"
             );
         }
         Recorded::Failed { run, refusal } => {

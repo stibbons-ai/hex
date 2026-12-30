@@ -324,8 +324,8 @@ fn append_event(
 }
 
 impl SqliteIntakeStore {
-    /// Runs `insert` and appends its event in one transaction, unless the delivery already has
-    /// an outcome, which is returned instead.
+    /// Returns an existing delivery outcome or runs `insert` in one transaction.
+    /// `insert` appends its own event where due; a repeat delivery has none.
     fn record(
         &self,
         during: &'static str,

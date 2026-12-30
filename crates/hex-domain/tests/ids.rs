@@ -291,6 +291,41 @@ fn intake_identity_normalizes_message_id_without_folding_case_or_using_other_con
 }
 
 #[test]
+fn intake_identity_ignores_comments_only_around_bracketed_message_ids() {
+    for value in [
+        &b"<AbC@example.test> (original)"[..],
+        b"(original) <AbC@example.test>",
+        b"(first) <AbC@example.test> (last)",
+        b"(first)<AbC@example.test>(last)",
+        b"(first)(second) \t<AbC@example.test> (third)(fourth)",
+        b"(outer (inner) outer) <AbC@example.test>",
+        b"(escaped \\) and \\() <AbC@example.test>",
+        b"(<x@y>) <AbC@example.test> (<y@x>)",
+        b"(folded\r\n\tcomment) <AbC@example.test>\r\n (also folded)",
+        b"(\xff\x01) <AbC@example.test> (\xc3\xa9)",
+    ] {
+        let raw = [b"Message-ID: ", value, b"\n", RAW_FALLBACK].concat();
+        assert_eq!(IntakeId::derive(&raw).to_string(), MESSAGE_ID, "{value:?}");
+    }
+    let original = IntakeId::derive(
+        &[
+            &b"Message-ID: (original) <AbC@example.test>\n"[..],
+            RAW_FALLBACK,
+        ]
+        .concat(),
+    );
+    for value in [
+        &b"(original) <other@example.test>"[..],
+        b"(original) <abc@example.test>",
+    ] {
+        let raw = [b"Message-ID: ", value, b"\n", RAW_FALLBACK].concat();
+        let id = IntakeId::derive(&raw);
+        assert_ne!(id, original);
+        assert_ne!(id.to_string(), FALLBACK);
+    }
+}
+
+#[test]
 fn absent_or_unusable_message_id_uses_the_stable_fallback() {
     assert_eq!(IntakeId::derive(RAW_FALLBACK).to_string(), FALLBACK);
     let mut mismatches = Vec::new();
@@ -301,7 +336,15 @@ fn absent_or_unusable_message_id_uses_the_stable_fallback() {
         b"Message-ID: malformed\nMessage-ID: <a@b>\n",
         b"Received: x\n Message-ID: <a@b>\n",
         b" Message-ID: <a@b>\n",
-        b"Message-ID: <a@b> (comment)\n",
+        b"Message-ID: <a@b> (open\n",
+        b"Message-ID: <a@b> x)\n",
+        b"Message-ID: <a@b> (x\\)\n",
+        b"Message-ID: <a@b> (x\\\n",
+        b"Message-ID: (c) a@b\n",
+        b"Message-ID: a@b (c)\n",
+        b"Message-ID: (<a@b>)\n",
+        b"Message-ID: <a@b> x\n",
+        b"Message-ID: <a@b> (c) <c@d>\n",
         b"Message-ID: <a@b(c)>\n",
         b"Message-ID: <<a@b>>\n",
         b"Message-ID: <a @b>\n",

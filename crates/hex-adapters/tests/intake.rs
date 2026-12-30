@@ -628,6 +628,55 @@ fn other_intake_schema_versions_are_refused_unchanged() {
 }
 
 #[test]
+fn obsolete_intake_versions_in_the_wal_are_refused_unchanged() {
+    for version in [1, 2] {
+        let source = private_dir();
+        let source_db = source.path().join(FILE);
+        let db = rusqlite::Connection::open(&source_db).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE preserved (value TEXT);
+             INSERT INTO preserved VALUES ('kept');",
+        )
+        .unwrap();
+        db.pragma_update(None, "user_version", version).unwrap();
+
+        // Copy both files before the writer closes and checkpoints the committed version.
+        let dir = private_dir();
+        let path = dir.path().join(FILE);
+        let wal_name = format!("{FILE}-wal");
+        let wal = dir.path().join(&wal_name);
+        let before = fs::read(source_db).unwrap();
+        let wal_before = fs::read(source.path().join(wal_name)).unwrap();
+        fs::write(&path, &before).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&wal, &wal_before).unwrap();
+        drop(db);
+
+        // SQLite's database header stores user_version as four big-endian bytes at offset 60.
+        assert_eq!(&before[60..64], &[0; 4], "version is already checkpointed");
+        let error = SqliteIntakeStore::open(dir.path())
+            .err()
+            .unwrap_or_else(|| panic!("opened obsolete schema version {version}"));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "stored schema version {version} is not supported (this build reads 3); \
+                 stop hex and remove intake.sqlite and documents.sqlite together"
+            )
+        );
+        assert!(
+            fs::read(path).unwrap() == before,
+            "version {version}: database changed"
+        );
+        assert!(
+            fs::read(wal).unwrap() == wal_before,
+            "version {version}: WAL changed"
+        );
+    }
+}
+
+#[test]
 fn an_obsolete_intake_store_is_refused_after_rollback_journal_recovery() {
     let dir = private_dir();
     let path = dir.path().join(FILE);

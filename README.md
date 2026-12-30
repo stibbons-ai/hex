@@ -233,9 +233,10 @@ extension; without `MOVE` nothing is moved and the service keeps reporting why.
 
 - **Accepted**: an email's exact bytes and its pending Intake are committed together to
   `<state>/intake.sqlite` before the email is moved to `hex/accepted`, logged as `accepted:
-  Intake intake_… pending (run run_…)`: the Intake ID names the work, the Run ID its first
-  attempt. The Intake ID comes from the normalized, case-sensitive Message-ID or, if that
-  header is missing or unusable, from Date, From, Subject and the exact message body.
+  Intake intake_… (run run_…), Category ER`: the Intake ID names the work, the Run ID its
+  first attempt. The Intake ID comes from the normalized, case-sensitive Message-ID
+  (ignoring comments around brackets) or, if that header is missing or unusable, from
+  Date, From, Subject and the exact message body.
   A repeat keeps the first Intake, Run ID and bytes. Its delivery is recorded and moved to
   `hex/accepted`, logged as `repeat delivery for Intake intake_…`. Reusing a usable Message-ID
   counts as a repeat even when the content differs. An email is never marked read and its flags

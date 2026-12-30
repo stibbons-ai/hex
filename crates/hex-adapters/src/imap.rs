@@ -378,14 +378,10 @@ fn uid_validity(line: &[u8]) -> Option<Result<UidValidity, ()>> {
         let end = value.iter().position(|&b| b == b']')?;
         let digits = &value[..end];
         let text = &value[end + 1..];
-        // An nz-number: no leading zero.
-        if digits.starts_with(b"0")
-            || !digits.iter().all(u8::is_ascii_digit)
-            || (!text.is_empty() && !text.starts_with(b" "))
-        {
+        if !text.is_empty() && !text.starts_with(b" ") {
             return None;
         }
-        UidValidity::new(std::str::from_utf8(digits).ok()?.parse().ok()?)
+        UidValidity::new(nz_number(digits)?)
     })();
     Some(parsed.ok_or(()))
 }
@@ -1311,6 +1307,36 @@ mod tests {
     }
 
     #[test]
+    fn valid_mail_is_listed_past_invalid_size_and_uid_entries() {
+        let (port, received) = peer(|tag, command| match command {
+            "UID SEARCH ALL" => format!("* SEARCH 1 2 3 4 5 6 7\r\n{tag} OK\r\n"),
+            "UID FETCH 1:* (UID RFC822.SIZE)" => format!(
+                "* 1 FETCH (UID 1)\r\n\
+                 * 2 FETCH (UID 2 RFC822.SIZE -1)\r\n\
+                 * 3 FETCH (UID 3 RFC822.SIZE 18446744073709551616)\r\n\
+                 * 4 FETCH (UID 4 RFC822.SIZE 22)\r\n\
+                 * 5 FETCH (RFC822.SIZE 25)\r\n\
+                 * 6 FETCH (UID 0 RFC822.SIZE 26)\r\n\
+                 * 7 FETCH (UID 4294967296 RFC822.SIZE 27)\r\n{tag} OK\r\n"
+            ),
+            _ => session(tag, command),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(port, dir.path());
+        let stop = Stop::new();
+        let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+        let mut session = mailbox.open().unwrap();
+        for _ in 0..2 {
+            let listed = session.list().unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].delivery, body_delivery());
+            assert_eq!(listed[0].size, 22);
+        }
+        let received = received.lock().unwrap();
+        assert_eq!(received.iter().filter(|l| l.contains(" LOGIN ")).count(), 1);
+    }
+
+    #[test]
     fn conflicting_listing_metadata_is_a_protocol_error_even_on_refusal() {
         for listing in [
             "* 1 FETCH (UID 4 RFC822.SIZE 22 RFC822.SIZE 23)\r\n",
@@ -2040,9 +2066,12 @@ mod tests {
                     "* 1 FETCH (UID 0 BODY[] {1}",
                     "* 1 FETCH (UID 01 BODY[] {1}",
                     "* 1 FETCH (UID x BODY[] {1}",
+                    "* 1 FETCH (UID \"4\" BODY[] {1}",
                     "* 1 FETCH (RFC822.SIZE +1 BODY[] {1}",
                     "* 1 FETCH (RFC822.SIZE 4294967296 BODY[] {1}",
                     "* 1 FETCH (FLAGS (a(b)) BODY[] {1}",
+                    "* 1 FETCH (FLAGS (\"a\") BODY[] {1}",
+                    "* 1 FETCH (FLAGS (a\x7f) BODY[] {1}",
                     "* 1 FETCH (FLAGS (\\) BODY[] {1}",
                     "* 1 FETCH (FLAGS (a  b) BODY[] {1}",
                     "* 1 FETCH (FLAGS a BODY[] {1}",
@@ -2218,7 +2247,8 @@ mod tests {
             _ => session(tag, command),
         });
         let dir = tempfile::tempdir().unwrap();
-        let settings = settings(port, dir.path());
+        let mut settings = settings(port, dir.path());
+        settings.poll = Duration::ZERO;
         let stop = Stop::new();
         let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
         let mut session = mailbox.open().unwrap();

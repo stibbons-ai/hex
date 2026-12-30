@@ -1926,11 +1926,15 @@ fn a_body_announced_at_the_largest_mailbox_size_is_refused_as_too_large() {
 
 #[test]
 fn body_responses_exceeding_remaining_reply_room_refuse_nothing() {
-    // Each response fits separately. After keeping UID 1's body, UID 999's no longer fits.
-    let mut prelude = b"* 1 FETCH (UID 1 BODY[] {90000}\r\n".to_vec();
-    prelude.resize(prelude.len() + 90_000, b'x');
-    prelude.extend_from_slice(b")\r\n* 9 FETCH (UID 999 BODY[] {90000}\r\n");
-    refuses_nothing(prelude);
+    // Each response fits separately. After keeping UID 1's body, neither second body fits.
+    for (sequence, uid) in [(9, 999), (1, 1)] {
+        let mut prelude = b"* 1 FETCH (UID 1 BODY[] {90000}\r\n".to_vec();
+        prelude.resize(prelude.len() + 90_000, b'x');
+        prelude.extend_from_slice(
+            format!(")\r\n* {sequence} FETCH (UID {uid} BODY[] {{90000}}\r\n").as_bytes(),
+        );
+        refuses_nothing(prelude);
+    }
 }
 
 #[test]
@@ -2737,7 +2741,7 @@ fn killed_at_the_move_the_email_is_already_durable_and_a_restart_only_moves_it()
     let log = server.stop();
     assert!(
         log.contains(&format!(
-            "accepted: Intake {intake} pending (run {run}), Category ER"
+            "accepted: Intake {intake} (run {run}), Category ER"
         )),
         "{log}"
     );
@@ -2782,7 +2786,7 @@ fn a_repeat_is_durable_before_move_and_restart_does_not_fetch_it_again() {
         assert_eq!(intakes[0].raw, first);
         assert!(
             log.contains(&format!(
-                "INBOX {VALIDITY}/1 accepted: Intake {} pending (run {})",
+                "INBOX {VALIDITY}/1 accepted: Intake {} (run {})",
                 intakes[0].id, intakes[0].run
             )),
             "{log}"
@@ -2829,7 +2833,9 @@ fn disconnect_after_move_reconciles_without_a_second_move() {
 }
 
 fn reconcile_move(disconnect: DropMove) {
-    let raw = email("uncertain", 5);
+    let raw =
+        b"Message-ID: <uncertain@example.test>\r\nContent-Type: application/pdf\r\n\r\n%PDF-original"
+            .to_vec();
     let other = email("unrelated", 5);
     let peer = Peer::start(
         "IMAP4rev1 MOVE IDLE",
@@ -2840,12 +2846,21 @@ fn reconcile_move(disconnect: DropMove) {
     );
     peer.state().drop_move = Some(disconnect);
     let home = Home::new(&peer, "");
-    let server = home.spawn();
+    let log_path = home.path("before-restart.log");
+    let server = Running(Some(
+        home.command()
+            .stderr(fs::File::create(&log_path).unwrap())
+            .spawn()
+            .unwrap(),
+    ));
     // Other mail advances on the live service's next session; only UID 1's MOVE is uncertain.
     peer.wait_for("a live rescan after the lost reply", |s| {
         s.logins >= 2 && s.idling == 1 && s.folder(ACCEPTED).iter().any(|m| m.flags.is_empty())
     });
-    let log = server.stop();
+    let extracted = format!("Intake {} extracted 1 Document(s):", IntakeId::derive(&raw));
+    wait_for_log(&log_path, |log| log.contains(&extracted));
+    server.stop();
+    let log = fs::read_to_string(&log_path).unwrap();
     let moves = |s: &State| {
         s.commands
             .iter()
@@ -2877,6 +2892,7 @@ fn reconcile_move(disconnect: DropMove) {
     };
     assert_eq!(initial.len(), 2);
     assert_eq!(initial[0].raw, raw);
+    assert_eq!(initial[0].state, IntakeState::Extracted);
     let uncertain = format!(
         "INBOX {VALIDITY}/1: Intake {} is recorded, but MOVE outcome is uncertain: \
                              cannot move the email: closed by the server; if still in INBOX, \
@@ -2894,18 +2910,33 @@ fn reconcile_move(disconnect: DropMove) {
     );
 
     // Restart skips the deferral. It must not issue even a no-op MOVE for an absent delivery.
+    let restart = peer.state().commands.len();
     let server = home.spawn();
     peer.wait_for("a rescan after restart", |s| {
         s.logins >= 3 && s.inbox().is_empty() && s.idling == 1
     });
-    server.stop();
+    let log = server.stop();
+    if disconnect == DropMove::Before {
+        let intake = &initial[0];
+        let accepted = format!(
+            "INBOX {VALIDITY}/1 accepted: Intake {} (run {}), Category ER",
+            intake.id, intake.run
+        );
+        assert!(log.contains(&accepted), "{log}");
+        assert!(!log.contains("pending"), "{log}");
+    }
     {
         let state = peer.state();
-        assert_eq!(fetches(&state), 1);
-        assert_eq!(
-            moves(&state),
-            if disconnect == DropMove::Before { 2 } else { 1 }
-        );
+        let retried: Vec<_> = state.commands[restart..]
+            .iter()
+            .filter(|c| c.contains("BODY.PEEK") || c.starts_with("UID MOVE"))
+            .map(String::as_str)
+            .collect();
+        if disconnect == DropMove::Before {
+            assert_eq!(retried, [format!("UID MOVE 1 \"{ACCEPTED}\"")]);
+        } else {
+            assert!(retried.is_empty(), "{retried:?}");
+        }
         assert_eq!(state.folder(ACCEPTED).len(), 2);
         let moved = state
             .folder(ACCEPTED)
@@ -2918,14 +2949,7 @@ fn reconcile_move(disconnect: DropMove) {
     }
     let (store, source) = home.store(&peer);
     let after = store.intakes(&source).unwrap();
-    assert_eq!(after.len(), initial.len());
-    for (after, before) in after.iter().zip(&initial) {
-        assert_eq!(after.id, before.id);
-        assert_eq!(after.run, before.run);
-        assert_eq!(after.delivery, before.delivery);
-        assert_eq!(after.category, before.category);
-        assert_eq!(after.raw, before.raw);
-    }
+    assert_eq!(after, initial);
 }
 
 #[test]
@@ -3026,7 +3050,7 @@ fn repeat_deliveries_with_and_without_message_id_only_move_to_accepted() {
                 .unwrap_or_else(|| panic!("{log}"))
         );
     }
-    assert_eq!(log.matches("pending (run").count(), 2, "{log}");
+    assert_eq!(log.matches("accepted: Intake ").count(), 2, "{log}");
 
     const NEW: u32 = 4_000_000_001;
     {
@@ -3067,7 +3091,7 @@ fn repeat_deliveries_with_and_without_message_id_only_move_to_accepted() {
             "{log}"
         );
     }
-    assert!(!log.contains("pending (run"), "{log}");
+    assert!(!log.contains("accepted: Intake "), "{log}");
     {
         let state = peer.state();
         for uid in [1, 2] {
