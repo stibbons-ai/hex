@@ -11,7 +11,7 @@ use std::fmt;
 use std::io;
 use std::time::{Duration, Instant};
 
-use hex_application::{ChannelError, ChatChannel, ChatRequest};
+use hex_application::{ChannelError, ChatChannel, ChatRequest, LedgerError, failure_reply};
 use hex_domain::{ChatAdapter, ChatId, Conversation, MessageText, MessageTs};
 use serde::Deserialize;
 use tungstenite::protocol::WebSocketConfig;
@@ -351,26 +351,27 @@ enum Handled {
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 
 /// Receives events over Socket Mode with the app-level token until shutdown, reconnecting
-/// with backoff, and hands each admitted request to `deliver`.
+/// with backoff. An admitted request is accepted before its envelope is acknowledged.
 pub struct SocketMode<'a> {
     pub settings: &'a SlackSettings,
     pub app: &'a Secret,
     pub tls: Option<&'a Tls>,
     pub shutdown: &'a ShutdownSignal,
+    pub channel: &'a dyn ChatChannel,
 }
 
 impl SocketMode<'_> {
-    pub fn run(&self, deliver: &dyn Fn(ChatRequest)) {
-        self.run_with(deliver, SILENCE);
+    pub fn run(&self, accept: &dyn Fn(&ChatRequest) -> Result<(), LedgerError>) {
+        self.run_with(accept, SILENCE);
     }
 
     /// [`Self::run`] with liveness thresholds `silence`, so tests need not wait a minute.
-    fn run_with(&self, deliver: &dyn Fn(ChatRequest), silence: Silence) {
+    fn run_with(&self, accept: &dyn Fn(&ChatRequest) -> Result<(), LedgerError>, silence: Silence) {
         let agent = http::agent(self.tls, API_DEADLINE);
         let mut dialer = Dialer::default();
         let mut backoff = MIN_BACKOFF;
         loop {
-            match self.connection(&agent, &mut dialer, deliver, &mut backoff, silence) {
+            match self.connection(&agent, &mut dialer, accept, &mut backoff, silence) {
                 Ended::Shutdown => return,
                 Ended::Reconnect(why) => diagnose!("hex-server: slack: reconnecting: {why}"),
                 Ended::Failed(why) => diagnose!("hex-server: slack: connection failed: {why}"),
@@ -387,7 +388,7 @@ impl SocketMode<'_> {
         &self,
         agent: &Agent,
         dialer: &mut Dialer,
-        deliver: &dyn Fn(ChatRequest),
+        accept: &dyn Fn(&ChatRequest) -> Result<(), LedgerError>,
         backoff: &mut Duration,
         silence: Silence,
     ) -> Ended {
@@ -406,7 +407,13 @@ impl SocketMode<'_> {
             match socket.read() {
                 Ok(Message::Text(text)) => {
                     (heard, pinged) = (Instant::now(), false);
-                    match self.envelope(&mut socket, text.as_bytes(), deliver) {
+                    match Self::envelope(
+                        self.settings,
+                        self.channel,
+                        &mut socket,
+                        text.as_bytes(),
+                        accept,
+                    ) {
                         Ok(Handled::Hello) => *backoff = MIN_BACKOFF,
                         Ok(Handled::Disconnect) => {
                             return Ended::Reconnect("Slack asked to reconnect");
@@ -498,12 +505,13 @@ impl SocketMode<'_> {
         Ok(socket)
     }
 
-    /// Acknowledges one envelope, then handles it.
+    /// Work admitted here is durable before Slack stops retrying its delivery.
     fn envelope(
-        &self,
-        socket: &mut WebSocket<Stream>,
+        settings: &SlackSettings,
+        channel: &dyn ChatChannel,
+        socket: &mut WebSocket<impl io::Read + io::Write>,
         text: &[u8],
-        deliver: &dyn Fn(ChatRequest),
+        accept: &dyn Fn(&ChatRequest) -> Result<(), LedgerError>,
     ) -> Result<Handled, String> {
         #[derive(Deserialize)]
         struct Envelope {
@@ -517,24 +525,42 @@ impl SocketMode<'_> {
             diagnose!("hex-server: slack: unreadable envelope ignored");
             return Ok(Handled::Other);
         };
-        if let Some(id) = &envelope.envelope_id {
+        let admitted = (envelope.kind.as_deref() == Some("events_api"))
+            .then(|| admit(settings, &envelope.payload));
+        let failure = if let Some(Ok(request)) = &admitted {
+            accept(request).err().map(|error| (request, error))
+        } else {
+            None
+        };
+        let acknowledged = if let Some(id) = &envelope.envelope_id {
             let ack = serde_json::json!({ "envelope_id": id }).to_string();
-            socket.send(Message::text(ack)).map_err(|e| ws_error(&e))?;
+            socket.send(Message::text(ack)).map_err(|e| ws_error(&e))
+        } else {
+            Ok(())
+        };
+        if let Some((_, error)) = &failure {
+            diagnose!("hex-server: slack: conversation acceptance failed: {error}");
         }
-        match envelope.kind.as_deref() {
-            Some("hello") => return Ok(Handled::Hello),
-            Some("disconnect") => return Ok(Handled::Disconnect),
-            Some("events_api") => {}
+        acknowledged?;
+        if let Some((request, _)) = failure
+            && let Err(e) = channel.reply(&request.conversation, &failure_reply())
+        {
+            diagnose!("hex-server: slack: acceptance apology not posted: {e}");
+        }
+        Ok(match envelope.kind.as_deref() {
+            Some("hello") => Handled::Hello,
+            Some("disconnect") => Handled::Disconnect,
+            Some("events_api") => {
+                if let Some(Err(denied)) = admitted {
+                    diagnose!("hex-server: slack: event ignored: {denied}");
+                }
+                Handled::Other
+            }
             _ => {
                 diagnose!("hex-server: slack: envelope ignored: not an Events API event");
-                return Ok(Handled::Other);
+                Handled::Other
             }
-        }
-        match admit(self.settings, &envelope.payload) {
-            Ok(request) => deliver(request),
-            Err(denied) => diagnose!("hex-server: slack: event ignored: {denied}"),
-        }
-        Ok(Handled::Other)
+        })
     }
 }
 
@@ -611,6 +637,77 @@ mod tests {
             }
         }
         event
+    }
+
+    #[test]
+    fn acknowledgement_follows_acceptance_and_precedes_the_failure_apology() {
+        use std::cell::RefCell;
+
+        struct Wire<'a>(&'a RefCell<Vec<&'static str>>, Vec<u8>, bool);
+        impl Read for Wire<'_> {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Ok(0)
+            }
+        }
+        impl Write for Wire<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.borrow_mut().push("acknowledge");
+                if self.2 {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                self.1.write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct Channel<'a>(&'a RefCell<Vec<&'static str>>);
+        impl ChatChannel for Channel<'_> {
+            fn reply(
+                &self,
+                conversation: &Conversation,
+                text: &MessageText,
+            ) -> Result<(), ChannelError> {
+                assert_eq!(conversation.root.as_str(), "1.000200");
+                assert_eq!(*text, failure_reply());
+                self.0.borrow_mut().push("apologize");
+                Ok(())
+            }
+        }
+
+        let events = RefCell::new(Vec::new());
+        let envelope = serde_json::json!({
+            "envelope_id":"e1", "type":"events_api", "payload":payload(dm(serde_json::json!({}))),
+        })
+        .to_string();
+        for ack_fails in [false, true] {
+            events.borrow_mut().clear();
+            let mut socket = WebSocket::from_raw_socket(
+                Wire(&events, Vec::new(), ack_fails),
+                tungstenite::protocol::Role::Server,
+                None,
+            );
+            let handled = SocketMode::envelope(
+                &settings(),
+                &Channel(&events),
+                &mut socket,
+                envelope.as_bytes(),
+                &|request| {
+                    assert_eq!(request.text.as_str(), "hi");
+                    events.borrow_mut().push("accept");
+                    Err(LedgerError::InUse)
+                },
+            );
+            if ack_fails {
+                assert!(handled.is_err());
+                assert_eq!(*events.borrow(), ["accept", "acknowledge"]);
+            } else {
+                handled.unwrap();
+                assert_eq!(*events.borrow(), ["accept", "acknowledge", "apologize"]);
+                assert!(socket.get_ref().1.ends_with(br#"{"envelope_id":"e1"}"#));
+            }
+        }
     }
 
     #[test]
@@ -822,11 +919,17 @@ mod tests {
         };
         let app = Secret::parse("xapp-x", "xapp-").unwrap();
         let tls = Tls::trusting_nothing();
+        let channel = SlackWeb::new(
+            &settings.api,
+            Secret::parse("xoxb-x", "xoxb-").unwrap(),
+            None,
+        );
         let socket_mode = SocketMode {
             settings: &settings,
             app: &app,
             tls: Some(&tls),
             shutdown,
+            channel: &channel,
         };
         let started = Instant::now();
         let opened = socket_mode.open(
@@ -986,14 +1089,22 @@ mod tests {
         let settings = SlackSettings { api, ..settings() };
         let app = Secret::parse("xapp-x", "xapp-").unwrap();
         let shutdown = ShutdownSignal::install().unwrap();
-        let socket_mode = SocketMode {
-            settings: &settings,
-            app: &app,
-            tls: None,
-            shutdown: &shutdown,
-        };
+        let channel = SlackWeb::new(
+            &settings.api,
+            Secret::parse("xoxb-x", "xoxb-").unwrap(),
+            None,
+        );
         thread::scope(|scope| {
-            let run = scope.spawn(|| socket_mode.run_with(&|_| {}, silence));
+            let run = scope.spawn(|| {
+                SocketMode {
+                    settings: &settings,
+                    app: &app,
+                    tls: None,
+                    shutdown: &shutdown,
+                    channel: &channel,
+                }
+                .run_with(&|_| Ok(()), silence);
+            });
             let result = body();
             shutdown.raise();
             run.join().unwrap();
