@@ -1,11 +1,16 @@
 //! The language model over Anthropic's Messages API: one unary, non-streamed request per
 //! Conversation turn, with the configured model and output limit and no fallback.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
-use hex_application::{ChatMessage, LanguageModel, ModelError, Role};
+use hex_application::{
+    ChatMessage, Continuation, LanguageModel, ModelError, ModelTurn, RecordedTurn, ToolCall,
+    ToolCalls, ToolDescription, ToolOutcome, Turn,
+};
 use hex_domain::MessageText;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use ureq::Agent;
 
 use crate::http::{self, CallError, Tls, Url};
@@ -47,6 +52,7 @@ pub struct Anthropic {
     key: Secret,
     name: ModelName,
     max_tokens: u32,
+    continuation_format: String,
 }
 
 impl Anthropic {
@@ -66,48 +72,264 @@ impl Anthropic {
             key,
             name: settings.name.clone(),
             max_tokens: settings.max_tokens,
+            continuation_format: format!("anthropic:{}", settings.name.0),
         }
     }
 }
 
 #[derive(Deserialize)]
-struct Response {
-    content: Vec<Block>,
+struct Response<'a> {
+    #[serde(borrow)]
+    content: &'a RawValue,
     stop_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct Block {
+struct Block<'a> {
     #[serde(rename = "type")]
     kind: String,
     text: Option<String>,
+    id: Option<String>,
+    name: Option<String>,
+    #[serde(borrow)]
+    input: Option<&'a RawValue>,
+}
+
+#[derive(Serialize)]
+struct Request<'a> {
+    model: &'a str,
+    max_tokens: u32,
+    messages: Vec<Message<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<RequestTool<'a>>,
+}
+
+#[derive(Serialize)]
+struct RequestTool<'a> {
+    name: &'a str,
+    description: &'a str,
+    input_schema: &'a RawValue,
+}
+
+#[derive(Serialize)]
+struct Message<'a> {
+    role: &'static str,
+    content: Content<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Content<'a> {
+    Text(&'a str),
+    Blocks(Vec<RequestBlock<'a>>),
+    Opaque(&'a RawValue),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum RequestBlock<'a> {
+    Text {
+        text: &'a str,
+    },
+    ToolUse {
+        id: &'a str,
+        name: &'a str,
+        input: &'a RawValue,
+    },
+    ToolResult {
+        tool_use_id: &'a str,
+        content: &'a str,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        is_error: bool,
+    },
+}
+
+fn object(json: &str) -> Result<&RawValue, ModelError> {
+    if !json.trim_start().starts_with('{') {
+        return Err(ModelError::InvalidResponse);
+    }
+    serde_json::from_str(json).map_err(|_| ModelError::InvalidResponse)
+}
+
+impl Anthropic {
+    fn messages<'a>(&self, history: &'a [ChatMessage]) -> Result<Vec<Message<'a>>, ModelError> {
+        let mut messages = Vec::with_capacity(history.len());
+        for entry in history {
+            match entry {
+                ChatMessage::Question(text) => messages.push(Message {
+                    role: "user",
+                    content: Content::Text(text.as_str()),
+                }),
+                ChatMessage::Turn(turn) => {
+                    messages.push(Message {
+                        role: "assistant",
+                        content: self.content(turn)?,
+                    });
+                    if let Turn::Tools { calls, .. } = turn {
+                        let results = calls
+                            .as_slice()
+                            .iter()
+                            .map(|record| {
+                                let (content, is_error) = match &record.outcome {
+                                    Some(ToolOutcome::Succeeded(text)) => (text.as_str(), false),
+                                    Some(ToolOutcome::Failed(text)) => (text.as_str(), true),
+                                    None => return Err(ModelError::InvalidResponse),
+                                };
+                                Ok(RequestBlock::ToolResult {
+                                    tool_use_id: &record.call.provider_id,
+                                    content,
+                                    is_error,
+                                })
+                            })
+                            .collect::<Result<_, _>>()?;
+                        messages.push(Message {
+                            role: "user",
+                            content: Content::Blocks(results),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(messages)
+    }
+
+    fn content<'a>(&self, turn: &'a RecordedTurn) -> Result<Content<'a>, ModelError> {
+        let continuation = match turn {
+            Turn::Answer { continuation, .. } | Turn::Tools { continuation, .. } => continuation,
+        };
+        // Thinking and signatures are model-specific. Replay the entire content array unchanged.
+        if let Some(continuation) = continuation
+            && continuation.format == self.continuation_format
+        {
+            if !continuation.data.trim_start().starts_with('[') {
+                return Err(ModelError::InvalidResponse);
+            }
+            return serde_json::from_str(&continuation.data)
+                .map(Content::Opaque)
+                .map_err(|_| ModelError::InvalidResponse);
+        }
+        match turn {
+            Turn::Answer { text, .. } => Ok(Content::Text(text.as_str())),
+            Turn::Tools { text, calls, .. } => {
+                let mut blocks =
+                    Vec::with_capacity(calls.as_slice().len() + usize::from(text.is_some()));
+                if let Some(text) = text {
+                    blocks.push(RequestBlock::Text {
+                        text: text.as_str(),
+                    });
+                }
+                for record in calls.as_slice() {
+                    let call = &record.call;
+                    blocks.push(RequestBlock::ToolUse {
+                        id: &call.provider_id,
+                        name: &call.name,
+                        input: object(&call.arguments)?,
+                    });
+                }
+                Ok(Content::Blocks(blocks))
+            }
+        }
+    }
+
+    fn decode(&self, body: &[u8]) -> Result<ModelTurn, ModelError> {
+        let response: Response<'_> =
+            serde_json::from_slice(body).map_err(|_| ModelError::InvalidResponse)?;
+        let blocks: Vec<Block<'_>> = serde_json::from_str(response.content.get())
+            .map_err(|_| ModelError::InvalidResponse)?;
+        let stop = response.stop_reason.as_deref();
+        let mut answer = String::new();
+        let mut ids = HashSet::new();
+        let mut calls = Vec::new();
+        for block in &blocks {
+            match block.kind.as_str() {
+                "text" => {
+                    answer.push_str(block.text.as_deref().ok_or(ModelError::InvalidResponse)?)
+                }
+                "tool_use" => {
+                    let id = block
+                        .id
+                        .as_deref()
+                        .filter(|id| !id.is_empty())
+                        .ok_or(ModelError::InvalidResponse)?;
+                    if stop != Some("tool_use") || !ids.insert(id) {
+                        return Err(ModelError::InvalidResponse);
+                    }
+                    let name = block
+                        .name
+                        .as_ref()
+                        .filter(|name| !name.is_empty())
+                        .ok_or(ModelError::InvalidResponse)?;
+                    let input = block
+                        .input
+                        .filter(|input| input.get().starts_with('{'))
+                        .ok_or(ModelError::InvalidResponse)?;
+                    calls.push(ToolCall {
+                        provider_id: id.into(),
+                        name: name.clone(),
+                        arguments: input.get().into(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        let continuation = || {
+            Some(Continuation {
+                format: self.continuation_format.clone(),
+                data: response.content.get().into(),
+            })
+        };
+        let text = || MessageText::parse(&answer).map_err(|_| ModelError::InvalidResponse);
+        match stop {
+            Some("end_turn" | "stop_sequence") => Ok(Turn::Answer {
+                text: text()?,
+                continuation: continuation(),
+            }),
+            Some("tool_use") => Ok(Turn::Tools {
+                calls: ToolCalls::new(calls).ok_or(ModelError::InvalidResponse)?,
+                text: if answer.trim().is_empty() {
+                    None
+                } else {
+                    Some(text()?)
+                },
+                continuation: continuation(),
+            }),
+            Some("max_tokens") => Err(ModelError::Truncated),
+            Some("refusal") => Err(ModelError::Refused),
+            _ => Err(ModelError::InvalidResponse),
+        }
+    }
 }
 
 impl LanguageModel for Anthropic {
-    fn answer(&self, messages: &[ChatMessage]) -> Result<MessageText, ModelError> {
-        let messages: Vec<_> = messages
-            .iter()
-            .map(|message| {
-                let role = match message.role {
-                    Role::User => "user",
-                    Role::Assistant => "assistant",
-                };
-                serde_json::json!({"role": role, "content": message.text.as_str()})
-            })
-            .collect();
-        let mut body = serde_json::json!({
-            "model": self.name.0,
-            "max_tokens": self.max_tokens,
-        });
-        body["messages"] = serde_json::Value::Array(messages);
-        let (status, body) = http::post_json(
+    fn turn(
+        &self,
+        history: &[ChatMessage],
+        tools: &[&ToolDescription],
+    ) -> Result<ModelTurn, ModelError> {
+        let request = Request {
+            model: &self.name.0,
+            max_tokens: self.max_tokens,
+            messages: self.messages(history)?,
+            tools: tools
+                .iter()
+                .map(|tool| {
+                    Ok(RequestTool {
+                        name: tool.name,
+                        description: tool.description,
+                        input_schema: object(tool.schema)?,
+                    })
+                })
+                .collect::<Result<_, _>>()?,
+        };
+        let request = serde_json::to_vec(&request).map_err(|_| ModelError::InvalidResponse)?;
+        let (status, body) = http::post_json_bytes(
             &self.agent,
             &self.url,
             &[
                 ("x-api-key", self.key.expose()),
                 ("anthropic-version", API_VERSION),
             ],
-            &body,
+            &request,
         )
         .map_err(|e| match e {
             CallError::Timeout => ModelError::Timeout,
@@ -122,23 +344,7 @@ impl LanguageModel for Anthropic {
             500.. => return Err(ModelError::Unavailable { status }),
             _ => return Err(ModelError::InvalidResponse),
         }
-        // Never quoted in an error: the body holds the answer.
-        let response: Response =
-            serde_json::from_slice(&body).map_err(|_| ModelError::InvalidResponse)?;
-        match response.stop_reason.as_deref() {
-            Some("end_turn" | "stop_sequence") => {}
-            Some("max_tokens") => return Err(ModelError::Truncated),
-            Some("refusal") => return Err(ModelError::Refused),
-            _ => return Err(ModelError::InvalidResponse),
-        }
-        // Thinking and other non-text blocks are not part of the answer.
-        let text: String = response
-            .content
-            .iter()
-            .filter(|block| block.kind == "text")
-            .filter_map(|block| block.text.as_deref())
-            .collect();
-        MessageText::parse(&text).map_err(|_| ModelError::InvalidResponse)
+        self.decode(&body)
     }
 }
 
@@ -169,10 +375,10 @@ mod tests {
         };
         let key = Secret::parse("sk-ant-x", "sk-ant-").unwrap();
         let model = Anthropic::with_deadline(&settings, key, None, Duration::from_millis(300));
-        let answered = model.answer(&[ChatMessage {
-            role: Role::User,
-            text: MessageText::parse("q").unwrap(),
-        }]);
+        let answered = model.turn(
+            &[ChatMessage::Question(MessageText::parse("q").unwrap())],
+            &[],
+        );
         assert_eq!(answered, Err(ModelError::Timeout));
     }
 }

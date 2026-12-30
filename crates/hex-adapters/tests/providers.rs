@@ -4,6 +4,7 @@
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpListener;
 use std::process::Command;
+use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
 
@@ -11,8 +12,12 @@ use hex_adapters::anthropic::{Anthropic, ModelName, ModelSettings};
 use hex_adapters::http::Url;
 use hex_adapters::secret::Secret;
 use hex_adapters::slack::{ADAPTER, SlackWeb};
-use hex_application::{ChannelError, ChatChannel, ChatMessage, LanguageModel, ModelError, Role};
+use hex_application::{
+    ChannelError, ChatChannel, ChatMessage, LanguageModel, ModelError, ModelTurn, RecordedCall,
+    ToolCalls, ToolDescription, ToolOutcome, Turn,
+};
 use hex_domain::{ChatId, Conversation, MessageText, MessageTs};
+use serde_json::{Value, json};
 
 const LEAK: &str = "SENTINEL-provider-text";
 
@@ -23,6 +28,11 @@ fn respond(status: u16, body: String) -> Url {
 
 /// Like [`respond`], with extra `headers` lines.
 fn respond_with(status: u16, headers: String, body: String) -> Url {
+    request_peer(status, headers, body).0
+}
+
+fn request_peer(status: u16, headers: String, body: String) -> (Url, Receiver<Vec<u8>>) {
+    let (observed, request) = mpsc::channel();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     thread::spawn(move || {
@@ -36,7 +46,9 @@ fn respond_with(status: u16, headers: String, body: String) -> Url {
             }
             line.clear();
         }
-        reader.read_exact(&mut vec![0; length]).unwrap();
+        let mut bytes = vec![0; length];
+        reader.read_exact(&mut bytes).unwrap();
+        let _ = observed.send(bytes);
         let mut stream = stream;
         let _ = write!(
             stream,
@@ -44,27 +56,35 @@ fn respond_with(status: u16, headers: String, body: String) -> Url {
             body.len()
         );
     });
-    Url::http(&format!("http://127.0.0.1:{port}")).unwrap()
+    (
+        Url::http(&format!("http://127.0.0.1:{port}")).unwrap(),
+        request,
+    )
 }
 
 fn secret(value: &str) -> Secret {
     Secret::parse(value, &value[..value.find('-').unwrap() + 1]).unwrap()
 }
 
-fn ask(status: u16, body: String) -> Result<MessageText, ModelError> {
+fn ask(status: u16, body: String) -> Result<ModelTurn, ModelError> {
     ask_at(respond(status, body))
 }
 
-fn ask_at(api: Url) -> Result<MessageText, ModelError> {
+fn ask_at(api: Url) -> Result<ModelTurn, ModelError> {
+    model(api, "m").turn(&[question()], &[])
+}
+
+fn question() -> ChatMessage {
+    ChatMessage::Question(MessageText::parse("q").unwrap())
+}
+
+fn model(api: Url, name: &str) -> Anthropic {
     let settings = ModelSettings {
         api,
-        name: ModelName::parse("m").unwrap(),
+        name: ModelName::parse(name).unwrap(),
         max_tokens: 8,
     };
-    Anthropic::new(&settings, secret("sk-ant-x"), None).answer(&[ChatMessage {
-        role: Role::User,
-        text: MessageText::parse("q").unwrap(),
-    }])
+    Anthropic::new(&settings, secret("sk-ant-x"), None)
 }
 
 fn post_at(api: Url) -> Result<(), ChannelError> {
@@ -117,7 +137,10 @@ fn turn(stop: &str, text: &str) -> String {
 
 #[test]
 fn model_responses_map_to_typed_errors_without_provider_text() {
-    assert_eq!(ask(200, turn("end_turn", "fine")).unwrap().as_str(), "fine");
+    let Turn::Answer { text, .. } = ask(200, turn("end_turn", "fine")).unwrap() else {
+        panic!("expected an answer")
+    };
+    assert_eq!(text.as_str(), "fine");
     let leaky = format!(r#"{{"error":{{"message":"{LEAK}"}}}}"#);
     for (status, body, want) in [
         (429, leaky.clone(), ModelError::RateLimited),
@@ -141,6 +164,104 @@ fn model_responses_map_to_typed_errors_without_provider_text() {
     }
     // Nothing listens on the port any more: one failed connection, no retry.
     assert_eq!(ask_at(closed()), Err(ModelError::Transport));
+}
+
+#[test]
+fn replays_verbatim_thinking_and_grouped_results_or_rebuilds_for_another_model() {
+    let raw = r#"[ {"type":"thinking","signature":"signed","thinking":"private"}, {"type":"text","text":"before"}, {"type":"tool_use","id":"a","name":"lookup","input":{"x":1}}, {"type":"tool_use","id":"b","name":"lookup","input":{}} ]"#;
+    let Turn::Tools {
+        text,
+        calls,
+        continuation,
+    } = ask(
+        200,
+        format!(r#"{{"content":{raw},"stop_reason":"tool_use"}}"#),
+    )
+    .unwrap()
+    else {
+        panic!("expected tools")
+    };
+    assert_eq!(continuation.as_ref().unwrap().data, raw);
+    let mut recorded = calls.as_slice().iter().cloned();
+    let history = [
+        question(),
+        ChatMessage::Turn(Turn::Tools {
+            text,
+            continuation,
+            calls: ToolCalls::new(vec![
+                RecordedCall {
+                    call: recorded.next().unwrap(),
+                    outcome: Some(ToolOutcome::Succeeded("found".into())),
+                },
+                RecordedCall {
+                    call: recorded.next().unwrap(),
+                    outcome: Some(ToolOutcome::Failed("not found".into())),
+                },
+            ])
+            .unwrap(),
+        }),
+    ];
+    let tool = ToolDescription {
+        name: "lookup",
+        description: "Look up a fixture",
+        schema: r#"{"type":"object"}"#,
+    };
+    let original: Value = serde_json::from_str(raw).unwrap();
+    let rebuilt = json!([
+        {"type":"text","text":"before"},
+        {"type":"tool_use","id":"a","name":"lookup","input":{"x":1}},
+        {"type":"tool_use","id":"b","name":"lookup","input":{}},
+    ]);
+    for (name, content) in [("m", original), ("changed", rebuilt)] {
+        let (api, request) = request_peer(200, String::new(), turn("end_turn", "done"));
+        assert!(matches!(
+            model(api, name).turn(&history, &[&tool]),
+            Ok(Turn::Answer { .. })
+        ));
+        let sent = request.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&sent).unwrap(),
+            json!({
+                "model": name, "max_tokens": 8,
+                "tools": [{"name": "lookup", "description": "Look up a fixture", "input_schema":{"type":"object"}}],
+                "messages": [
+                    {"role":"user","content":"q"},
+                    {"role":"assistant","content":content},
+                    {"role":"user","content":[
+                        {"type":"tool_result","tool_use_id":"a","content":"found"},
+                        {"type":"tool_result","tool_use_id":"b","content":"not found","is_error":true},
+                    ]},
+                ],
+            })
+        );
+        assert_eq!(String::from_utf8(sent).unwrap().contains(raw), name == "m");
+    }
+}
+
+#[test]
+fn rejects_inconsistent_tool_stops_bad_ids_and_non_object_arguments() {
+    let block = |id, input| json!({"type":"tool_use","name":"lookup","id":id,"input":input});
+    let valid = block("a", json!({}));
+    for (stop, content) in [
+        ("tool_use", json!([{"type":"text","text":LEAK}])),
+        ("end_turn", json!([valid.clone()])),
+        ("max_tokens", json!([valid.clone()])),
+        ("tool_use", json!([block("", json!({}))])),
+        ("tool_use", json!([valid.clone(), valid])),
+        ("tool_use", json!([block("a", json!([LEAK]))])),
+        (
+            "tool_use",
+            json!([{"type":"tool_use","id":"a","name":"lookup"}]),
+        ),
+    ] {
+        let error = ask(
+            200,
+            json!({"content": content, "stop_reason":stop}).to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(error, ModelError::InvalidResponse);
+        assert!(!format!("{error} {error:?}").contains(LEAK));
+    }
 }
 
 /// Valid JSON the adapters would accept, padded past [`hex_adapters::http::MAX_RESPONSE`].
@@ -178,7 +299,9 @@ const PROXY_CHILD: &str = "HEX_TEST_PROXY_CHILD";
 #[test]
 fn the_environment_proxy_is_never_used() {
     if std::env::var_os(PROXY_CHILD).is_some() {
-        assert_eq!(ask(200, turn("end_turn", "fine")).unwrap().as_str(), "fine");
+        assert!(
+            matches!(ask(200, turn("end_turn", "fine")), Ok(Turn::Answer { text, .. }) if text.as_str() == "fine")
+        );
         assert_eq!(post_at(respond(200, r#"{"ok":true}"#.into())), Ok(()));
         // Control: a client with ureq's defaults does go to the proxy, which never answers.
         let default = ureq::Agent::config_builder()
