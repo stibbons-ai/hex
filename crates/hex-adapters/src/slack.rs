@@ -5,7 +5,7 @@
 //! Main channel is admitted. Accept it before acknowledging; a redelivery is deduplicated by
 //! the store. After acknowledgement, one worker attempts apologies for failed acceptances.
 //! Overflow and work left after the shutdown drain budget are dropped and logged. Only if the
-//! worker cannot start does the receiver post directly.
+//! worker is unavailable does the receiver post directly.
 
 use std::fmt;
 use std::io;
@@ -729,36 +729,74 @@ mod tests {
         }
     }
 
+    fn assert_apology_diagnostic(test: &str, expected: &str, exercise: impl FnOnce()) {
+        const CHILD: &str = "HEX_TEST_APOLOGY_DIAGNOSTIC";
+        if std::env::var(CHILD).ok().as_deref() == Some(test) {
+            exercise();
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, test)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            output.status.success(),
+            "{stderr}\n{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(stderr.lines().collect::<Vec<_>>(), [expected]);
+    }
+
     #[test]
     fn full_apology_queue_drops_without_posting_directly() {
-        let (send, receive) = sync_channel(1);
-        let first = apology_target("1.1");
-        send.send(first.clone()).unwrap();
-        hand_off_apology(&send, apology_target("2.1"), |_| {
-            panic!("posted on receiver")
-        });
-        assert_eq!(receive.try_recv().unwrap(), first);
-        assert!(receive.try_recv().is_err());
+        assert_apology_diagnostic(
+            "slack::tests::full_apology_queue_drops_without_posting_directly",
+            "hex-server: slack: acceptance apology queue full; dropped apology",
+            || {
+                let mut receive = None;
+                let send = start_apology_worker(|receiver| {
+                    receive = Some(receiver);
+                    Ok(())
+                });
+                let receive = receive.unwrap();
+                let target = |n| apology_target(&format!("{n}.1"));
+                for n in 1..=1025 {
+                    hand_off_apology(&send, target(n), |_| panic!("posted on receiver"));
+                }
+                for n in 1..=1024 {
+                    assert_eq!(receive.try_recv().unwrap(), target(n));
+                }
+                assert!(receive.try_recv().is_err());
+            },
+        );
     }
 
     #[test]
     fn apology_worker_drops_remaining_work_after_shutdown_budget() {
-        let (send, receive) = sync_channel(3);
-        for root in ["1.1", "2.1", "3.1"] {
-            send.send(apology_target(root)).unwrap();
-        }
-        drop(send);
-        let stopped = std::cell::Cell::new(false);
-        post_apologies(
-            receive,
-            || stopped.get(),
-            Duration::ZERO,
-            |conversation| {
-                assert_eq!(conversation.root.as_str(), "1.1");
-                assert!(!stopped.replace(true));
+        assert_apology_diagnostic(
+            "slack::tests::apology_worker_drops_remaining_work_after_shutdown_budget",
+            "hex-server: slack: dropped 2 acceptance apologies on shutdown",
+            || {
+                let (send, receive) = sync_channel(3);
+                for root in ["1.1", "2.1", "3.1"] {
+                    send.send(apology_target(root)).unwrap();
+                }
+                drop(send);
+                let stopped = std::cell::Cell::new(false);
+                post_apologies(
+                    receive,
+                    || stopped.get(),
+                    Duration::ZERO,
+                    |conversation| {
+                        assert_eq!(conversation.root.as_str(), "1.1");
+                        assert!(!stopped.replace(true));
+                    },
+                );
+                assert!(stopped.get());
             },
         );
-        assert!(stopped.get());
     }
 
     #[test]
