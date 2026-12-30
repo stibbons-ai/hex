@@ -152,7 +152,8 @@ impl SqliteConversationStore {
     }
 
     /// Commits a new question, returning false if the message ID already exists.
-    /// Refuses new questions if prior messages refer to a missing Conversation row.
+    /// Refuses new questions if prior messages refer to a missing Conversation row
+    /// or the Conversation row is stored under a wrong ID.
     pub fn accept(&self, request: &ChatRequest) -> Result<bool, LedgerError> {
         let mut connection = self.connection()?;
         let tx = connection
@@ -166,17 +167,18 @@ impl SqliteConversationStore {
         }
         let conversation = &request.conversation;
         let key = ConversationId::derive(conversation).to_bytes();
+        let coordinates = (
+            key,
+            conversation.adapter.as_str(),
+            conversation.workspace.as_str(),
+            conversation.channel.as_str(),
+            conversation.root.as_str(),
+        );
         let inserted = tx
             .execute(
                 "INSERT INTO conversations (id, adapter, workspace, channel, root)
              VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (id) DO NOTHING",
-                (
-                    key,
-                    conversation.adapter.as_str(),
-                    conversation.workspace.as_str(),
-                    conversation.channel.as_str(),
-                    conversation.root.as_str(),
-                ),
+                coordinates,
             )
             .map_err(storage("record a conversation"))?;
         if inserted != 0
@@ -189,6 +191,19 @@ impl SqliteConversationStore {
                 .map_err(storage("check for orphaned messages"))?
         {
             return Err(LedgerError::Corrupt("missing conversation"));
+        }
+        // shortcut: full scan per new thread; add an index if thread counts make it slow.
+        if inserted != 0
+            && tx
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM conversations
+                     WHERE id != ?1 AND adapter = ?2 AND workspace = ?3 AND channel = ?4 AND root = ?5)",
+                    coordinates,
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(storage("check for a miskeyed conversation"))?
+        {
+            return Err(LedgerError::Corrupt("conversation id"));
         }
         tx.execute(
             "INSERT INTO messages (id, conversation, question) VALUES (?1, ?2, ?3)",

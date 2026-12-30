@@ -727,6 +727,11 @@ fn a_missing_parent_is_reported_once_and_refuses_new_questions_until_repaired() 
 }
 
 #[test]
+fn a_wrong_conversation_key_is_reported_once_and_refuses_new_questions_until_repaired() {
+    damaged_conversation(Damage::ConversationKey);
+}
+
+#[test]
 fn an_invalid_pending_message_id_blocks_only_its_conversation() {
     damaged_conversation(Damage::MessageId);
 }
@@ -735,15 +740,16 @@ fn an_invalid_pending_message_id_blocks_only_its_conversation() {
 enum Damage {
     Root,
     MissingParent,
+    ConversationKey,
     MessageId,
 }
 
 fn damaged_conversation(damage: Damage) {
-    let missing_parent = matches!(damage, Damage::MissingParent);
+    let refuses_questions = matches!(damage, Damage::MissingParent | Damage::ConversationKey);
     let posts = "/api/chat.postMessage";
     let ws = WsPeer::start();
     let peer = HttpPeer::scripted(ws.port, move |request| {
-        (missing_parent && request.path == posts && request.body["text"] == FAILURE_REPLY)
+        (refuses_questions && request.path == posts && request.body["text"] == FAILURE_REPLY)
             .then(|| (200, json!({"ok":false, "error":"internal_error"})))
     });
     let home = Home::default();
@@ -768,7 +774,26 @@ fn damaged_conversation(damage: Damage) {
             row.get(0)
         })
         .unwrap();
+    let move_key = |from: &[u8], to: &[u8]| {
+        let tx = db.unchecked_transaction().unwrap();
+        tx.pragma_update(None, "defer_foreign_keys", true).unwrap();
+        assert_eq!(
+            tx.execute("UPDATE conversations SET id = ?1 WHERE id = ?2", (to, from))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            tx.execute(
+                "UPDATE messages SET conversation = ?1 WHERE conversation = ?2",
+                (to, from)
+            )
+            .unwrap(),
+            2
+        );
+        tx.commit().unwrap();
+    };
     match damage {
+        Damage::ConversationKey => move_key(&key, &[0; 16]),
         Damage::MissingParent => {
             db.pragma_update(None, "foreign_keys", false).unwrap();
             db.execute(
@@ -797,11 +822,11 @@ fn damaged_conversation(damage: Damage) {
             "SELECT
                 (SELECT json_group_array(json_array(hex(id), adapter, workspace, channel, root)
                                          ORDER BY id)
-                 FROM conversations WHERE id = ?1 OR id = zeroblob(16)),
+                 FROM conversations WHERE id = ?1 OR id = zeroblob(16) OR root = '1.1'),
                 (SELECT json_group_array(json_array(position, hex(id), hex(conversation),
                                                    question, state, attempts, failed)
                                          ORDER BY position)
-                 FROM messages WHERE position = 1 OR conversation = ?1)",
+                 FROM messages WHERE position = 1 OR conversation IN (?1, zeroblob(16)))",
             [&key],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
@@ -816,7 +841,7 @@ fn damaged_conversation(damage: Damage) {
         "2.1"
     );
     let mut sent = 1;
-    if missing_parent {
+    if refuses_questions {
         slack.dm(USER, "QUESTION-refused", "1.3", Some("1.1"));
         sent += 1;
         let replies = peer.wait_for_within(posts, sent, prompt);
@@ -842,7 +867,7 @@ fn damaged_conversation(damage: Damage) {
     assert_clean(&log);
     let field = match damage {
         Damage::Root => "conversation root",
-        Damage::MissingParent => "conversation id",
+        Damage::MissingParent | Damage::ConversationKey => "conversation id",
         Damage::MessageId => "message id",
     };
     let skipped: Vec<_> = log
@@ -858,23 +883,24 @@ fn damaged_conversation(damage: Damage) {
     );
     assert_eq!(
         log.matches("acceptance apology not posted").count(),
-        usize::from(missing_parent),
+        usize::from(refuses_questions),
         "{log}"
     );
     assert_eq!(damaged_rows(), before);
 
-    let (repair, id) = match damage {
-        Damage::Root => ("UPDATE conversations SET root = '1.1' WHERE id = ?1", &key),
-        Damage::MissingParent => (
+    let repair = |sql: &str, id: &[u8]| assert_eq!(db.execute(sql, [id]).unwrap(), 1);
+    match damage {
+        Damage::ConversationKey => move_key(&[0; 16], &key),
+        Damage::Root => repair("UPDATE conversations SET root = '1.1' WHERE id = ?1", &key),
+        Damage::MissingParent => repair(
             "UPDATE conversations SET id = ?1 WHERE id = zeroblob(16)",
             &key,
         ),
-        Damage::MessageId => (
+        Damage::MessageId => repair(
             "UPDATE messages SET id = ?1 WHERE position = 1",
             &original_message_id,
         ),
-    };
-    assert_eq!(db.execute(repair, [id]).unwrap(), 1);
+    }
     drop(db);
     let service = home.spawn(&config, &TOKENS);
     let _slack = ws.next();

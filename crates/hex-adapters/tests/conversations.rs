@@ -197,6 +197,144 @@ fn a_missing_parent_with_only_closed_messages_is_not_recreated() {
 }
 
 #[test]
+fn a_wrong_conversation_key_refuses_new_questions_until_repaired() {
+    for closed in [false, true] {
+        let dir = private_dir();
+        let first = request("1.1", "1.1", "first");
+        let second = request("1.1", "1.2", "second");
+        let third = request("1.1", "1.3", "third");
+        let healthy = request("2.1", "2.1", "healthy");
+        {
+            let store = SqliteConversationStore::open(dir.path()).unwrap();
+            for question in [&first, &second, &healthy] {
+                assert!(store.accept(question).unwrap());
+            }
+            if closed {
+                for question in [&first, &second] {
+                    store
+                        .record_turn(question.id(), 0, &answer("done"))
+                        .unwrap();
+                    store.close(question.id()).unwrap();
+                }
+            }
+        }
+        let db = Connection::open(dir.path().join(FILE)).unwrap();
+        db.pragma_update(None, "foreign_keys", true).unwrap();
+        let move_key = |from: [u8; 16], to: [u8; 16]| {
+            let tx = db.unchecked_transaction().unwrap();
+            tx.pragma_update(None, "defer_foreign_keys", true).unwrap();
+            assert_eq!(
+                tx.execute("UPDATE conversations SET id = ?1 WHERE id = ?2", (to, from))
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                tx.execute(
+                    "UPDATE messages SET conversation = ?1 WHERE conversation = ?2",
+                    (to, from)
+                )
+                .unwrap(),
+                2
+            );
+            tx.commit().unwrap();
+        };
+        let key = ConversationId::derive(&first.conversation).to_bytes();
+        move_key(key, [0; 16]);
+        let rows = || {
+            db.query_row(
+                "SELECT
+                    (SELECT json_group_array(json_array(hex(id), adapter, workspace, channel, root)
+                                             ORDER BY id)
+                     FROM conversations WHERE root = '1.1'),
+                    (SELECT json_group_array(json_array(position, hex(id), hex(conversation),
+                                                       question, state, attempts, failed)
+                                             ORDER BY position)
+                     FROM messages WHERE conversation IN (?1, zeroblob(16)))",
+                [key],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .unwrap()
+        };
+        let before = rows();
+        for ts in ["2.2", "2.3"] {
+            let store = SqliteConversationStore::open(dir.path()).unwrap();
+            let admitted = store.accept(&third);
+            assert!(
+                matches!(admitted, Err(LedgerError::Corrupt("conversation id"))),
+                "closed={closed}: {admitted:?}"
+            );
+            assert!(!store.accept(&first).unwrap());
+            assert_eq!(
+                claim(&store, &healthy.conversation, &[]).unwrap().id,
+                healthy.id()
+            );
+            assert!(store.accept(&request("2.1", ts, "healthy reply")).unwrap());
+            drop(store);
+            assert_eq!(rows(), before);
+        }
+
+        move_key([0; 16], key);
+        let store = SqliteConversationStore::open(dir.path()).unwrap();
+        assert!(store.accept(&third).unwrap());
+        let busy = [ConversationId::derive(&healthy.conversation)];
+        if !closed {
+            for question in [&first, &second] {
+                assert_eq!(
+                    claim(&store, &question.conversation, &busy).unwrap().id,
+                    question.id()
+                );
+                store
+                    .record_turn(question.id(), 0, &answer("done"))
+                    .unwrap();
+                store.close(question.id()).unwrap();
+            }
+        }
+        assert_eq!(
+            claim(&store, &third.conversation, &busy).unwrap().id,
+            third.id()
+        );
+        assert_eq!(
+            visible(&store.history(third.id()).unwrap()),
+            [
+                ("user", "first"),
+                ("assistant", "done"),
+                ("user", "second"),
+                ("assistant", "done"),
+                ("user", "third"),
+            ]
+        );
+    }
+}
+
+#[test]
+fn an_edited_root_does_not_block_the_correctly_keyed_conversation() {
+    let dir = private_dir();
+    let first = request("1.1", "1.1", "healthy");
+    let other = request("2.1", "2.1", "damaged");
+    let next = request("1.1", "1.2", "healthy reply");
+    {
+        let store = SqliteConversationStore::open(dir.path()).unwrap();
+        assert!(store.accept(&first).unwrap());
+        store.record_turn(first.id(), 0, &answer("done")).unwrap();
+        store.close(first.id()).unwrap();
+        assert!(store.accept(&other).unwrap());
+    }
+    Connection::open(dir.path().join(FILE))
+        .unwrap()
+        .execute(
+            "UPDATE conversations SET root = '1.1' WHERE root = '2.1'",
+            [],
+        )
+        .unwrap();
+    let store = SqliteConversationStore::open(dir.path()).unwrap();
+    assert!(store.accept(&next).unwrap());
+    assert_eq!(
+        claim(&store, &next.conversation, &[]).unwrap().id,
+        next.id()
+    );
+}
+
+#[test]
 fn reopening_keeps_first_text_root_and_processing_order() {
     let dir = private_dir();
     let root = request("2.1", "2.1", "first <&>\n");
