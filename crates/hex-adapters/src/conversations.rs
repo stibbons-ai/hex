@@ -85,8 +85,9 @@ CREATE INDEX pending_calls ON calls (message, turn, position) WHERE outcome IS N
 ";
 
 const CLAIM: &str = "SELECT m.id, c.id, c.root, m.position
-    FROM messages m JOIN conversations c ON m.conversation = c.id
-    WHERE c.adapter = ?1 AND c.workspace = ?2 AND c.channel = ?3 AND m.state != 'closed'
+    FROM messages m LEFT JOIN conversations c ON m.conversation = c.id
+    WHERE m.state != 'closed'
+        AND (c.id IS NULL OR (c.adapter = ?1 AND c.workspace = ?2 AND c.channel = ?3))
         AND NOT EXISTS (SELECT 1 FROM messages earlier
             WHERE earlier.conversation = m.conversation AND earlier.state != 'closed'
                 AND earlier.position < m.position)
@@ -151,6 +152,7 @@ impl SqliteConversationStore {
     }
 
     /// Commits a new question, returning false if the message ID already exists.
+    /// Refuses new questions if prior messages refer to a missing Conversation row.
     pub fn accept(&self, request: &ChatRequest) -> Result<bool, LedgerError> {
         let mut connection = self.connection()?;
         let tx = connection
@@ -164,18 +166,30 @@ impl SqliteConversationStore {
         }
         let conversation = &request.conversation;
         let key = ConversationId::derive(conversation).to_bytes();
-        tx.execute(
-            "INSERT INTO conversations (id, adapter, workspace, channel, root)
+        let inserted = tx
+            .execute(
+                "INSERT INTO conversations (id, adapter, workspace, channel, root)
              VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (id) DO NOTHING",
-            (
-                key,
-                conversation.adapter.as_str(),
-                conversation.workspace.as_str(),
-                conversation.channel.as_str(),
-                conversation.root.as_str(),
-            ),
-        )
-        .map_err(storage("record a conversation"))?;
+                (
+                    key,
+                    conversation.adapter.as_str(),
+                    conversation.workspace.as_str(),
+                    conversation.channel.as_str(),
+                    conversation.root.as_str(),
+                ),
+            )
+            .map_err(storage("record a conversation"))?;
+        if inserted != 0
+            && tx
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM messages WHERE conversation = ?1)",
+                    [key],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(storage("check for orphaned messages"))?
+        {
+            return Err(LedgerError::Corrupt("missing conversation"));
+        }
         tx.execute(
             "INSERT INTO messages (id, conversation, question) VALUES (?1, ?2, ?3)",
             (message, key, request.text.as_str()),
@@ -185,7 +199,9 @@ impl SqliteConversationStore {
         accepted_after_commit(&connection, message, committed)
     }
 
-    /// Finds the oldest claimable message, skipping damaged rows without modifying them.
+    /// Finds the oldest claimable message in scope. Pending messages with an invalid
+    /// Conversation root or ID, or a missing Conversation row, are skipped and reported
+    /// once per process without modification. A missing row has no scope to check.
     /// The scheduler serializes this with changes to `busy`.
     pub fn claim(
         &self,

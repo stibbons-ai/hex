@@ -719,6 +719,15 @@ fn seed_pending_questions(home: &Home, questions: &[(&str, &str)]) -> Connection
 
 #[test]
 fn a_damaged_conversation_is_reported_once_and_does_not_delay_other_work() {
+    damaged_conversation(false);
+}
+
+#[test]
+fn a_missing_parent_is_reported_once_and_refuses_new_questions_until_repaired() {
+    damaged_conversation(true);
+}
+
+fn damaged_conversation(missing_parent: bool) {
     let ws = WsPeer::start();
     let peer = HttpPeer::start(ws.port);
     let home = Home::default();
@@ -727,31 +736,43 @@ fn a_damaged_conversation_is_reported_once_and_does_not_delay_other_work() {
         &home,
         &[("1.1", "QUESTION-damaged"), ("2.1", "QUESTION-healthy")],
     );
-    db.execute(
-        "UPDATE conversations SET root = ?1 WHERE root = '1.1'",
-        [CANARY],
-    )
-    .unwrap();
-    let damaged_row = |db: &Connection| {
-        db.query_row(
-            "SELECT m.state, m.attempts, m.failed, m.question, c.root, m.id, c.id
-             FROM messages m JOIN conversations c ON m.conversation = c.id WHERE m.position = 1",
+    let key: Vec<u8> = db
+        .query_row(
+            "SELECT id FROM conversations WHERE root = '1.1'",
             [],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, u32>(1)?,
-                    row.get::<_, bool>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, Vec<u8>>(5)?,
-                    row.get::<_, Vec<u8>>(6)?,
-                ))
-            },
+            |row| row.get(0),
+        )
+        .unwrap();
+    if missing_parent {
+        db.pragma_update(None, "foreign_keys", false).unwrap();
+        db.execute(
+            "UPDATE conversations SET id = zeroblob(16) WHERE id = ?1",
+            [&key],
+        )
+        .unwrap();
+    } else {
+        db.execute(
+            "UPDATE conversations SET root = ?1 WHERE id = ?2",
+            (CANARY, &key),
+        )
+        .unwrap();
+    }
+    let damaged_rows = || {
+        db.query_row(
+            "SELECT
+                (SELECT json_group_array(json_array(hex(id), adapter, workspace, channel, root)
+                                         ORDER BY id)
+                 FROM conversations WHERE id = ?1 OR id = zeroblob(16)),
+                (SELECT json_group_array(json_array(position, hex(id), hex(conversation),
+                                                   question, state, attempts, failed)
+                                         ORDER BY position)
+                 FROM messages WHERE position = 1 OR conversation = ?1)",
+            [&key],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
         .unwrap()
     };
-    let before = damaged_row(&db);
+    let before = damaged_rows();
     let posts = "/api/chat.postMessage";
     let prompt = Duration::from_secs(4);
     let service = home.spawn(&config, &TOKENS);
@@ -760,13 +781,22 @@ fn a_damaged_conversation_is_reported_once_and_does_not_delay_other_work() {
         peer.wait_for_within(posts, 1, prompt)[0].body["thread_ts"],
         "2.1"
     );
+    let mut sent = 1;
+    if missing_parent {
+        slack.dm(USER, "QUESTION-refused", "1.2", Some("1.1"));
+        sent += 1;
+        let replies = peer.wait_for_within(posts, sent, prompt);
+        assert_eq!(replies[sent - 1].body["thread_ts"], "1.1");
+        assert_eq!(replies[sent - 1].body["text"], FAILURE_REPLY);
+    }
     slack.dm(USER, "QUESTION-arrived later", "3.1", None);
+    sent += 1;
     assert_eq!(
-        peer.wait_for_within(posts, 2, prompt)[1].body["thread_ts"],
+        peer.wait_for_within(posts, sent, prompt)[sent - 1].body["thread_ts"],
         "3.1"
     );
     service.stop();
-    assert_eq!(peer.seen(posts).len(), 2);
+    assert_eq!(peer.seen(posts).len(), sent);
     let asked = peer.seen("/v1/messages");
     assert_eq!(asked.len(), 2);
     assert_eq!(asked[0].body["messages"][0]["content"], "QUESTION-healthy");
@@ -776,28 +806,33 @@ fn a_damaged_conversation_is_reported_once_and_does_not_delay_other_work() {
     );
     let log = home.stderr();
     assert_clean(&log);
+    let field = if missing_parent { "id" } else { "root" };
     assert_eq!(
-        log.matches("skipping message at position 1: stored conversation root is invalid")
-            .count(),
+        log.matches(&format!(
+            "skipping message at position 1: stored conversation {field} is invalid"
+        ))
+        .count(),
         1,
         "{log}"
     );
-    assert_eq!(damaged_row(&db), before);
+    assert_eq!(damaged_rows(), before);
 
-    db.execute(
-        "UPDATE conversations SET root = '1.1' WHERE root = ?1",
-        [CANARY],
-    )
-    .unwrap();
+    let repair = if missing_parent {
+        "UPDATE conversations SET id = ?1 WHERE id = zeroblob(16)"
+    } else {
+        "UPDATE conversations SET root = '1.1' WHERE id = ?1"
+    };
+    assert_eq!(db.execute(repair, [&key]).unwrap(), 1);
     drop(db);
     let service = home.spawn(&config, &TOKENS);
     let _slack = ws.next();
+    sent += 1;
     assert_eq!(
-        peer.wait_for_within(posts, 3, prompt)[2].body["thread_ts"],
+        peer.wait_for_within(posts, sent, prompt)[sent - 1].body["thread_ts"],
         "1.1"
     );
     service.stop();
-    assert_eq!(peer.seen(posts).len(), 3);
+    assert_eq!(peer.seen(posts).len(), sent);
     let asked = peer.seen("/v1/messages");
     assert_eq!(asked.len(), 3);
     assert_eq!(asked[2].body["messages"][0]["content"], "QUESTION-damaged");

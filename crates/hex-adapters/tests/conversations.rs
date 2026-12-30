@@ -115,6 +115,87 @@ fn damaged_oldest_conversation_does_not_hide_healthy_work() {
     }
 }
 
+fn move_parent(dir: &TempDir, key: [u8; 16]) {
+    let db = Connection::open(dir.path().join(FILE)).unwrap();
+    db.pragma_update(None, "foreign_keys", false).unwrap();
+    assert_eq!(
+        db.execute("UPDATE conversations SET id = ?1 WHERE root = '1.1'", [key],)
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn a_missing_parent_is_not_recreated_and_pending_work_resumes_after_repair() {
+    let dir = private_dir();
+    let first = request("1.1", "1.1", "orphan");
+    let later = request("1.1", "1.2", "later");
+    let healthy = request("2.1", "2.1", "healthy");
+    {
+        let store = SqliteConversationStore::open(dir.path()).unwrap();
+        assert!(store.accept(&first).unwrap());
+        assert!(store.accept(&healthy).unwrap());
+    }
+    move_parent(&dir, [0; 16]);
+    let path = dir.path().join(FILE);
+    let before = fs::read(&path).unwrap();
+    for _ in 0..2 {
+        let store = SqliteConversationStore::open(dir.path()).unwrap();
+        assert_eq!(
+            claim(&store, &healthy.conversation, &[]).unwrap().id,
+            healthy.id()
+        );
+        assert!(!store.accept(&first).unwrap());
+        let admitted = store.accept(&later);
+        assert!(
+            matches!(admitted, Err(LedgerError::Corrupt(_))),
+            "{admitted:?}"
+        );
+        drop(store);
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    move_parent(&dir, ConversationId::derive(&first.conversation).to_bytes());
+    let store = SqliteConversationStore::open(dir.path()).unwrap();
+    assert!(store.accept(&later).unwrap());
+    assert_eq!(
+        claim(&store, &first.conversation, &[]).unwrap().id,
+        first.id()
+    );
+    store
+        .record_turn(first.id(), 0, &answer("repaired"))
+        .unwrap();
+    store.close(first.id()).unwrap();
+    let busy = ConversationId::derive(&healthy.conversation);
+    assert_eq!(
+        claim(&store, &later.conversation, &[busy]).unwrap().id,
+        later.id()
+    );
+}
+
+#[test]
+fn a_missing_parent_with_only_closed_messages_is_not_recreated() {
+    let dir = private_dir();
+    let first = request("1.1", "1.1", "closed orphan");
+    {
+        let store = SqliteConversationStore::open(dir.path()).unwrap();
+        assert!(store.accept(&first).unwrap());
+        store.record_turn(first.id(), 0, &answer("done")).unwrap();
+        store.close(first.id()).unwrap();
+    }
+    move_parent(&dir, [0; 16]);
+    let path = dir.path().join(FILE);
+    let before = fs::read(&path).unwrap();
+    let store = SqliteConversationStore::open(dir.path()).unwrap();
+    let admitted = store.accept(&request("1.1", "1.2", "later"));
+    assert!(
+        matches!(admitted, Err(LedgerError::Corrupt(_))),
+        "{admitted:?}"
+    );
+    drop(store);
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
 #[test]
 fn reopening_keeps_first_text_root_and_processing_order() {
     let dir = private_dir();

@@ -210,9 +210,11 @@ of recorded questions are ignored. The loop can run tools, but none are enabled 
   bounded to 10 seconds; a silent connection is pinged after 30 seconds and replaced after 60,
   reconnecting with backoff up to 30 seconds.
 - Startup resumes accepted work for the configured workspace and channel without waiting for
-  redelivery. Other pending Conversations stay untouched. Hex skips a Conversation with a
-  damaged root or ID, reports it once per start, and leaves it unchanged. Hex does not repeat
-  recorded model turns or tool outcomes. An unrecorded attempt may repeat, including a reply
+  redelivery. Other pending Conversations stay untouched. Hex skips a pending message whose
+  Conversation has an invalid root or ID, or whose Conversation row is missing, reports it
+  once per start, and leaves it unchanged. If the row is missing, new questions in that thread
+  get an apology and are refused until the row is repaired. Hex does not repeat recorded
+  model turns or tool outcomes. An unrecorded attempt may repeat, including a reply
   Slack received just before timeout or termination. If hex stops between every reservation
   and send, no reply reaches Slack. Messages that never reached hex and are not redelivered
   by Slack are not recovered.
