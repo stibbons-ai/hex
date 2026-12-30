@@ -695,8 +695,8 @@ mod tests {
         let db =
             rusqlite::Connection::open(dir.path().join(hex_adapters::documents::FILE)).unwrap();
         db.execute_batch(
-            "CREATE TRIGGER refuse_cleanup BEFORE UPDATE OF bytes ON documents
-             WHEN (SELECT count(*) FROM documents) = 1
+            "CREATE TRIGGER refuse_cleanup BEFORE INSERT ON documents
+             WHEN NEW.bytes IS NULL AND NOT EXISTS (SELECT 1 FROM documents)
              BEGIN SELECT RAISE(ABORT, 'private fixture'); END;",
         )
         .unwrap();

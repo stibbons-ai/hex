@@ -59,9 +59,13 @@ impl SqliteDocumentStore {
     pub fn open(dir: &Path) -> Result<Self, LedgerError> {
         let path = private_file(dir, FILE, euid())?;
         let connection = open_exclusive(&path, SCHEMA, SCHEMA_VERSION, Some(UPGRADE_V1))?;
-        // Exclusive locking otherwise keeps the rollback journal, including old bytes.
+        // Truncate the rollback journal and keep SQLite's temporary data off disk.
         connection
-            .execute_batch("PRAGMA journal_mode = TRUNCATE; PRAGMA secure_delete = ON;")
+            .execute_batch(
+                "PRAGMA journal_mode = TRUNCATE;
+                 PRAGMA secure_delete = ON;
+                 PRAGMA temp_store = MEMORY;",
+            )
             .map_err(storage("configure the Document store"))?;
         Ok(Self { connection })
     }
@@ -160,18 +164,38 @@ impl DocumentStore for SqliteDocumentStore {
             .connection
             .unchecked_transaction()
             .map_err(storage(during))?;
-        // When rewriting a row, STRICT can coerce any bad value or reject the whole cleanup.
-        let purged = tx
-            .execute(
-                "UPDATE documents SET bytes = NULL
-                 WHERE stored_at BETWEEN 0 AND ?1
-                   AND typeof(stored_at) = 'integer'
-                   AND typeof(id) = 'blob'
-                   AND typeof(mime) = 'text'
-                   AND typeof(name) IN ('null', 'text')
-                   AND typeof(bytes) = 'blob'",
-                [millis(cutoff)?],
-            )
+        // Deleting first frees pages holding inline bytes; rewriting in place leaves them live.
+        // Stage only metadata, excluding rows that STRICT could coerce or reject on reinsertion.
+        tx.execute(
+            "CREATE TEMP TABLE expired AS
+             SELECT rowid AS document_rowid, id, mime, name, stored_at FROM documents
+             WHERE stored_at BETWEEN 0 AND ?1
+               AND typeof(stored_at) = 'integer'
+               AND typeof(id) = 'blob'
+               AND typeof(mime) = 'text'
+               AND typeof(name) IN ('null', 'text')
+               AND typeof(bytes) = 'blob'",
+            [millis(cutoff)?],
+        )
+        .map_err(storage(during))?;
+        tx.execute(
+            "DELETE FROM documents WHERE rowid IN (SELECT document_rowid FROM temp.expired)",
+            [],
+        )
+        .map_err(storage(during))?;
+
+        // Preserve existing id and mime values even if they violate a CHECK.
+        tx.execute_batch("PRAGMA ignore_check_constraints = ON")
+            .map_err(storage(during))?;
+        let reinserted = tx.execute(
+            "INSERT INTO documents (id, mime, name, bytes, stored_at)
+             SELECT id, mime, name, NULL, stored_at FROM temp.expired",
+            [],
+        );
+        tx.execute_batch("PRAGMA ignore_check_constraints = OFF")
+            .map_err(storage(during))?;
+        let purged = reinserted.map_err(storage(during))?;
+        tx.execute_batch("DROP TABLE temp.expired")
             .map_err(storage(during))?;
 
         // SQLite returns a row per reclaimed page; execute_batch steps only once.
@@ -188,6 +212,56 @@ mod tests {
     use hex_domain::{IntakeId, PartPosition};
 
     use super::*;
+
+    #[test]
+    fn successful_purge_restores_checks() {
+        assert_purge_restores_checks(false);
+    }
+
+    #[test]
+    fn refused_reinsert_restores_checks() {
+        assert_purge_restores_checks(true);
+    }
+
+    fn assert_purge_restores_checks(refuse: bool) {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(SCHEMA).unwrap();
+        connection.execute_batch(UPGRADE_V1).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO documents VALUES (zeroblob(16), 'application/pdf', NULL, X'01', 42)",
+            )
+            .unwrap();
+        if refuse {
+            connection
+                .execute_batch(
+                    "CREATE TRIGGER reject_reinsert BEFORE INSERT ON documents
+                     WHEN NEW.bytes IS NULL
+                     BEGIN SELECT RAISE(ABORT, 'refused tombstone'); END;",
+                )
+                .unwrap();
+        }
+        let store = SqliteDocumentStore { connection };
+        let result = store.purge_through(OccurredAt::from_unix_millis(42));
+        if refuse {
+            assert!(matches!(
+                result,
+                Err(LedgerError::Storage {
+                    during: "expire Document bytes",
+                    cause: StorageCause::Constraint,
+                })
+            ));
+        } else {
+            assert_eq!(result.unwrap(), 1);
+        }
+        assert_eq!(
+            store
+                .connection
+                .pragma_query_one::<i64>(None, "ignore_check_constraints")
+                .unwrap(),
+            0
+        );
+    }
 
     #[test]
     fn a_refused_begin_keeps_due_bytes_and_retry_reports_the_purge() {

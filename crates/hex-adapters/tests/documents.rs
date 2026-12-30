@@ -183,6 +183,94 @@ fn purge_scrubs_database_and_journal_and_reclaims_all_pages_while_open() {
 }
 
 #[test]
+fn repeated_purges_pack_small_documents_and_keep_metadata() {
+    let dir = private_dir();
+    let path = dir.path().join(FILE);
+    let store = SqliteDocumentStore::open(dir.path()).unwrap();
+    let mut expired = Vec::new();
+    let mut young = Vec::new();
+    for batch in 0..3 {
+        let marker = format!("%PDF-1.7 private batch {batch}\n");
+        let cutoff = OccurredAt::from_unix_millis(u64::from((batch + 1) * 60));
+        for part in batch * 60..(batch + 1) * 60 {
+            let id = document_id(part);
+            let name = format!("document-{part}.pdf");
+            let at = OccurredAt::from_unix_millis(u64::from(part + 1));
+            let mut bytes = format!("{marker}Document {part}\n").into_bytes();
+            bytes.resize(3_000, 0xA5);
+            store
+                .put(
+                    id,
+                    &Document {
+                        kind: DocumentType::Pdf,
+                        name: Some(name.as_str().into()),
+                        bytes: bytes.into(),
+                    },
+                    at,
+                )
+                .unwrap();
+            expired.push((id, name, at));
+        }
+        let id = document_id(180 + batch);
+        let at = OccurredAt::from_unix_millis(181 + u64::from(batch));
+        let document = Document {
+            kind: DocumentType::Pdf,
+            name: Some(format!("young-{batch}.pdf").into()),
+            bytes: vec![0xB0 + batch as u8; 3_000].into(),
+        };
+        store.put(id, &document, at).unwrap();
+        young.push((id, document, at));
+
+        let before = fs::metadata(&path).unwrap().len();
+        assert_eq!(store.purge_through(cutoff).unwrap(), 60);
+        let after = assert_scrubbed(dir.path(), marker.as_bytes()).len() as u64;
+        eprintln!("batch {}: {before} -> {after} bytes", batch + 1);
+        assert!(after <= before / 4, "small Documents left live pages");
+        assert_eq!(store.purge_through(cutoff).unwrap(), 0);
+    }
+    for (id, _, at) in &expired {
+        assert!(matches!(
+            store.get(*id),
+            Err(DocumentReadError::Expired(e)) if e.document == *id && e.stored_at == *at
+        ));
+    }
+    for (id, document, at) in young {
+        let stored = store.get(id).unwrap().unwrap();
+        assert!(stored.document == document);
+        assert_eq!(stored.stored_at, at);
+    }
+    drop(store);
+
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let mut row = db
+        .prepare("SELECT id, mime, name, bytes, stored_at FROM documents WHERE id = ?1")
+        .unwrap();
+    for (id, name, at) in expired {
+        let metadata = row
+            .query_row([id.to_bytes()], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<Vec<u8>>>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(
+            metadata,
+            (
+                id.to_bytes().to_vec(),
+                "application/pdf".into(),
+                name,
+                None,
+                at.unix_millis() as i64,
+            )
+        );
+    }
+}
+
+#[test]
 fn cleanup_reclaims_existing_free_pages_even_if_nothing_more_expires() {
     let dir = private_dir();
     let path = dir.path().join(FILE);
@@ -304,8 +392,8 @@ fn a_refused_commit_keeps_due_bytes_and_retry_reports_the_purge() {
         .execute_batch(
             "CREATE TABLE permit(id INTEGER PRIMARY KEY);
              CREATE TABLE audit(permit INTEGER REFERENCES permit(id) DEFERRABLE INITIALLY DEFERRED);
-             CREATE TRIGGER reject_commit AFTER UPDATE OF bytes ON documents
-             WHEN (SELECT count(*) FROM documents) = 1
+             CREATE TRIGGER reject_commit AFTER INSERT ON documents
+             WHEN NEW.bytes IS NULL AND (SELECT count(*) FROM documents) = 1
              BEGIN INSERT INTO audit VALUES (1); END;",
         )
         .unwrap();
@@ -330,6 +418,135 @@ fn a_refused_commit_keeps_due_bytes_and_retry_reports_the_purge() {
     assert_eq!(store.purge_through(at).unwrap(), 1);
     assert!(matches!(store.get(id), Err(DocumentReadError::Expired(_))));
     assert!(store.get(young).unwrap().unwrap().document == document);
+}
+
+#[test]
+fn a_refused_reinsert_restores_all_due_bytes_and_can_retry_on_the_same_store() {
+    let dir = private_dir();
+    let store = SqliteDocumentStore::open(dir.path()).unwrap();
+    let cutoff = OccurredAt::from_unix_millis(3);
+    let rows = (0..4)
+        .map(|part| {
+            let id = document_id(part);
+            let document = Document {
+                kind: DocumentType::Pdf,
+                name: Some(format!("document-{part}.pdf").into()),
+                bytes: vec![0xA0 + part as u8; 3_000].into(),
+            };
+            let at = OccurredAt::from_unix_millis(u64::from(part + 1));
+            store.put(id, &document, at).unwrap();
+            (id, document, at)
+        })
+        .collect::<Vec<_>>();
+    drop(store);
+
+    rusqlite::Connection::open(dir.path().join(FILE))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_reinsert BEFORE INSERT ON documents
+             WHEN NEW.bytes IS NULL
+               AND EXISTS (SELECT 1 FROM documents WHERE bytes IS NULL)
+               AND NOT EXISTS (SELECT 1 FROM documents WHERE stored_at = 5)
+             BEGIN SELECT RAISE(ABORT, 'refused tombstone'); END;",
+        )
+        .unwrap();
+
+    let store = SqliteDocumentStore::open(dir.path()).unwrap();
+    let error = store.purge_through(cutoff).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            LedgerError::Storage {
+                during: "expire Document bytes",
+                cause: StorageCause::Constraint,
+            }
+        ),
+        "{error:?}"
+    );
+    for (id, document, at) in &rows {
+        let stored = store.get(*id).unwrap().unwrap();
+        assert!(stored.document == *document);
+        assert_eq!(stored.stored_at, *at);
+    }
+
+    store
+        .put(document_id(4), &rows[3].1, OccurredAt::from_unix_millis(5))
+        .unwrap();
+    assert_eq!(store.purge_through(cutoff).unwrap(), 3);
+    for (id, _, at) in &rows[..3] {
+        assert!(matches!(
+            store.get(*id),
+            Err(DocumentReadError::Expired(e)) if e.document == *id && e.stored_at == *at
+        ));
+    }
+}
+
+#[test]
+fn purge_preserves_due_metadata_that_cannot_be_inserted_or_decoded_normally() {
+    let dir = private_dir();
+    let path = dir.path().join(FILE);
+    let healthy = document_id(0);
+    let cutoff = OccurredAt::from_unix_millis(42);
+    let store = SqliteDocumentStore::open(dir.path()).unwrap();
+    store
+        .put(
+            healthy,
+            &Document {
+                kind: DocumentType::Pdf,
+                name: None,
+                bytes: b"healthy".as_slice().into(),
+            },
+            cutoff,
+        )
+        .unwrap();
+    drop(store);
+
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "PRAGMA ignore_check_constraints = ON;
+         INSERT INTO documents VALUES
+            (X'01010101010101010101010101010101', 'bogus/x', 'wrong MIME', X'01', 40),
+            (X'0202', 'application/pdf', 'short ID', X'02', 41),
+            (X'03030303030303030303030303030303', 'application/pdf', CAST(X'6100ff62' AS TEXT), X'03', 42);",
+    )
+    .unwrap();
+    let snapshot = |db: &rusqlite::Connection| {
+        db.prepare(
+            "SELECT id, mime, CAST(name AS BLOB), stored_at,
+                    typeof(id), typeof(mime), typeof(name), typeof(stored_at)
+             FROM documents ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            (0..8)
+                .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    };
+    let before = snapshot(&db);
+    drop(db);
+
+    let store = SqliteDocumentStore::open(dir.path()).unwrap();
+    assert_eq!(store.purge_through(cutoff).unwrap(), 4);
+    assert!(matches!(
+        store.get(healthy),
+        Err(DocumentReadError::Expired(e)) if e.document == healthy && e.stored_at == cutoff
+    ));
+    drop(store);
+    let db = rusqlite::Connection::open(path).unwrap();
+    assert_eq!(snapshot(&db), before);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM documents WHERE bytes IS NULL",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap(),
+        4
+    );
 }
 
 #[test]

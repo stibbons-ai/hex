@@ -1271,7 +1271,8 @@ fn a_failed_cleanup_is_logged_safely_and_does_not_stop_extraction() {
     rusqlite::Connection::open(state_dir.join(documents::FILE))
         .unwrap()
         .execute_batch(
-            "CREATE TRIGGER refuse_cleanup BEFORE UPDATE ON documents
+            "CREATE TRIGGER refuse_cleanup BEFORE INSERT ON documents
+             WHEN NEW.bytes IS NULL
              BEGIN SELECT RAISE(ABORT, 'private-trigger-text'); END;",
         )
         .unwrap();
