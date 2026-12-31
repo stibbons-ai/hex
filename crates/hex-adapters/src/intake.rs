@@ -9,8 +9,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use hex_application::{IntakeStore, IntakeWork, LedgerError, PendingIntakeRow, Recorded};
 use hex_domain::{
-    AcceptanceFailed, Category, EventId, IntakeAccepted, IntakeFailure, IntakeId, IntakeState,
-    MailDelivery, MailSource, OccurredAt, Refusal, RunId, Uid, UidValidity,
+    AcceptanceFailed, Category, DocumentConsumer, DocumentId, DocumentReceived, EventId,
+    IntakeAccepted, IntakeFailure, IntakeId, IntakeState, MailDelivery, MailSource, OccurredAt,
+    Refusal, RunId, Uid, UidValidity,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Row, Transaction, TransactionBehavior};
@@ -22,7 +23,7 @@ use crate::private_state::private_file;
 /// The file's name inside the state directory.
 pub const FILE: &str = "intake.sqlite";
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = "
 CREATE TABLE intakes (
@@ -36,8 +37,9 @@ CREATE TABLE intakes (
     uid_validity INTEGER NOT NULL CHECK (uid_validity BETWEEN 1 AND 4294967295),
     uid INTEGER NOT NULL CHECK (uid BETWEEN 1 AND 4294967295),
     category TEXT NOT NULL CHECK (category IN ('ER')),
-    raw BLOB NOT NULL,
+    raw BLOB,
     accepted_at INTEGER NOT NULL CHECK (accepted_at >= 0),
+    CHECK ((state = 'extracted') = (raw IS NULL)),
     UNIQUE (source, uid_validity, uid)
 ) STRICT;
 CREATE INDEX pending_intakes ON intakes(state) WHERE state = 'pending';
@@ -73,10 +75,25 @@ CREATE TRIGGER intake_events_never_change BEFORE UPDATE ON intake_events
 BEGIN SELECT RAISE(ABORT, 'intake events are immutable'); END;
 CREATE TRIGGER intake_events_never_vanish BEFORE DELETE ON intake_events
 BEGIN SELECT RAISE(ABORT, 'intake events are immutable'); END;
-PRAGMA user_version = 3;
+CREATE TABLE document_events (
+    id BLOB PRIMARY KEY CHECK (length(id) = 16),
+    document BLOB NOT NULL UNIQUE CHECK (length(document) = 16),
+    intake BLOB NOT NULL REFERENCES intakes (id),
+    occurred_at INTEGER NOT NULL CHECK (occurred_at >= 0)
+) STRICT;
+CREATE TRIGGER document_events_never_change BEFORE UPDATE ON document_events
+BEGIN SELECT RAISE(ABORT, 'document events are immutable'); END;
+CREATE TRIGGER document_events_never_vanish BEFORE DELETE ON document_events
+BEGIN SELECT RAISE(ABORT, 'document events are immutable'); END;
+CREATE TABLE document_handoffs (
+    document BLOB NOT NULL REFERENCES document_events (document),
+    consumer TEXT NOT NULL CHECK (consumer IN ('filing', 'forwarding')),
+    PRIMARY KEY (document, consumer)
+) STRICT;
+PRAGMA user_version = 4;
 ";
 
-/// A stored Intake with its original delivery and exact raw email.
+/// A stored Intake with its original delivery and, until extraction succeeds, its raw email.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredIntake {
     pub id: IntakeId,
@@ -85,7 +102,7 @@ pub struct StoredIntake {
     pub delivery: MailDelivery,
     pub category: Category,
     pub state: IntakeState,
-    pub raw: Vec<u8>,
+    pub raw: Option<Vec<u8>>,
 }
 
 /// A stored refused delivery.
@@ -114,11 +131,16 @@ impl SqliteIntakeStore {
         let connection =
             open_exclusive(&path, SCHEMA, SCHEMA_VERSION, None).map_err(|error| match error {
                 LedgerError::UnsupportedSchema {
-                    found: found @ (1 | 2),
+                    found: found @ (1..=3),
                     expected,
                 } => LedgerError::ObsoleteIntakeSchema { found, expected },
                 other => other,
             })?;
+        // An exclusive connection can retain a rollback journal. Truncate it at commit.
+        // Clearing stale copies in live pages with secure_delete requires SQLite 3.55.0.
+        connection
+            .execute_batch("PRAGMA journal_mode = TRUNCATE; PRAGMA secure_delete = ON;")
+            .map_err(storage("configure the Intake store"))?;
         Ok(Self {
             connection: Mutex::new(connection),
         })
@@ -130,7 +152,7 @@ impl SqliteIntakeStore {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Every Intake first accepted from `source` with its raw email, oldest first.
+    /// Every Intake first accepted from `source`, oldest first.
     pub fn intakes(&self, source: &MailSource) -> Result<Vec<StoredIntake>, LedgerError> {
         let during = "list intakes";
         let connection = self.connection();
@@ -152,8 +174,62 @@ impl SqliteIntakeStore {
                 delivery: delivery(row, 1, during)?,
                 category: category(column(3)?)?,
                 state: state(column(6)?, column(7)?)?,
-                raw: raw_email(column(4)?)?,
+                raw: match column(4)? {
+                    ValueRef::Null => None,
+                    value => Some(raw_email(value)?),
+                },
             });
+        }
+        Ok(found)
+    }
+
+    /// Every Document event and its registered consumers, in registration order.
+    pub fn document_handoffs(
+        &self,
+    ) -> Result<Vec<(DocumentReceived, Vec<DocumentConsumer>)>, LedgerError> {
+        let during = "list Document handoffs";
+        let connection = self.connection();
+        let mut statement = connection
+            .prepare(
+                "SELECT e.document, e.id, e.intake, e.occurred_at, h.consumer
+                 FROM document_events AS e LEFT JOIN document_handoffs AS h USING (document)
+                 ORDER BY e.rowid, h.consumer",
+            )
+            .map_err(storage(during))?;
+        let mut rows = statement.query([]).map_err(storage(during))?;
+        let mut found: Vec<(DocumentReceived, Vec<DocumentConsumer>)> = Vec::new();
+        while let Some(row) = rows.next().map_err(storage(during))? {
+            let column = |i| row.get_ref(i).map_err(storage(during));
+            let document = id(column(0)?, DocumentId::from_bytes, "document id")?;
+            if found
+                .last()
+                .is_none_or(|(event, _)| event.document != document)
+            {
+                let at = column(3)?
+                    .as_i64()
+                    .ok()
+                    .and_then(|n| u64::try_from(n).ok())
+                    .ok_or(LedgerError::Corrupt("occurrence time"))?;
+                found.push((
+                    DocumentReceived {
+                        document,
+                        id: id(column(1)?, EventId::from_bytes, "event id")?,
+                        intake: id(column(2)?, IntakeId::from_bytes, "intake id")?,
+                        at: OccurredAt::from_unix_millis(at),
+                    },
+                    Vec::new(),
+                ));
+            }
+            let value = column(4)?;
+            if value == ValueRef::Null {
+                continue;
+            }
+            let token = text(value, "Document consumer")?;
+            let consumer = DocumentConsumer::ALL
+                .into_iter()
+                .find(|consumer| consumer.as_str() == token)
+                .ok_or(LedgerError::Corrupt("Document consumer"))?;
+            found.last_mut().unwrap().1.push(consumer);
         }
         Ok(found)
     }
@@ -462,25 +538,6 @@ impl IntakeStore for SqliteIntakeStore {
     }
 }
 
-impl SqliteIntakeStore {
-    fn record_extraction(
-        &self,
-        id: IntakeId,
-        run: RunId,
-        state: &str,
-        cause: Option<&str>,
-    ) -> Result<(), LedgerError> {
-        let changed = self.connection().execute(
-            "UPDATE intakes SET state = ?3, cause = ?4 WHERE id = ?1 AND run = ?2 AND state = 'pending'",
-            (id.to_bytes(), run.to_bytes(), state, cause),
-        ).map_err(storage("record extraction"))?;
-        if changed != 1 {
-            return Err(LedgerError::NotPending);
-        }
-        Ok(())
-    }
-}
-
 impl IntakeWork for SqliteIntakeStore {
     fn last_pending(&self) -> Result<i64, LedgerError> {
         self.connection()
@@ -536,8 +593,60 @@ impl IntakeWork for SqliteIntakeStore {
         )))
     }
 
+    fn hand_off(&self, received: &DocumentReceived) -> Result<(), LedgerError> {
+        let during = "register Document handoffs";
+        let mut connection = self.connection();
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage(during))?;
+        let document = received.document.to_bytes();
+        tx.execute(
+            "INSERT INTO document_events (id, document, intake, occurred_at)
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT (document) DO NOTHING",
+            (
+                received.id.to_bytes(),
+                document,
+                received.intake.to_bytes(),
+                millis(received.at)?,
+            ),
+        )
+        .map_err(storage(during))?;
+        {
+            let mut insert = tx
+                .prepare(
+                    "INSERT INTO document_handoffs (document, consumer)
+                     VALUES (?1, ?2) ON CONFLICT (document, consumer) DO NOTHING",
+                )
+                .map_err(storage(during))?;
+            for consumer in DocumentConsumer::ALL {
+                insert
+                    .execute((document, consumer.as_str()))
+                    .map_err(storage(during))?;
+            }
+        }
+        tx.commit().map_err(storage(during))
+    }
+
     fn record_extracted(&self, id: IntakeId, run: RunId) -> Result<(), LedgerError> {
-        self.record_extraction(id, run, "extracted", None)
+        let during = "record extraction";
+        let mut connection = self.connection();
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage(during))?;
+        let changed = tx
+            .execute(
+                "UPDATE intakes SET state = 'extracted', raw = NULL
+                 WHERE id = ?1 AND run = ?2 AND state = 'pending'",
+                (id.to_bytes(), run.to_bytes()),
+            )
+            .map_err(storage(during))?;
+        if changed != 1 {
+            return Err(LedgerError::NotPending);
+        }
+        // SQLite returns a row per reclaimed page; execute_batch steps only once.
+        tx.pragma_query(None, "incremental_vacuum", |_| Ok(()))
+            .map_err(storage("reclaim released Intake space"))?;
+        tx.commit().map_err(storage(during))
     }
 
     fn record_failed(
@@ -550,7 +659,18 @@ impl IntakeWork for SqliteIntakeStore {
             IntakeFailure::NoDocuments => "no-documents",
             IntakeFailure::UnreadableEmail => "unreadable-email",
         };
-        self.record_extraction(id, run, "failed", Some(cause))
+        let changed = self
+            .connection()
+            .execute(
+                "UPDATE intakes SET state = 'failed', cause = ?3
+                 WHERE id = ?1 AND run = ?2 AND state = 'pending'",
+                (id.to_bytes(), run.to_bytes(), cause),
+            )
+            .map_err(storage("record failed extraction"))?;
+        if changed != 1 {
+            return Err(LedgerError::NotPending);
+        }
+        Ok(())
     }
 }
 

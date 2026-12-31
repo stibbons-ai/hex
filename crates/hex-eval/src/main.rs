@@ -14,7 +14,8 @@ use hex_application::{
     StoredDocument, UnreadableEmail,
 };
 use hex_domain::{
-    DocumentId, IntakeFailure, IntakeId, IntakeState, OccurredAt, PartPosition, RunId,
+    DocumentId, DocumentReceived, IntakeFailure, IntakeId, IntakeState, OccurredAt, PartPosition,
+    RunId,
 };
 
 use labels::ExpectedIntake;
@@ -188,6 +189,14 @@ impl IntakeWork for Intake {
             .take()
             .map(|raw| Some((self.run, raw)))
             .ok_or(LedgerError::NotPending)
+    }
+
+    fn hand_off(&self, received: &DocumentReceived) -> Result<(), LedgerError> {
+        // The eval measures Document detection, not downstream processing.
+        if received.intake != self.id || !self.pending() {
+            return Err(LedgerError::NotPending);
+        }
+        Ok(())
     }
 
     fn record_extracted(&self, id: IntakeId, run: RunId) -> Result<(), LedgerError> {

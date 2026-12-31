@@ -9,7 +9,8 @@ use hex_application::{
     ReadEmail, StoredDocument, UnreadableEmail,
 };
 use hex_domain::{
-    DocumentId, DocumentType, IntakeFailure, IntakeId, IntakeState, OccurredAt, PartPosition, RunId,
+    DocumentId, DocumentReceived, DocumentType, IntakeFailure, IntakeId, IntakeState, OccurredAt,
+    PartPosition, RunId,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -23,6 +24,8 @@ struct Intake {
     state: Cell<IntakeState>,
     run: RunId,
     fault: Cell<Option<IntakeFault>>,
+    blocked_handoff: Cell<Option<DocumentId>>,
+    handoffs: RefCell<Vec<DocumentReceived>>,
 }
 
 impl Intake {
@@ -31,6 +34,8 @@ impl Intake {
             state: Cell::new(IntakeState::Pending),
             run: RunId::generate(),
             fault: Cell::new(None),
+            blocked_handoff: Cell::new(None),
+            handoffs: RefCell::default(),
         }
     }
 
@@ -57,6 +62,18 @@ impl IntakeWork for Intake {
     fn load_pending(&self, _: IntakeId) -> Result<Option<(RunId, Vec<u8>)>, LedgerError> {
         self.check(IntakeFault::Load)?;
         Ok((self.state.get() == IntakeState::Pending).then(|| (self.run, b"accepted".to_vec())))
+    }
+
+    fn hand_off(&self, received: &DocumentReceived) -> Result<(), LedgerError> {
+        assert_eq!(self.state.get(), IntakeState::Pending);
+        if self.blocked_handoff.get() == Some(received.document) {
+            return Err(LedgerError::InUse);
+        }
+        let mut handoffs = self.handoffs.borrow_mut();
+        if !handoffs.iter().any(|e| e.document == received.document) {
+            handoffs.push(*received);
+        }
+        Ok(())
     }
 
     fn record_extracted(&self, _: IntakeId, run: RunId) -> Result<(), LedgerError> {
@@ -221,8 +238,25 @@ fn writing_only_some_documents_leaves_the_intake_pending_and_replay_finishes_it(
         b"first"
     );
     assert!(store.get(second).unwrap().is_none());
+    let [event] = intake.handoffs.borrow()[..] else {
+        panic!("only the stored Document should be handed off");
+    };
+    assert_eq!((event.document, event.intake), (first, id));
+    assert_eq!(event.at, store.get(first).unwrap().unwrap().stored_at);
 
     store.fail.set(None);
+    intake.blocked_handoff.set(Some(second));
+    assert!(matches!(
+        extract.extract(id),
+        Err(ExtractError::Intake(LedgerError::InUse))
+    ));
+    assert_eq!(intake.state.get(), IntakeState::Pending);
+    assert_eq!(intake.handoffs.borrow().as_slice(), [event]);
+    assert_eq!(
+        store.get(second).unwrap().unwrap().document.bytes.as_ref(),
+        b"second"
+    );
+    intake.blocked_handoff.set(None);
     let replay = ExtractDocuments::new(&intake, &reader, &store, &Time);
     assert_eq!(
         replay.extract(id).unwrap(),
@@ -236,6 +270,14 @@ fn writing_only_some_documents_leaves_the_intake_pending_and_replay_finishes_it(
     let last = store.get(second).unwrap().unwrap();
     assert_eq!(last.document.kind, DocumentType::Pdf);
     assert_eq!(last.document.bytes.as_ref(), b"second");
+    let [earlier, later] = intake.handoffs.borrow()[..] else {
+        panic!("both Documents should be handed off");
+    };
+    assert_eq!(earlier, event);
+    assert_eq!(
+        (later.document, later.intake, later.at),
+        (second, id, last.stored_at)
+    );
     assert_eq!(replay.extract(id).unwrap(), None);
 }
 

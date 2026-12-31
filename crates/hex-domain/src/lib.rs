@@ -17,8 +17,8 @@ pub use id::{
     ConversationId, DocumentId, EventId, IdError, IntakeId, MessageId, OperationId, PREFIXES, RunId,
 };
 pub use mail::{
-    AcceptanceFailed, Category, IntakeAccepted, MailDelivery, MailSource, Placement, Refusal, Uid,
-    UidValidity, UnknownCategory,
+    AcceptanceFailed, Category, DocumentConsumer, DocumentReceived, IntakeAccepted, MailDelivery,
+    MailSource, Placement, Refusal, Uid, UidValidity, UnknownCategory,
 };
 pub use operation::{
     FailureCause, InvalidOperationName, MAX_NAME, OccurredAt, OperationAccepted, OperationFailed,

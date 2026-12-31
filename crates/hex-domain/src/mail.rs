@@ -4,7 +4,7 @@
 use std::fmt;
 use std::num::NonZeroU32;
 
-use crate::id::{EventId, IntakeId, RunId};
+use crate::id::{DocumentId, EventId, IntakeId, RunId};
 use crate::operation::OccurredAt;
 
 /// The bookkeeping bucket a Document is filed under. It comes from the mailbox an Intake
@@ -147,6 +147,32 @@ pub struct IntakeAccepted {
     pub delivery: MailDelivery,
     pub category: Category,
     pub at: OccurredAt,
+}
+
+/// An eligible Document was stored and registered for independent processing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DocumentReceived {
+    pub id: EventId,
+    pub document: DocumentId,
+    pub intake: IntakeId,
+    pub at: OccurredAt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocumentConsumer {
+    Filing,
+    Forwarding,
+}
+
+impl DocumentConsumer {
+    pub const ALL: [Self; 2] = [Self::Filing, Self::Forwarding];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Filing => "filing",
+            Self::Forwarding => "forwarding",
+        }
+    }
 }
 
 /// The delivery was refused for good; `run` names the failed acceptance in reports.

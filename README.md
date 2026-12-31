@@ -238,8 +238,9 @@ extension; without `MOVE` nothing is moved and the service keeps reporting why.
   (ignoring comments around brackets) or, if that header is missing or unusable, from
   Date, From, Subject and the exact message body. A usable UTF-8 Message-ID keeps its
   original bytes, without Unicode normalization.
-  A repeat keeps the first Intake, Run ID and bytes. Its delivery is recorded and moved to
-  `hex/accepted`, logged as `repeat delivery for Intake intake_…`. Reusing a usable Message-ID
+  A repeat keeps the first Intake and Run ID and does not replace or restore its raw bytes.
+  Its delivery is recorded and moved to `hex/accepted`, logged as
+  `repeat delivery for Intake intake_…`. Reusing a usable Message-ID
   counts as a repeat even when the content differs. An email is never marked read and its flags
   are kept: it is fetched with
   `BODY.PEEK[]` and moved with IMAP `MOVE`, never copied and deleted. On first acceptance,
@@ -287,8 +288,8 @@ extension; without `MOVE` nothing is moved and the service keeps reporting why.
 - Each state store initializes only a zero-byte file and requires its expected schema version,
   apart from the Document store upgrade below. Refusal writes no database or WAL bytes, except
   that SQLite may roll back an interrupted rollback-journal transaction while opening the file.
-  Hex requires `intake.sqlite` version 3 and refuses to start with version 1 or 2.
-  To start over from version 1 or 2, stop hex and remove `intake.sqlite` and
+  Hex requires `intake.sqlite` version 4.
+  To start over from versions 1 to 3, stop hex and remove `intake.sqlite` and
   `documents.sqlite` together.
   Removing them discards the stored mail and Documents. Before removing them, check that the
   emails are still on the server in INBOX or the configured accepted folder, or back up both
@@ -330,8 +331,11 @@ expired bytes.
   Run ID and cause in the service log. Extraction failures do not move mail to `hex/failed`.
   A storage failure instead leaves the Intake pending for another wake, a restart, or the
   worker's five-minute check. Neither outcome changes how other emails are accepted or moved.
-- Successful extraction logs the Intake ID and its Document IDs. The log does not include
-  sender-supplied names, headers or content. Filing and Forwarding are not available yet.
+- Each stored Document is registered durably for both Filing and Forwarding. The handoffs
+  wait in `intake.sqlite`; neither consumer is available yet. Once all eligible Documents
+  are stored and registered, the Intake becomes `extracted` and its local raw email is
+  released. Pending and failed Intakes keep their raw email. Successful extraction logs the
+  Intake and Document IDs, not sender-supplied names, headers or content.
 - Temporary Document bytes expire after 90 days from first storage by default. Set the top-level
   `document_retention_days` to an integer from 1 to 3650. Cleanup runs at startup and daily (UTC)
   while the service runs with `[mailbox]`, even for pending or failed work. Lowering retention
@@ -339,8 +343,7 @@ expired bytes.
   Corrupt records with invalid SQLite storage types or negative storage times can keep their bytes
   past the retention period.
   Expired input must arrive as a new email with its own Message-ID. Hex does not refetch it.
-  Raw accepted mail in `intake.sqlite` (including attachments), the Outbox and the Archive
-  are not covered.
+  The raw email of pending and failed Intakes, the Outbox and the Archive are not covered.
 - A v1 Document store is upgraded in place. It reuses cleared space rather than shrinking;
   an older build refuses the upgraded store. Allow about twice the current size of
   `documents.sqlite` in free disk space for the first start after the upgrade, plus some headroom.
@@ -434,6 +437,9 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
   The extraction walkthrough moves mail even when Document storage is unavailable, kills the
   service and restarts it against pending Intakes. It reads a replayed Document back by ID,
   checks durable failures and redacted diagnostics, and then delivers fresh mail by IDLE.
+  A second walkthrough kills extraction after three of five handoffs, between storage and
+  handoff, and before Intake completion. Each restart finishes without duplicate work and
+  releases the raw email; another restart and a repeat delivery leave those handoffs unchanged.
 
   The service walkthrough's distinct-user test needs passwordless `sudo`:
   `cargo build --locked -p hex-cli && cargo test --locked -p hex-server --test walkthrough -- --ignored`.
