@@ -3,7 +3,7 @@
 //! `cargo test --workspace` (which builds `hex-cli` too).
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -277,9 +277,12 @@ fn peer_content_is_never_logged_and_tricklers_are_bounded() {
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let mut rest = Vec::new();
-    reader
-        .read_to_end(&mut rest)
-        .expect("service kept the trickling connection open");
+    // Linux can reset the connection when the service drops a socket with unread bytes.
+    match reader.read_to_end(&mut rest) {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::ConnectionReset => {}
+        Err(e) => panic!("service kept the trickling connection open: {e:?}"),
+    }
     assert!(rest.is_empty(), "{rest:?}");
     let closed = connected.elapsed();
     assert!(closed < Duration::from_secs(3), "closed after {closed:?}");
