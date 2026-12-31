@@ -155,7 +155,7 @@ impl<'a> Assistant<'a> {
         diagnose!("hex-server: slack: connecting over Socket Mode");
         socket_mode.run(&|request| {
             let result = self.store.accept(request);
-            self.claims.accepted();
+            self.claims.accepted(&result);
             if matches!(result, Ok(false)) {
                 diagnose!("hex-server: assistant: duplicate message ignored");
             }
@@ -252,7 +252,11 @@ impl ChatClaims {
         None
     }
 
-    fn accepted(&self) {
+    fn accepted(&self, result: &Result<bool, LedgerError>) {
+        // Errors can leave acceptance uncertain; only a definite duplicate needs no wake.
+        if matches!(result, Ok(false)) {
+            return;
+        }
         // Serialize the notification with idle workers checking the store and going to sleep.
         let _active = self.lock();
         self.changed.notify_all();
@@ -621,6 +625,43 @@ mod tests {
     }
 
     #[test]
+    fn definite_duplicates_do_not_wake_idle_claims() {
+        let claims = ChatClaims::default();
+        let shutdown = ShutdownSignal::install().unwrap();
+        let (listed, listing) = mpsc::channel();
+
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                claims.next(&shutdown, CLAIM_RETRY, |_| {
+                    listed.send(()).unwrap();
+                    Ok(None)
+                });
+            });
+            let bound = Duration::from_secs(2);
+            let initial = listing.recv_timeout(bound);
+            claims.accepted(&Ok(false));
+            let duplicate = listing.recv_timeout(Duration::from_millis(100));
+            claims.accepted(&Err(LedgerError::Storage {
+                during: "commit the question",
+                cause: hex_application::StorageCause::Io,
+            }));
+            let uncertain = listing.recv_timeout(bound);
+            claims.accepted(&Ok(true));
+            let accepted = listing.recv_timeout(bound);
+            claims.stop();
+
+            assert_eq!(initial, Ok(()), "initial listing");
+            assert_eq!(
+                duplicate,
+                Err(mpsc::RecvTimeoutError::Timeout),
+                "duplicate wake"
+            );
+            assert_eq!(uncertain, Ok(()), "uncertain acceptance wake");
+            assert_eq!(accepted, Ok(()), "new acceptance wake");
+        });
+    }
+
+    #[test]
     fn one_failed_listing_does_not_strand_an_unrelated_conversation() {
         let claims = ChatClaims::default();
         let shutdown = ShutdownSignal::install().unwrap();
@@ -655,10 +696,10 @@ mod tests {
                     idle.recv_timeout(wait)?;
                 }
                 *pending.lock().unwrap() = (vec![message("1.1")], true);
-                claims.accepted();
+                claims.accepted(&Ok(true));
                 failed.recv_timeout(wait)?;
                 pending.lock().unwrap().0.push(message("2.1"));
-                claims.accepted();
+                claims.accepted(&Ok(true));
                 Ok::<_, mpsc::RecvTimeoutError>([
                     received.recv_timeout(wait)?.conversation.root,
                     received.recv_timeout(wait)?.conversation.root,
