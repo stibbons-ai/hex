@@ -124,9 +124,9 @@ impl HttpPeer {
         self.state.0.lock().unwrap().matching(path)
     }
 
-    /// Waits until `path` was requested `count` times, at most 15 s.
+    /// Waits up to 30 s for `count` requests to `path`, allowing 13 s of retry backoff.
     pub fn wait_for(&self, path: &str, count: usize) -> Vec<Seen> {
-        self.wait_for_within(path, count, Duration::from_secs(15))
+        self.wait_for_within(path, count, Duration::from_secs(30))
     }
 
     pub fn wait_for_within(&self, path: &str, count: usize, timeout: Duration) -> Vec<Seen> {
