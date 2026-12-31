@@ -309,7 +309,11 @@ fn call(
         .error
         .and_then(|code| SLACK_ERRORS.iter().find(|known| **known == code))
         .map_or("unknown", |known| *known);
-    Err(ChannelError::Refused(label.into()))
+    Err(match label {
+        // Slack may raise these after some of the operation has already succeeded.
+        "internal_error" | "fatal_error" => ChannelError::Failed(label.into()),
+        _ => ChannelError::Refused(label.into()),
+    })
 }
 
 /// Slack Web API error codes worth naming in diagnostics; any other is logged as `unknown`.
@@ -415,7 +419,10 @@ impl SocketMode<'_> {
 
     fn apologize(&self, conversation: &Conversation) {
         if let Err(e) = self.channel.reply(conversation, &failure_reply()) {
-            diagnose!("hex-server: slack: acceptance apology not posted: {e}");
+            diagnose!(
+                "hex-server: slack: acceptance apology {}: {e}",
+                e.posting_status()
+            );
         }
     }
 

@@ -755,7 +755,7 @@ fn damaged_conversation(damage: Damage) {
     let ws = WsPeer::start();
     let peer = HttpPeer::scripted(ws.port, move |request| {
         (refuses_questions && request.path == posts && request.body["text"] == FAILURE_REPLY)
-            .then(|| (200, json!({"ok":false, "error":"internal_error"})))
+            .then(|| (200, json!({"ok":false, "error":"channel_not_found"})))
     });
     let home = Home::default();
     let config = home.configure(peer.port, |c| c);
@@ -887,7 +887,8 @@ fn damaged_conversation(damage: Damage) {
         "{log}"
     );
     assert_eq!(
-        log.matches("acceptance apology not posted").count(),
+        log.matches("acceptance apology not posted: channel refused the call: channel_not_found")
+            .count(),
         usize::from(refuses_questions),
         "{log}"
     );
@@ -1428,7 +1429,7 @@ fn held_apology_or_answer_does_not_delay_another_conversation() {
                     "another Conversation did not finish before the held post"
                 );
                 if accept_fails {
-                    return Some((200, json!({"ok":false,"error":CANARY})));
+                    return Some((200, json!({"ok":false,"error":"internal_error"})));
                 }
             }
             None
@@ -1462,9 +1463,12 @@ fn held_apology_or_answer_does_not_delay_another_conversation() {
         let log = home.stderr();
         assert_clean(&log);
         assert_eq!(
-            log.matches("acceptance apology not posted: channel refused the call: unknown")
-                .count(),
-            usize::from(accept_fails)
+            log.matches(
+                "acceptance apology posting unconfirmed: channel failed the call: internal_error",
+            )
+            .count(),
+            usize::from(accept_fails),
+            "{log}"
         );
     }
 }

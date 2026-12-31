@@ -223,9 +223,11 @@ of recorded questions are ignored. The loop can run tools, but none are enabled 
   and send, no reply reaches Slack. Messages that never reached hex and are not redelivered
   by Slack are not recovered.
 - A terminal model, tool or storage failure before posting selects a fixed in-thread apology,
-  not part of history. A terminal posting failure is logged and the message is closed. Storage
-  retries repeat the write, not the model or tool. If hex cannot record the failure or reserve a
-  posting attempt, it posts no apology until storage recovers and it can count the attempt.
+  not part of history. A terminal posting failure is logged and the message is closed.
+  Each failed posting attempt logs “not posted” for a definite rejection or “posting unconfirmed”
+  when delivery is uncertain. Storage retries repeat the write, not the model or tool.
+  If hex cannot record the failure or reserve a posting attempt, it posts no apology until
+  storage recovers and it can count the attempt.
   A panicking step is retried after a 30-second wait under the same attempt limit. An already
   attempted post is not repeated in the same process just because closing the message fails.
 - Calls use the system's trusted root certificates, no proxy and no redirects. `api_base`

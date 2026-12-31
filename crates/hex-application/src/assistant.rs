@@ -126,11 +126,25 @@ pub enum ChannelError {
     Status(u16),
     /// The channel refused the call with this error code (a short, fixed identifier).
     Refused(String),
+    /// The channel reported a failure that may have taken effect (a short, fixed error code).
+    Failed(String),
     /// The response is not one the adapter understands.
     InvalidResponse,
 }
 
 impl ChannelError {
+    /// Describes the delivery outcome of this attempt only.
+    pub fn posting_status(&self) -> &'static str {
+        match self {
+            Self::RateLimited | Self::Status(300..=499) | Self::Refused(_) => "not posted",
+            Self::Timeout
+            | Self::Transport
+            | Self::Status(_)
+            | Self::Failed(_)
+            | Self::InvalidResponse => "posting unconfirmed",
+        }
+    }
+
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
@@ -147,6 +161,7 @@ impl fmt::Display for ChannelError {
             Self::RateLimited => f.write_str("channel rate limited the call"),
             Self::Status(status) => write!(f, "channel answered HTTP {status}"),
             Self::Refused(code) => write!(f, "channel refused the call: {code}"),
+            Self::Failed(code) => write!(f, "channel failed the call: {code}"),
             Self::InvalidResponse => f.write_str("channel response not understood"),
         }
     }
@@ -182,7 +197,7 @@ impl fmt::Display for ChatFailure {
             Self::Store(e) => write!(f, "conversation storage failed: {e}"),
             Self::Model(e) => write!(f, "no answer: {e}"),
             Self::Tool => f.write_str("tool unavailable"),
-            Self::Post(e) => write!(f, "reply not posted: {e}"),
+            Self::Post(e) => write!(f, "reply {}: {e}", e.posting_status()),
             Self::Attempts => f.write_str("step attempts exhausted"),
             Self::Turns => f.write_str("model turn limit reached"),
         }
@@ -449,6 +464,69 @@ fn retry_policy_distinguishes_technical_failure_from_a_terminal_reply() {
         assert!(error.is_retryable());
     }
     assert!(!ChannelError::Status(404).is_retryable());
+}
+
+#[cfg(test)]
+#[test]
+fn reply_diagnostic_distinguishes_rejection_from_an_unconfirmed_post() {
+    for (error, expected, retryable) in [
+        (
+            ChannelError::Transport,
+            "posting unconfirmed: channel unreachable",
+            true,
+        ),
+        (
+            ChannelError::Timeout,
+            "posting unconfirmed: channel call timed out",
+            true,
+        ),
+        (
+            ChannelError::RateLimited,
+            "not posted: channel rate limited the call",
+            true,
+        ),
+        (
+            ChannelError::Status(204),
+            "posting unconfirmed: channel answered HTTP 204",
+            false,
+        ),
+        (
+            ChannelError::Status(302),
+            "not posted: channel answered HTTP 302",
+            false,
+        ),
+        (
+            ChannelError::Status(404),
+            "not posted: channel answered HTTP 404",
+            false,
+        ),
+        (
+            ChannelError::Status(500),
+            "posting unconfirmed: channel answered HTTP 500",
+            true,
+        ),
+        (
+            ChannelError::Refused("unknown".into()),
+            "not posted: channel refused the call: unknown",
+            false,
+        ),
+        (
+            ChannelError::Failed("internal_error".into()),
+            "posting unconfirmed: channel failed the call: internal_error",
+            false,
+        ),
+        (
+            ChannelError::InvalidResponse,
+            "posting unconfirmed: channel response not understood",
+            false,
+        ),
+    ] {
+        assert_eq!(error.is_retryable(), retryable, "{error:?}");
+        assert_eq!(
+            ChatFailure::Post(error).to_string(),
+            format!("reply {expected}")
+        );
+    }
 }
 
 #[cfg(test)]

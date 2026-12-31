@@ -666,6 +666,16 @@ fn slack_responses_map_to_typed_errors_without_response_text() {
             r#"{"ok":false,"error":"private_message_canary"}"#.to_owned(),
             ChannelError::Refused("unknown".into()),
         ),
+        (
+            200,
+            r#"{"ok":false,"error":"internal_error"}"#.to_owned(),
+            ChannelError::Failed("internal_error".into()),
+        ),
+        (
+            200,
+            r#"{"ok":false,"error":"fatal_error"}"#.to_owned(),
+            ChannelError::Failed("fatal_error".into()),
+        ),
         (429, LEAK.to_owned(), ChannelError::RateLimited),
         (503, LEAK.to_owned(), ChannelError::Status(503)),
         (200, LEAK.to_owned(), ChannelError::InvalidResponse),
