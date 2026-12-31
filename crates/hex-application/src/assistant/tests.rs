@@ -815,6 +815,43 @@ fn retryable_store_errors_before_model_or_after_tool_do_not_replay_effects() {
 }
 
 #[test]
+fn exhausted_tool_outcome_writes_end_the_message_without_replaying_the_tool() {
+    let peer = Peer {
+        outcome_failures: Cell::new(4),
+        ..Peer::default()
+    };
+    let id = peer.run([Ok(tools(&["tool", "tool"]))]);
+    assert_eq!(*peer.calls.borrow(), [ToolCallId::derive(id, 0, 0)]);
+    assert_eq!(peer.waits(), [1, 3, 9]);
+    assert_eq!(peer.seen.borrow().len(), 1);
+    let turns = peer.turns.borrow();
+    let [Turn::Tools { calls, .. }] = turns.as_slice() else {
+        panic!("expected one tool turn")
+    };
+    let [first, second] = calls.as_slice() else {
+        panic!("expected two recorded calls")
+    };
+    let unrecorded = Some(ToolOutcome::Failed(UNRECORDED_OUTCOME.into()));
+    assert_eq!(first.outcome, unrecorded);
+    assert_eq!(second.outcome, unrecorded);
+    let events = peer.events.borrow();
+    let terminal: Vec<_> = events
+        .iter()
+        .filter(|event| matches!(event, ChatEvent::Terminal(_)))
+        .collect();
+    assert!(
+        matches!(
+            terminal.as_slice(),
+            [ChatEvent::Terminal(ChatFailure::Store(_))]
+        ),
+        "{events:?}"
+    );
+    peer.assert_reply(FAILURE_REPLY);
+    assert_eq!(*peer.post_attempts.borrow(), [1]);
+    assert_eq!(*peer.reservations.borrow(), [1, 1, 1]);
+}
+
+#[test]
 fn shutdown_during_store_backoff_or_repair_leaves_the_message_open() {
     let turn = Peer {
         turn_failures: Cell::new(1),
