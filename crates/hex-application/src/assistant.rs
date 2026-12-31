@@ -125,9 +125,9 @@ pub enum ChannelError {
     /// The channel answered with an unexpected HTTP status.
     Status(u16),
     /// The channel refused the call with this error code (a short, fixed identifier).
-    Refused(String),
+    Refused(&'static str),
     /// The channel reported a failure without proving rejection (a short, fixed label).
-    Failed(String),
+    Failed(&'static str),
     /// The response is not one the adapter understands.
     InvalidResponse,
 }
@@ -526,22 +526,22 @@ fn reply_diagnostic_distinguishes_rejection_from_an_unconfirmed_post() {
             true,
         ),
         (
-            ChannelError::Refused("channel_not_found".into()),
+            ChannelError::Refused("channel_not_found"),
             "not posted: channel refused the call: channel_not_found",
             false,
         ),
         (
-            ChannelError::Failed("internal_error".into()),
+            ChannelError::Failed("internal_error"),
             "posting unconfirmed: channel failed the call: internal_error",
             false,
         ),
         (
-            ChannelError::Failed("unknown".into()),
+            ChannelError::Failed("unknown"),
             "posting unconfirmed: channel failed the call: unknown",
             false,
         ),
         (
-            ChannelError::Failed("service_unavailable".into()),
+            ChannelError::Failed("service_unavailable"),
             "posting unconfirmed: channel failed the call: service_unavailable",
             false,
         ),

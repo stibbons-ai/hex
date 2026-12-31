@@ -312,9 +312,9 @@ fn call(
     Err(match label {
         // None of these proves that Slack rejected the operation.
         "internal_error" | "fatal_error" | "service_unavailable" | "unknown" => {
-            ChannelError::Failed(label.into())
+            ChannelError::Failed(label)
         }
-        _ => ChannelError::Refused(label.into()),
+        _ => ChannelError::Refused(label),
     })
 }
 

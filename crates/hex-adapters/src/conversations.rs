@@ -19,6 +19,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Statement};
 
 use crate::control::euid;
 use crate::ledger::{id, open_exclusive_checked, storage, text};
+use crate::object;
 use crate::private_state::private_file;
 
 const FILE: &str = "conversations.sqlite";
@@ -696,7 +697,7 @@ impl ConversationStore for SqliteConversationStore {
                     }
                     let position = row.get(0).map_err(storage(during))?;
                     let call = tool_call(row, during)?;
-                    if crate::anthropic::object(&call.arguments).is_none() {
+                    if object(&call.arguments).is_none() {
                         return Err(LedgerError::Corrupt("tool arguments"));
                     }
                     Some(PendingCall {

@@ -15,6 +15,7 @@ use serde_json::value::RawValue;
 use ureq::Agent;
 
 use crate::http::{self, CallError, Tls, Url};
+use crate::object;
 use crate::secret::Secret;
 
 /// Deadline for one model call, the response body included.
@@ -143,13 +144,6 @@ enum RequestBlock<'a> {
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         is_error: bool,
     },
-}
-
-pub(crate) fn object(json: &str) -> Option<&RawValue> {
-    if !json.trim_start().starts_with('{') {
-        return None;
-    }
-    serde_json::from_str(json).ok()
 }
 
 impl Anthropic {
