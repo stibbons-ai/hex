@@ -158,8 +158,9 @@ pub struct PendingCall {
 }
 
 /// `AnswerChat` retries writes after uncertain commits. Replaying a recorded turn, outcome,
-/// or close succeeds without resetting later progress; conflicting or inapplicable writes
-/// return `LedgerError::Corrupt` without changes.
+/// or close succeeds without resetting later progress. Conflicting replays and writes with
+/// no matching target (open message, next turn, or pending call) return `LedgerError::Corrupt`.
+/// An invalid new turn may instead return `LedgerError::Storage`. Neither changes state.
 pub trait ConversationStore {
     fn load(&self, id: MessageId) -> Result<ChatProgress, LedgerError>;
     fn history(&self, through: MessageId) -> Result<Vec<ChatMessage>, LedgerError>;

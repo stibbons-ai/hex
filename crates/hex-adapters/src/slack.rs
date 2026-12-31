@@ -304,22 +304,21 @@ fn call(
     if response.ok {
         return Ok(response);
     }
-    // Only local copies of codes Slack documents reach diagnostics, never response text.
-    let label = response
-        .error
-        .and_then(|code| SLACK_ERRORS.iter().find(|known| **known == code))
-        .map_or("unknown", |known| *known);
-    Err(match label {
-        // None of these proves that Slack rejected the operation.
-        "internal_error" | "fatal_error" | "service_unavailable" | "unknown" => {
-            ChannelError::Failed(label)
-        }
-        _ => ChannelError::Refused(label),
-    })
+    // Only local copies of known codes reach diagnostics, never response text.
+    let code = response.error.as_deref().unwrap_or_default();
+    if let Some(label) = SLACK_REFUSALS.iter().copied().find(|&label| label == code) {
+        return Err(ChannelError::Refused(label));
+    }
+    let label = SLACK_UNCONFIRMED
+        .iter()
+        .copied()
+        .find(|&label| label == code)
+        .unwrap_or("unknown");
+    Err(ChannelError::Failed(label))
 }
 
-/// Slack Web API error codes worth naming in diagnostics; any other is logged as `unknown`.
-const SLACK_ERRORS: &[&str] = &[
+/// Slack Web API codes classified as proof of rejection.
+const SLACK_REFUSALS: &[&str] = &[
     "invalid_auth",
     "not_authed",
     "account_inactive",
@@ -335,11 +334,11 @@ const SLACK_ERRORS: &[&str] = &[
     "no_text",
     "method_not_supported_for_channel_type",
     "ratelimited",
-    "internal_error",
-    "fatal_error",
-    "service_unavailable",
     "request_timeout",
 ];
+
+/// Known diagnostic labels that do not prove rejection; unlisted codes are `unknown`.
+const SLACK_UNCONFIRMED: &[&str] = &["internal_error", "fatal_error", "service_unavailable"];
 
 /// Why a Socket Mode connection ended.
 #[derive(Debug)]

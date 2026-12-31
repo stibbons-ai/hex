@@ -658,12 +658,32 @@ fn the_environment_proxy_is_never_used() {
 fn slack_responses_map_to_typed_errors_without_response_text() {
     let post = |status, body: &str| post_at(respond(status, body.to_owned()));
     assert_eq!(post(200, r#"{"ok":true}"#), Ok(()));
-    for (status, body, want) in [
+    let refusals = [
+        "invalid_auth",
+        "not_authed",
+        "account_inactive",
+        "token_revoked",
+        "token_expired",
+        "missing_scope",
+        "not_allowed_token_type",
+        "invalid_arguments",
+        "channel_not_found",
+        "not_in_channel",
+        "is_archived",
+        "msg_too_long",
+        "no_text",
+        "method_not_supported_for_channel_type",
+        "ratelimited",
+        "request_timeout",
+    ]
+    .map(|label| {
         (
             200,
-            r#"{"ok":false,"error":"channel_not_found"}"#.to_owned(),
-            ChannelError::Refused("channel_not_found"),
-        ),
+            format!(r#"{{"ok":false,"error":"{label}"}}"#),
+            ChannelError::Refused(label),
+        )
+    });
+    for (status, body, want) in refusals.into_iter().chain([
         (
             200,
             format!(r#"{{"ok":false,"error":"{LEAK}"}}"#),
@@ -697,7 +717,7 @@ fn slack_responses_map_to_typed_errors_without_response_text() {
         (429, LEAK.to_owned(), ChannelError::RateLimited),
         (503, LEAK.to_owned(), ChannelError::Status(503)),
         (200, LEAK.to_owned(), ChannelError::InvalidResponse),
-    ] {
+    ]) {
         let got = post(status, &body).unwrap_err();
         assert_eq!(got, want);
         assert!(!format!("{got} {got:?}").contains(LEAK));
