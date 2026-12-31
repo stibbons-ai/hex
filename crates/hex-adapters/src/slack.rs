@@ -3,7 +3,10 @@
 //!
 //! Only a plain, unedited `message` from the allowed human in the configured workspace and
 //! Main channel is admitted. Accept it before acknowledging; a redelivery is deduplicated by
-//! the store. After acknowledgement, one worker attempts apologies for failed acceptances.
+//! the store. If the duplicate check cannot be completed, there is no acknowledgement or
+//! apology; Slack can redeliver up to three times within a few minutes. If the check keeps
+//! failing, a new question is lost without a reply, with only a diagnostic in the log.
+//! After acknowledgement, one worker attempts apologies for failed new acceptances.
 //! Overflow and work left after the shutdown drain budget are dropped and logged. Only if the
 //! worker is unavailable does the receiver post directly.
 
@@ -13,13 +16,14 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hex_application::{ChannelError, ChatChannel, ChatRequest, LedgerError, failure_reply};
+use hex_application::{ChannelError, ChatChannel, ChatRequest, failure_reply};
 use hex_domain::{ChatAdapter, ChatId, Conversation, MessageText, MessageTs};
 use serde::Deserialize;
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Message, WebSocket};
 use ureq::Agent;
 
+use crate::conversations::AcceptError;
 use crate::diagnose;
 use crate::http::{self, CallError, Dialer, Stream, Tls, Url};
 use crate::secret::Secret;
@@ -349,7 +353,7 @@ enum Ended {
     Failed(String),
 }
 
-/// What an acknowledged envelope was.
+/// How an envelope affects the connection.
 enum Handled {
     Hello,
     Disconnect,
@@ -360,7 +364,8 @@ enum Handled {
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 
 /// Receives events over Socket Mode with the app-level token until shutdown, reconnecting
-/// with backoff. An admitted request is accepted before its envelope is acknowledged.
+/// with backoff. An admitted request is checked before its envelope is acknowledged;
+/// an undetermined acceptance leaves the envelope unacknowledged.
 pub struct SocketMode<'a> {
     pub settings: &'a SlackSettings,
     pub app: &'a Secret,
@@ -370,12 +375,12 @@ pub struct SocketMode<'a> {
 }
 
 impl SocketMode<'_> {
-    pub fn run(&self, accept: &dyn Fn(&ChatRequest) -> Result<(), LedgerError>) {
+    pub fn run(&self, accept: &dyn Fn(&ChatRequest) -> Result<(), AcceptError>) {
         self.run_with(accept, SILENCE);
     }
 
     /// [`Self::run`] with liveness thresholds `silence`, so tests need not wait a minute.
-    fn run_with(&self, accept: &dyn Fn(&ChatRequest) -> Result<(), LedgerError>, silence: Silence) {
+    fn run_with(&self, accept: &dyn Fn(&ChatRequest) -> Result<(), AcceptError>, silence: Silence) {
         thread::scope(|scope| {
             let send = start_apology_worker(|receive| {
                 thread::Builder::new()
@@ -433,7 +438,7 @@ impl SocketMode<'_> {
         &self,
         agent: &Agent,
         dialer: &mut Dialer,
-        accept: &dyn Fn(&ChatRequest) -> Result<(), LedgerError>,
+        accept: &dyn Fn(&ChatRequest) -> Result<(), AcceptError>,
         apologize: &dyn Fn(Conversation),
         backoff: &mut Duration,
         silence: Silence,
@@ -551,12 +556,13 @@ impl SocketMode<'_> {
         Ok(socket)
     }
 
-    /// Attempt acceptance before ACK; hand off any apology after ACK, without waiting for space.
+    /// Leave an undetermined acceptance unacknowledged. Hand off a failed new acceptance's
+    /// apology after ACK, without waiting for space.
     fn envelope(
         settings: &SlackSettings,
         socket: &mut WebSocket<impl io::Read + io::Write>,
         text: &[u8],
-        accept: &dyn Fn(&ChatRequest) -> Result<(), LedgerError>,
+        accept: &dyn Fn(&ChatRequest) -> Result<(), AcceptError>,
         apologize: &dyn Fn(Conversation),
     ) -> Result<Handled, String> {
         #[derive(Deserialize)]
@@ -573,11 +579,20 @@ impl SocketMode<'_> {
         };
         let admitted = (envelope.kind.as_deref() == Some("events_api"))
             .then(|| admit(settings, &envelope.payload));
-        let failure = if let Some(Ok(request)) = &admitted
-            && let Err(error) = accept(request)
-        {
-            diagnose!("hex-server: slack: conversation acceptance failed: {error}");
-            true
+        let failure = if let Some(Ok(request)) = &admitted {
+            match accept(request) {
+                Ok(()) => false,
+                Err(AcceptError::Undetermined(error)) => {
+                    diagnose!(
+                        "hex-server: slack: conversation acceptance undetermined, event not acknowledged: {error}"
+                    );
+                    return Ok(Handled::Other);
+                }
+                Err(AcceptError::Failed(error)) => {
+                    diagnose!("hex-server: slack: conversation acceptance failed: {error}");
+                    true
+                }
+            }
         } else {
             false
         };
@@ -873,7 +888,7 @@ mod tests {
             "envelope_id":"e1", "type":"events_api", "payload":payload(dm(serde_json::json!({}))),
         })
         .to_string();
-        for ack_fails in [false, true] {
+        for (undetermined, ack_fails) in [(true, false), (false, false), (false, true)] {
             events.borrow_mut().clear();
             let mut socket = WebSocket::from_raw_socket(
                 Wire(&events, Vec::new(), ack_fails),
@@ -887,7 +902,12 @@ mod tests {
                 &|request| {
                     assert_eq!(request.text.as_str(), "hi");
                     events.borrow_mut().push("accept");
-                    Err(LedgerError::InUse)
+                    let error = hex_application::LedgerError::InUse;
+                    Err(if undetermined {
+                        AcceptError::Undetermined(error)
+                    } else {
+                        AcceptError::Failed(error)
+                    })
                 },
                 &|conversation| {
                     hand_off_apology(&send, conversation, |conversation| {
@@ -896,7 +916,11 @@ mod tests {
                     });
                 },
             );
-            if ack_fails {
+            if undetermined {
+                assert!(matches!(handled, Ok(Handled::Other)));
+                assert_eq!(*events.borrow(), ["accept"]);
+                assert!(socket.get_ref().1.is_empty());
+            } else if ack_fails {
                 assert!(handled.is_err());
                 assert_eq!(*events.borrow(), ["accept", "acknowledge"]);
             } else {
@@ -1285,7 +1309,7 @@ mod tests {
     fn running<T>(
         api: Url,
         silence: Silence,
-        accept: &(dyn Fn(&ChatRequest) -> Result<(), LedgerError> + Sync),
+        accept: &(dyn Fn(&ChatRequest) -> Result<(), AcceptError> + Sync),
         body: impl FnOnce() -> T,
     ) -> T {
         let settings = SlackSettings { api, ..settings() };

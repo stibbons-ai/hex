@@ -1555,6 +1555,82 @@ fn an_accept_failure_is_acknowledged_and_apologizes_once_without_asking_the_mode
 }
 
 #[test]
+fn a_redelivery_with_an_unreadable_duplicate_index_is_not_acknowledged_or_apologized_for() {
+    let ws = WsPeer::start();
+    let peer = HttpPeer::start(ws.port);
+    let home = Home::default();
+    let config = home.configure(peer.port, |c| c);
+    let service = home.spawn(&config, &TOKENS);
+    ws.next().dm(USER, "QUESTION-original", "2.1", None);
+    peer.wait_for("/api/chat.postMessage", 1);
+    wait_for_closed_answer(&home);
+    service.stop();
+
+    let path = home.state().join("conversations.sqlite");
+    let offset = {
+        let db = Connection::open(&path).unwrap();
+        let root: i64 = db
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name = 'sqlite_autoindex_messages_1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let size: i64 = db
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .unwrap();
+        u64::try_from((root - 1) * size).unwrap()
+    };
+    // Corrupt just the index root's page type, leaving the schema and message intact.
+    let file = File::options().read(true).write(true).open(path).unwrap();
+    let mut original = [0];
+    file.read_exact_at(&mut original, offset).unwrap();
+    file.write_all_at(&[0], offset).unwrap();
+
+    let service = home.spawn(&config, &TOKENS);
+    let mut slack = ws.next();
+    slack
+        .socket
+        .send(Message::text(
+            json!({
+                "envelope_id":"redelivery", "type":"events_api",
+                "payload":{
+                    "type":"event_callback", "team_id":TEAM,
+                    "event":{
+                        "type":"message", "channel":DM, "channel_type":"im", "user":USER,
+                        "text":"QUESTION-original", "ts":"2.1", "event_ts":"2.1",
+                    },
+                },
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    // `send` requires its own ACK to be the first text frame on this same connection.
+    slack.send("ignored", json!({}));
+    service.stop();
+    assert!(matches!(slack.socket.read().unwrap(), Message::Close(_)));
+    assert_eq!(peer.seen("/api/chat.postMessage").len(), 1);
+    assert_eq!(peer.seen("/v1/messages").len(), 1);
+    let log = home.stderr();
+    assert_clean(&log);
+    let diagnostic = "hex-server: slack: conversation acceptance undetermined, event not acknowledged: cannot check for a duplicate message: damaged";
+    assert_eq!(
+        log.lines().filter(|line| *line == diagnostic).count(),
+        1,
+        "{log}"
+    );
+
+    file.write_all_at(&original, offset).unwrap();
+    let service = home.spawn(&config, &TOKENS);
+    ws.next().dm(USER, "QUESTION-original", "2.1", None);
+    service.stop();
+    let log = home.stderr();
+    assert!(log.contains("duplicate message ignored"), "{log}");
+    assert_eq!(peer.seen("/api/chat.postMessage").len(), 1);
+    assert_eq!(peer.seen("/v1/messages").len(), 1);
+}
+
+#[test]
 fn a_retryable_acceptance_apology_failure_is_not_retried() {
     let ws = WsPeer::start();
     let (release, released) = std::sync::mpsc::channel();

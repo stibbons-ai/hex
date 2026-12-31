@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hex_adapters::conversations::SqliteConversationStore;
+use hex_adapters::conversations::{AcceptError, SqliteConversationStore};
 use hex_application::{
     ChatMessage, ChatProgress, ChatRequest, ChatState, ClaimedMessage, Continuation,
     ConversationStore, LedgerError, ModelTurn, ProviderCallId, RecordedCall, StorageCause,
@@ -107,7 +107,10 @@ fn damaged_oldest_conversation_does_not_hide_healthy_work() {
         let store = SqliteConversationStore::open(dir.path()).unwrap();
         let admitted = store.accept(&new_reply);
         assert!(
-            matches!(admitted, Err(LedgerError::Corrupt("conversation id"))),
+            matches!(
+                admitted,
+                Err(AcceptError::Failed(LedgerError::Corrupt("conversation id")))
+            ),
             "{edit}: {admitted:?}"
         );
         assert_eq!(
@@ -171,7 +174,12 @@ fn a_missing_parent_is_not_recreated_and_pending_work_resumes_after_repair() {
         assert!(!store.accept(&first).unwrap());
         let admitted = store.accept(&later);
         assert!(
-            matches!(admitted, Err(LedgerError::Corrupt("missing conversation"))),
+            matches!(
+                admitted,
+                Err(AcceptError::Failed(LedgerError::Corrupt(
+                    "missing conversation"
+                )))
+            ),
             "{admitted:?}"
         );
         drop(store);
@@ -214,7 +222,12 @@ fn a_missing_parent_with_only_closed_messages_is_not_recreated() {
         let store = SqliteConversationStore::open(dir.path()).unwrap();
         let admitted = store.accept(&later);
         assert!(
-            matches!(admitted, Err(LedgerError::Corrupt("missing conversation"))),
+            matches!(
+                admitted,
+                Err(AcceptError::Failed(LedgerError::Corrupt(
+                    "missing conversation"
+                )))
+            ),
             "{admitted:?}"
         );
         drop(store);
@@ -301,7 +314,10 @@ fn swapped_conversation_keys_refuse_new_questions_until_repaired() {
         for reply in [&first_reply, &second_reply] {
             let admitted = store.accept(reply);
             assert!(
-                matches!(admitted, Err(LedgerError::Corrupt("conversation id"))),
+                matches!(
+                    admitted,
+                    Err(AcceptError::Failed(LedgerError::Corrupt("conversation id")))
+                ),
                 "reply {}: {admitted:?}",
                 reply.ts.as_str()
             );
@@ -389,7 +405,10 @@ fn a_wrong_conversation_key_refuses_new_questions_until_repaired() {
             let store = SqliteConversationStore::open(dir.path()).unwrap();
             let admitted = store.accept(&third);
             assert!(
-                matches!(admitted, Err(LedgerError::Corrupt("conversation id"))),
+                matches!(
+                    admitted,
+                    Err(AcceptError::Failed(LedgerError::Corrupt("conversation id")))
+                ),
                 "closed={closed}: {admitted:?}"
             );
             assert!(!store.accept(&first).unwrap());

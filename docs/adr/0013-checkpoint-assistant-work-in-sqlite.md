@@ -18,6 +18,8 @@ Use the existing private Conversation database for questions, turns, ordered cal
 
 Restart reuses recorded turns and outcomes. Checkpoint writes can be retried after an uncertain commit without replacing their content or charging another attempt. Posting attempts are bounded: a lost response or a termination before closing can repeat a reply, and terminations between every reservation and its send can deliver none. While storage cannot record a terminal failure, no apology is posted; after recovery, posting still requires a counted attempt.
 
+If hex cannot check whether it already has a Slack message, it neither acknowledges nor apologises. Slack redelivers up to three times within a few minutes. If the check keeps failing, a new question is lost without a reply; only the log shows the failure.
+
 Slack acceptance is checked again after a commit error; if that read also fails, a user can get an apology and eventually an answer. One worker attempts acceptance-failure apologies after acknowledgement, with up to 1024 waiting. It drops and logs overflow and work not started within 10 seconds of observing shutdown. Only if the worker is unavailable does the receiver post directly, delaying later acknowledgements by up to one API deadline per apology.
 
 The existing v1 history is upgraded without reopening legacy questions. The private file retains provider continuation data, including thinking blocks; changing the configured model rebuilds history from the neutral fields. No production tool is enabled by this decision.

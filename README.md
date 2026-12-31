@@ -176,8 +176,11 @@ of recorded questions are ignored. The loop can run tools, but none are enabled 
   Startup checks credential format, not whether the provider accepts the credentials.
   `allowed_users` must list exactly one user, and `main_channel` must be a direct message.
 - Only a plain message from that user, in the `main_channel` DM in the configured workspace,
-  can reach the model. An acknowledgement waits for its own question's commit. If acceptance
-  fails, hex acknowledges and makes one best-effort apology attempt in the original thread.
+  can reach the model. Hex checks for a duplicate before acknowledging and commits a new
+  question before acknowledging it. If the duplicate check cannot be completed, hex logs it
+  without acknowledging or apologising. Slack redelivers up to three times within a few
+  minutes. If a new question fails acceptance after the check, hex acknowledges and makes
+  one best-effort apology attempt in the original thread.
   A separate worker posts these apologies, with up to 1024 waiting. Overflow is dropped and
   logged. At shutdown, the worker drops and logs apologies not started within 10 seconds of
   first seeing shutdown between posts. If the worker is unavailable, the receiver posts
@@ -221,7 +224,8 @@ of recorded questions are ignored. The loop can run tools, but none are enabled 
   Hex does not repeat recorded model turns or tool outcomes. An unrecorded attempt may repeat,
   including a reply Slack received just before timeout or termination. If hex stops between every reservation
   and send, no reply reaches Slack. Messages that never reached hex and are not redelivered
-  by Slack are not recovered.
+  by Slack are not recovered. If the duplicate check keeps failing through Slack's retries,
+  a new question is lost without a reply; only the log shows the failure.
 - A terminal model, tool or storage failure before posting selects a fixed in-thread apology,
   not part of history. A terminal posting failure is logged and the message is closed.
   Each failed posting attempt logs “not posted” for a definite rejection or “posting unconfirmed”

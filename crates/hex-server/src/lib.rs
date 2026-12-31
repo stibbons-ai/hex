@@ -19,7 +19,7 @@ use hex_adapters::anthropic::Anthropic;
 use hex_adapters::clock::SystemClock;
 use hex_adapters::config::{self, AssistantSettings, MailboxSettings, Settings};
 use hex_adapters::control::Endpoint;
-use hex_adapters::conversations::SqliteConversationStore;
+use hex_adapters::conversations::{AcceptError, SqliteConversationStore};
 use hex_adapters::diagnose;
 use hex_adapters::http::Tls;
 use hex_adapters::imap::{ImapMailbox, Stop};
@@ -252,7 +252,7 @@ impl ChatClaims {
         None
     }
 
-    fn accepted(&self, result: &Result<bool, LedgerError>) {
+    fn accepted(&self, result: &Result<bool, AcceptError>) {
         // Errors can leave acceptance uncertain; only a definite duplicate needs no wake.
         if matches!(result, Ok(false)) {
             return;
@@ -641,10 +641,10 @@ mod tests {
             let initial = listing.recv_timeout(bound);
             claims.accepted(&Ok(false));
             let duplicate = listing.recv_timeout(Duration::from_millis(100));
-            claims.accepted(&Err(LedgerError::Storage {
+            claims.accepted(&Err(AcceptError::Failed(LedgerError::Storage {
                 during: "commit the question",
                 cause: hex_application::StorageCause::Io,
-            }));
+            })));
             let uncertain = listing.recv_timeout(bound);
             claims.accepted(&Ok(true));
             let accepted = listing.recv_timeout(bound);

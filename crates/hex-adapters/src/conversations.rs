@@ -94,6 +94,12 @@ const CLAIM: &str = "SELECT m.id, c.id, c.root, m.position
                 AND earlier.position < m.position)
     ORDER BY m.position";
 
+#[derive(Debug)]
+pub enum AcceptError {
+    Undetermined(LedgerError),
+    Failed(LedgerError),
+}
+
 pub struct SqliteConversationStore {
     connection: Mutex<Connection>,
     reported_corruption: Mutex<HashSet<i64>>,
@@ -153,19 +159,23 @@ impl SqliteConversationStore {
     }
 
     /// Commits a new question, returning false if the message ID already exists.
+    /// Before absence is confirmed, errors are `Undetermined`; later errors are `Failed`,
+    /// including when neither a commit nor its verification succeeds.
     /// Refuses new questions if an existing Conversation's row is missing, has the wrong ID,
     /// or its ID points to a different thread.
-    pub fn accept(&self, request: &ChatRequest) -> Result<bool, LedgerError> {
-        let mut connection = self.connection()?;
-        let tx = connection
-            .transaction()
-            .map_err(storage("start accepting a message"))?;
+    pub fn accept(&self, request: &ChatRequest) -> Result<bool, AcceptError> {
+        let mut connection = self.connection().map_err(AcceptError::Undetermined)?;
+        let tx = connection.transaction().map_err(|error| {
+            AcceptError::Undetermined(storage("start accepting a message")(error))
+        })?;
         let message = request.id().to_bytes();
-        let duplicate =
-            message_exists(&tx, message).map_err(storage("check for a duplicate message"))?;
+        let duplicate = message_exists(&tx, message).map_err(|error| {
+            AcceptError::Undetermined(storage("check for a duplicate message")(error))
+        })?;
         if duplicate {
             return Ok(false);
         }
+        let failed = |during| move |error| AcceptError::Failed(storage(during)(error));
         let conversation = &request.conversation;
         let key = ConversationId::derive(conversation).to_bytes();
         let coordinates = (
@@ -181,7 +191,7 @@ impl SqliteConversationStore {
              VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (id) DO NOTHING",
                 coordinates,
             )
-            .map_err(storage("record a conversation"))?;
+            .map_err(failed("record a conversation"))?;
         if inserted != 0
             && tx
                 .query_row(
@@ -189,9 +199,11 @@ impl SqliteConversationStore {
                     [key],
                     |row| row.get::<_, bool>(0),
                 )
-                .map_err(storage("check for orphaned messages"))?
+                .map_err(failed("check for orphaned messages"))?
         {
-            return Err(LedgerError::Corrupt("missing conversation"));
+            return Err(AcceptError::Failed(LedgerError::Corrupt(
+                "missing conversation",
+            )));
         }
         // shortcut: full scan per new thread; add an index if thread counts make it slow.
         if inserted != 0
@@ -202,9 +214,9 @@ impl SqliteConversationStore {
                     coordinates,
                     |row| row.get::<_, bool>(0),
                 )
-                .map_err(storage("check for a miskeyed conversation"))?
+                .map_err(failed("check for a miskeyed conversation"))?
         {
-            return Err(LedgerError::Corrupt("conversation id"));
+            return Err(AcceptError::Failed(LedgerError::Corrupt("conversation id")));
         }
         if inserted == 0
             && !tx
@@ -214,17 +226,17 @@ impl SqliteConversationStore {
                     coordinates,
                     |row| row.get::<_, bool>(0),
                 )
-                .map_err(storage("check the keyed conversation"))?
+                .map_err(failed("check the keyed conversation"))?
         {
-            return Err(LedgerError::Corrupt("conversation id"));
+            return Err(AcceptError::Failed(LedgerError::Corrupt("conversation id")));
         }
         tx.execute(
             "INSERT INTO messages (id, conversation, question) VALUES (?1, ?2, ?3)",
             (message, key, request.text.as_str()),
         )
-        .map_err(storage("record a question"))?;
+        .map_err(failed("record a question"))?;
         let committed = tx.commit();
-        accepted_after_commit(&connection, message, committed)
+        accepted_after_commit(&connection, message, committed).map_err(AcceptError::Failed)
     }
 
     /// Finds the oldest claimable message in scope. A thread head with an invalid message
@@ -397,12 +409,12 @@ fn an_uncertain_commit_is_accepted_only_if_its_message_can_be_read() {
 }
 
 #[cfg(test)]
-fn deny_transaction_end(store: &SqliteConversationStore, rollback: Option<bool>) {
+fn deny_transaction(store: &SqliteConversationStore, operation: Option<&'static std::ffi::CStr>) {
     use rusqlite::ffi;
     use std::ffi::{CStr, c_char, c_int, c_void};
 
     unsafe extern "C" fn authorize(
-        rollback: *mut c_void,
+        denied: *mut c_void,
         action: c_int,
         operation: *const c_char,
         _: *const c_char,
@@ -412,7 +424,8 @@ fn deny_transaction_end(store: &SqliteConversationStore, rollback: Option<bool>)
         if action == ffi::SQLITE_TRANSACTION {
             // SAFETY: For SQLITE_TRANSACTION SQLite passes a NUL-terminated operation name.
             let name = unsafe { CStr::from_ptr(operation) };
-            if name == c"COMMIT" || (!rollback.is_null() && name == c"ROLLBACK") {
+            // SAFETY: The installed callback's context points to a static C string.
+            if name == c"COMMIT" || name == unsafe { CStr::from_ptr(denied.cast()) } {
                 return ffi::SQLITE_DENY;
             }
         }
@@ -420,17 +433,31 @@ fn deny_transaction_end(store: &SqliteConversationStore, rollback: Option<bool>)
     }
 
     let connection = store.connection.lock().unwrap();
-    let flag = if rollback == Some(true) {
-        std::ptr::NonNull::<c_void>::dangling().as_ptr()
-    } else {
-        std::ptr::null_mut()
-    };
-    // SAFETY: The guard holds the live connection exclusively. The callback never
-    // dereferences its context pointer and has no captured state.
+    let context = operation.map_or(std::ptr::null_mut(), |name| name.as_ptr().cast_mut().cast());
+    // SAFETY: The guard holds the live connection exclusively. If installed, the
+    // callback reads a static string.
     let result = unsafe {
-        ffi::sqlite3_set_authorizer(connection.handle(), rollback.map(|_| authorize as _), flag)
+        ffi::sqlite3_set_authorizer(
+            connection.handle(),
+            operation.map(|_| authorize as _),
+            context,
+        )
     };
     assert_eq!(result, ffi::SQLITE_OK);
+}
+
+#[cfg(test)]
+#[test]
+fn acceptance_is_undetermined_when_the_transaction_cannot_start() {
+    let (_dir, store, request) = acceptance_fixture();
+    deny_transaction(&store, Some(c"BEGIN"));
+    assert!(matches!(
+        store.accept(&request),
+        Err(AcceptError::Undetermined(LedgerError::Storage {
+            during: "start accepting a message",
+            ..
+        }))
+    ));
 }
 
 #[cfg(test)]
@@ -441,7 +468,14 @@ fn a_failed_commit_without_rollback_cannot_accept_a_phantom_question() {
         let c = &request.conversation;
         let claim =
             |store: &SqliteConversationStore| store.claim(c.adapter, &c.workspace, &c.channel, &[]);
-        deny_transaction_end(&store, Some(deny_rollback));
+        deny_transaction(
+            &store,
+            Some(if deny_rollback {
+                c"ROLLBACK"
+            } else {
+                c"COMMIT"
+            }),
+        );
         let accepted = store.accept(&request);
         assert_eq!(
             store.connection.lock().unwrap().is_autocommit(),
@@ -449,12 +483,19 @@ fn a_failed_commit_without_rollback_cannot_accept_a_phantom_question() {
         );
         assert!(matches!(
             accepted,
-            Err(LedgerError::Storage {
+            Err(AcceptError::Failed(LedgerError::Storage {
                 during: "commit the question",
                 ..
-            })
+            }))
         ));
         if deny_rollback {
+            assert!(matches!(
+                store.accept(&request),
+                Err(AcceptError::Undetermined(LedgerError::Storage {
+                    during: "roll back an unfinished conversation transaction",
+                    ..
+                }))
+            ));
             assert!(matches!(claim(&store), Err(LedgerError::Storage { .. })));
             assert!(matches!(
                 store.load(request.id()),
@@ -462,7 +503,7 @@ fn a_failed_commit_without_rollback_cannot_accept_a_phantom_question() {
             ));
         }
 
-        deny_transaction_end(&store, None);
+        deny_transaction(&store, None);
         assert!(claim(&store).unwrap().is_none());
         assert!(store.accept(&request).unwrap());
         assert_eq!(claim(&store).unwrap().unwrap().id, request.id());
@@ -622,7 +663,7 @@ fn standalone_writes_cannot_succeed_inside_a_leftover_transaction() {
     store.record_failure(request.id()).unwrap();
     let mut phantom = request.clone();
     phantom.ts = MessageTs::parse("1.2").unwrap();
-    deny_transaction_end(&store, Some(true));
+    deny_transaction(&store, Some(c"ROLLBACK"));
     let _ = store.accept(&phantom);
     assert!(!store.connection.lock().unwrap().is_autocommit());
     assert!(matches!(
@@ -634,7 +675,7 @@ fn standalone_writes_cannot_succeed_inside_a_leftover_transaction() {
         Err(LedgerError::Storage { .. })
     ));
 
-    deny_transaction_end(&store, None);
+    deny_transaction(&store, None);
     assert_eq!(store.load(request.id()).unwrap().attempts, 0);
     store.count_attempt(request.id(), 0).unwrap();
     drop(store);
