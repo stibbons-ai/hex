@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use hex_adapters::diagnose;
 use hex_adapters::documents::SqliteDocumentStore;
-use hex_adapters::imap::Stop;
+use hex_adapters::mail_transport::Stop;
 use hex_adapters::mime::MimeEmail;
 use hex_application::{
     Clock, ExpireDocuments, ExtractDocuments, Extraction, IntakeStore, IntakeWork, LedgerError,

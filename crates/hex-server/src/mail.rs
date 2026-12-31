@@ -8,7 +8,8 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use hex_adapters::diagnose;
-use hex_adapters::imap::{ImapMailbox, Stop};
+use hex_adapters::imap::ImapMailbox;
+use hex_adapters::mail_transport::Stop;
 use hex_application::{AcceptFailed, AcceptMail, InboxSession, MailError, Recorded};
 use hex_domain::MailDelivery;
 

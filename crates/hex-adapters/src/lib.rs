@@ -11,6 +11,7 @@ pub mod http;
 pub mod imap;
 pub mod intake;
 pub mod ledger;
+pub mod mail_transport;
 pub mod mime;
 mod private_state;
 pub mod secret;
