@@ -132,7 +132,7 @@ pub enum ForwardingOutcome {
     },
 }
 
-/// The store refused a write, so the Document stays pending.
+/// The store refused a write; `NotPending` means the Document may already be finished.
 #[derive(Debug)]
 pub struct UnrecordedForwarding {
     pub run: RunId,
@@ -159,7 +159,7 @@ impl fmt::Display for UnrecordedForwarding {
                 f.write_str("; failure not recorded")?;
             }
         }
-        write!(f, "; stays pending: {}", self.error)
+        write!(f, ": {}", self.error)
     }
 }
 
@@ -457,7 +457,7 @@ mod tests {
         assert!(error.outcome.is_none());
         assert_eq!(
             error.to_string(),
-            "not attempted; stays pending: the state is in use by another process"
+            "not attempted: the state is in use by another process"
         );
         assert!(fake.events.borrow().is_empty());
     }
@@ -486,7 +486,7 @@ mod tests {
             let error = fake.forward(0).unwrap_err();
             assert_eq!(
                 error.to_string(),
-                format!("{expected}; stays pending: the state is in use by another process")
+                format!("{expected}: the state is in use by another process")
             );
             assert!(matches!(
                 (send, &error.outcome),

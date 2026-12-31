@@ -342,6 +342,46 @@ fn earned(bytes: u64) -> Duration {
         + Duration::from_micros((bytes % MIN_RATE) * 1_000_000 / MIN_RATE)
 }
 
+/// Where the received bytes stand in TLS record framing; rustls does not expose whether it
+/// holds part of a record.
+#[derive(Default)]
+struct Framing {
+    /// Header bytes received of the current record; zero between records.
+    header: u8,
+    /// Payload bytes missing once the header is complete. Its last two bytes hold the length.
+    missing: u16,
+}
+
+impl Framing {
+    fn advance(&mut self, mut bytes: &[u8]) {
+        while let [first, rest @ ..] = bytes {
+            if self.header < 5 {
+                self.header += 1;
+                self.missing = self.missing << 8 | u16::from(*first);
+                bytes = rest;
+            } else {
+                let n = bytes.len().min(self.missing.into());
+                self.missing -= n as u16;
+                bytes = &bytes[n..];
+            }
+            if self.header == 5 && self.missing == 0 {
+                self.header = 0;
+            }
+        }
+    }
+}
+
+/// Reads from the socket, following the record framing.
+struct Framed<'a>(&'a mut TcpStream, &'a mut Framing);
+
+impl Read for Framed<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(buf)?;
+        self.1.advance(&buf[..n]);
+        Ok(n)
+    }
+}
+
 /// The TLS connection with a read buffer and the current command's time bounds.
 pub(crate) struct Transport<'a> {
     pub(crate) stream: StreamOwned<ClientConnection, TcpStream>,
@@ -350,6 +390,7 @@ pub(crate) struct Transport<'a> {
     stop: &'a Stop,
     _watched: Watched<'a>,
     policy: Policy,
+    framing: Framing,
     /// The connection can no longer be used.
     pub(crate) broken: bool,
 }
@@ -378,6 +419,7 @@ impl<'a> Transport<'a> {
             stop,
             _watched: watched,
             policy,
+            framing: Framing::default(),
             broken: false,
         })
     }
@@ -447,7 +489,8 @@ impl<'a> Transport<'a> {
     }
 
     /// Reads more plaintext within the time bounds. A probe returns false if the socket
-    /// would block. TLS is driven one read at a time, even while one record trickles in.
+    /// would block; an interruptible connection first waits for the rest of a partial record.
+    /// TLS is driven one read at a time, even while one record trickles in.
     pub(crate) fn fill(&mut self, during: &'static str, probe: bool) -> Result<bool, MailError> {
         let mut chunk = [0u8; 16 * 1024];
         loop {
@@ -469,14 +512,17 @@ impl<'a> Transport<'a> {
                 self.broken = true;
                 return Err(connection(during, ConnectionCause::TimedOut));
             }
-            let mode = if probe {
+            let partial = self.policy == Policy::Interruptible && self.framing.header != 0;
+            let nonblocking = probe && !partial;
+            let mode = if nonblocking {
                 self.stream.sock.set_nonblocking(true)
             } else {
                 self.stream.sock.set_read_timeout(Some(remaining))
             };
             mode.map_err(|e| self.fail(during, &e))?;
-            let read = self.stream.conn.read_tls(&mut self.stream.sock);
-            if probe {
+            let mut socket = Framed(&mut self.stream.sock, &mut self.framing);
+            let read = self.stream.conn.read_tls(&mut socket);
+            if nonblocking {
                 self.stream
                     .sock
                     .set_nonblocking(false)
@@ -484,7 +530,7 @@ impl<'a> Transport<'a> {
             }
             match read {
                 Ok(0) => return Err(self.closed(during)),
-                Err(e) if probe && e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(e) if nonblocking && e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
                 Ok(n) => self.budget.advance(n),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(self.fail(during, &e)),

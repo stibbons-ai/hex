@@ -214,7 +214,8 @@ impl Session<'_> {
     }
 
     fn complete(&mut self) -> Result<(), SendError> {
-        // Known limit: a reply arriving between this probe and the marker looks like the final one.
+        // Known limit: a reply of which no byte had been received at this probe looks like the
+        // final one.
         if !self.tx.buf.is_empty() || self.tx.fill(END_DATA, true).map_err(transient)? {
             return Err(transient(connection(END_DATA, ConnectionCause::Protocol)));
         }
@@ -337,6 +338,7 @@ mod tests {
     /// A session past its greeting, over real TLS; `serve` then owns the server's end.
     fn greeted(
         stop: &Stop,
+        policy: Policy,
         serve: impl FnOnce(StreamOwned<ServerConnection, TcpStream>) + Send + 'static,
     ) -> Session<'_> {
         let fixtures =
@@ -371,7 +373,7 @@ mod tests {
             ServerName::try_from("127.0.0.1").unwrap(),
             client_config(Some(&fixtures.join("ca.pem")), true).unwrap(),
             stop,
-            Policy::Interruptible,
+            policy,
         )
         .unwrap();
         shrink(&tx.stream.sock, libc::SO_SNDBUF);
@@ -392,7 +394,7 @@ mod tests {
     /// sender is dropped.
     fn faulty(stop: &Stop, fault: Fault) -> (Session<'_>, mpsc::Sender<()>) {
         let (over, wait) = mpsc::channel::<()>();
-        let mut session = greeted(stop, move |_stream| {
+        let mut session = greeted(stop, Policy::Interruptible, move |_stream| {
             let _ = wait.recv();
         });
         fault(&mut session, stop);
@@ -446,7 +448,7 @@ mod tests {
     fn a_close_before_the_marker_is_transient() {
         let stop = Stop::new();
         let (closed, done) = mpsc::channel();
-        let mut session = greeted(&stop, move |mut stream| {
+        let mut session = greeted(&stop, Policy::Interruptible, move |mut stream| {
             stream.conn.send_close_notify();
             stream.flush().unwrap();
             closed.send(()).unwrap();
@@ -460,10 +462,200 @@ mod tests {
         );
     }
 
+    /// Whether the peer saw input before its record was complete, and got the marker.
+    type Observed = mpsc::Receiver<(bool, bool)>;
+
+    /// A session with `lead` and the first `cut` bytes of one more TLS record waiting in its
+    /// socket: `early`, or a key update without plaintext. Once told, the peer sends the
+    /// rest, or never with `withhold`; it answers a marker with 250.
+    fn split_record<'a>(
+        stop: &'a Stop,
+        policy: Policy,
+        lead: &'static [u8],
+        early: Option<&'static [u8]>,
+        cut: usize,
+        withhold: bool,
+    ) -> (Session<'a>, mpsc::Sender<()>, Observed) {
+        fn wire(conn: &mut ServerConnection) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            while conn.wants_write() {
+                conn.write_tls(&mut bytes).unwrap();
+            }
+            bytes
+        }
+        let (sent, queued) = mpsc::channel();
+        let (go, told) = mpsc::channel();
+        let (observed, observe) = mpsc::channel();
+        let mut session = greeted(stop, policy, move |mut stream| {
+            // Not before the client has read the greeting alone.
+            told.recv().unwrap();
+            stream.conn.writer().write_all(lead).unwrap();
+            let mut bytes = wire(&mut stream.conn);
+            match early {
+                Some(reply) => stream.conn.writer().write_all(reply).unwrap(),
+                None => stream.conn.refresh_traffic_keys().unwrap(),
+            }
+            let record = wire(&mut stream.conn);
+            let (part, rest) = record.split_at(cut.min(record.len() - 1));
+            bytes.extend_from_slice(part);
+            stream.sock.write_all(&bytes).unwrap();
+            sent.send(bytes.len()).unwrap();
+            told.recv().unwrap();
+            let mut hasty = false;
+            if !withhold {
+                let quiet = Duration::from_millis(200);
+                stream.sock.set_read_timeout(Some(quiet)).unwrap();
+                hasty = stream.sock.peek(&mut [0]).is_ok_and(|n| n > 0);
+                stream.sock.write_all(rest).unwrap();
+            }
+            stream.sock.set_read_timeout(Some(10 * TIMEOUT)).unwrap();
+            let mut marker = [0; 3];
+            let finished = stream.read_exact(&mut marker).is_ok() && marker == *b".\r\n";
+            if finished {
+                stream.write_all(b"250 done\r\n").unwrap();
+            }
+            observed.send((hasty, finished)).unwrap();
+        });
+        session.timeout = 10 * TIMEOUT;
+        session.start_budget(0);
+        go.send(()).unwrap();
+        let mut bytes = vec![0; queued.recv_timeout(TIMEOUT).unwrap()];
+        let deadline = Instant::now() + TIMEOUT;
+        while session.tx.stream.sock.peek(&mut bytes).unwrap() < bytes.len() {
+            assert!(
+                Instant::now() < deadline,
+                "the partial record did not arrive"
+            );
+            thread::yield_now();
+        }
+        (session, go, observe)
+    }
+
+    /// Splits within the 5-byte TLS record header, right after it, and before the last byte.
+    const CUTS: [usize; 5] = [1, 3, 4, 5, usize::MAX];
+
+    fn assert_early_reply_is_refused(
+        mut session: Session<'_>,
+        complete: mpsc::Sender<()>,
+        observed: Observed,
+        cut: usize,
+    ) {
+        complete.send(()).unwrap();
+        let result = session.complete();
+        drop(session);
+        assert_eq!(
+            observed.recv_timeout(10 * TIMEOUT).unwrap(),
+            (false, false),
+            "the marker reached the peer, cut {cut}: {result:?}"
+        );
+        let error = result.unwrap_err();
+        assert_eq!(error.disposition, SendDisposition::Transient);
+        assert_eq!(
+            error.to_string(),
+            "cannot SMTP end of DATA: unexpected server response"
+        );
+    }
+
+    #[test]
+    fn a_reply_partly_received_before_the_marker_is_refused() {
+        for cut in CUTS {
+            let stop = Stop::new();
+            let (session, complete, observed) = split_record(
+                &stop,
+                Policy::Interruptible,
+                b"",
+                Some(b"250 early\r\n"),
+                cut,
+                false,
+            );
+            assert_early_reply_is_refused(session, complete, observed, cut);
+        }
+    }
+
+    #[test]
+    fn a_partial_reply_read_with_the_data_reply_is_refused() {
+        for cut in CUTS {
+            let stop = Stop::new();
+            let (mut session, complete, observed) = split_record(
+                &stop,
+                Policy::Interruptible,
+                b"354 go\r\n",
+                Some(b"250 early\r\n"),
+                cut,
+                false,
+            );
+            session
+                .expect("SMTP DATA", |code| code == 354, false)
+                .unwrap();
+            assert_early_reply_is_refused(session, complete, observed, cut);
+        }
+    }
+
+    #[test]
+    fn a_record_never_completed_times_out_before_the_marker() {
+        for cut in [3, usize::MAX] {
+            let stop = Stop::new();
+            let (mut session, complete, observed) = split_record(
+                &stop,
+                Policy::Interruptible,
+                b"",
+                Some(b"250 early\r\n"),
+                cut,
+                true,
+            );
+            session.timeout = TIMEOUT;
+            session.start_budget(0);
+            complete.send(()).unwrap();
+            let start = Instant::now();
+            let result = session.complete();
+            let elapsed = start.elapsed();
+            drop(session);
+            assert_eq!(
+                observed.recv_timeout(10 * TIMEOUT).unwrap(),
+                (false, false),
+                "the marker reached the peer, cut {cut}: {result:?}"
+            );
+            let error = result.unwrap_err();
+            assert_eq!(error.disposition, SendDisposition::Transient);
+            assert_eq!(error.to_string(), "cannot SMTP end of DATA: timed out");
+            assert!(elapsed < 2 * TIMEOUT, "{elapsed:?}");
+        }
+    }
+
+    #[test]
+    fn a_blocking_policy_probe_does_not_wait_for_a_partial_record() {
+        let stop = Stop::new();
+        let (mut session, complete, observed) =
+            split_record(&stop, Policy::Blocking, b"", None, 3, true);
+        session.timeout = TIMEOUT;
+        session.start_budget(0);
+        complete.send(()).unwrap();
+        let result = session.tx.fill("probe before an IMAP command", true);
+        drop(session);
+        assert_eq!(observed.recv_timeout(TIMEOUT).unwrap(), (false, false));
+        assert!(!result.unwrap());
+    }
+
+    #[test]
+    fn a_split_record_without_plaintext_does_not_stop_the_marker() {
+        for cut in CUTS {
+            let stop = Stop::new();
+            let (mut session, complete, observed) =
+                split_record(&stop, Policy::Interruptible, b"", None, cut, false);
+            complete.send(()).unwrap();
+            session.complete().unwrap();
+            assert_eq!(
+                observed.recv_timeout(10 * TIMEOUT).unwrap(),
+                (false, true),
+                "cut {cut}"
+            );
+        }
+    }
+
     #[test]
     fn body_chunks_extend_the_same_budget_by_their_total_bytes() {
         let stop = Stop::new();
-        let mut session = greeted(&stop, |mut stream| {
+        let mut session = greeted(&stop, Policy::Interruptible, |mut stream| {
             stream.read_exact(&mut [0; 2048]).unwrap();
         });
         let start = Instant::now();
@@ -482,7 +674,7 @@ mod tests {
         let reads = Arc::new(AtomicUsize::new(0));
         let progress = reads.clone();
         // At most 8 KiB/s, half the minimum rate; never silent for `TIMEOUT`.
-        let mut session = greeted(&stop, move |mut stream| {
+        let mut session = greeted(&stop, Policy::Interruptible, move |mut stream| {
             while matches!(stream.sock.read(&mut [0; 1024]), Ok(1..)) {
                 progress.fetch_add(1, Ordering::Relaxed);
                 thread::sleep(Duration::from_millis(125));
