@@ -138,8 +138,13 @@ impl SqliteIntakeStore {
             })?;
         // An exclusive connection can retain a rollback journal. Truncate it at commit.
         // Clearing stale copies in live pages with secure_delete requires SQLite 3.55.0.
+        // REPLACE fires the event delete triggers only with recursive triggers enabled.
         connection
-            .execute_batch("PRAGMA journal_mode = TRUNCATE; PRAGMA secure_delete = ON;")
+            .execute_batch(
+                "PRAGMA journal_mode = TRUNCATE;
+                 PRAGMA secure_delete = ON;
+                 PRAGMA recursive_triggers = ON;",
+            )
             .map_err(storage("configure the Intake store"))?;
         Ok(Self {
             connection: Mutex::new(connection),
@@ -679,7 +684,65 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
+    use hex_domain::PartPosition;
+
     use super::*;
+
+    #[test]
+    fn replacing_events_cannot_change_the_original_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let store = SqliteIntakeStore::open(dir.path()).unwrap();
+        let source = MailSource::new("hex", "imap.example.com", 993);
+        let raw = b"private email";
+        let accepted = IntakeAccepted {
+            id: EventId::generate(),
+            intake: IntakeId::derive(raw),
+            run: RunId::generate(),
+            delivery: MailDelivery {
+                validity: UidValidity::new(1).unwrap(),
+                uid: Uid::new(1).unwrap(),
+            },
+            category: Category::Er,
+            at: OccurredAt::from_unix_millis(1),
+        };
+        store.accept(&source, &accepted, raw).unwrap();
+        let received = DocumentReceived {
+            id: EventId::generate(),
+            document: DocumentId::derive(accepted.intake, PartPosition::new(1)),
+            intake: accepted.intake,
+            at: OccurredAt::from_unix_millis(2),
+        };
+        store.hand_off(&received).unwrap();
+
+        {
+            let db = store.connection();
+            let document_replace = db.execute(
+                "INSERT OR REPLACE INTO document_events
+                 SELECT ?1, document, intake, 99 FROM document_events",
+                [EventId::generate().to_bytes()],
+            );
+            let intake_replace = db.execute(
+                "INSERT OR REPLACE INTO intake_events
+                 SELECT id, kind, intake, run, 99 FROM intake_events",
+                [],
+            );
+            assert!(
+                document_replace.is_err() && intake_replace.is_err(),
+                "REPLACE must refuse both events: {document_replace:?}, {intake_replace:?}"
+            );
+            let acceptance: (Vec<u8>, i64) = db
+                .query_row("SELECT id, occurred_at FROM intake_events", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .unwrap();
+            assert_eq!(acceptance, (accepted.id.to_bytes().to_vec(), 1));
+        }
+        assert_eq!(
+            store.document_handoffs().unwrap(),
+            [(received, DocumentConsumer::ALL.to_vec())]
+        );
+    }
 
     #[test]
     fn a_private_directory_of_another_account_holds_no_store() {

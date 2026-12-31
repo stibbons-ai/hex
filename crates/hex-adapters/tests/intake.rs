@@ -47,6 +47,14 @@ fn completing_an_intake_scrubs_inline_and_overflow_raw_bytes_while_open() {
         let raw = SENTINEL.repeat(copies);
         let event = accepted(delivery(1, 1), &raw);
         store.accept(&source, &event, &raw).unwrap();
+        store
+            .hand_off(&DocumentReceived {
+                id: EventId::generate(),
+                document: DocumentId::derive(event.intake, PartPosition::new(1)),
+                intake: event.intake,
+                at: OccurredAt::from_unix_millis(2),
+            })
+            .unwrap();
         let path = dir.path().join(FILE);
         let contains_raw = |bytes: &[u8]| bytes.windows(SENTINEL.len()).any(|w| w == SENTINEL);
         let before = fs::read(&path).unwrap();
