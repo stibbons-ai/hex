@@ -522,6 +522,7 @@ fn deny_update(store: &SqliteConversationStore, table: Option<&'static std::ffi:
 fn assert_second_update_rolls_back(
     table: &'static std::ffi::CStr,
     during: &'static str,
+    completed_calls: usize,
     write: impl Fn(&SqliteConversationStore, MessageId) -> Result<(), LedgerError>,
 ) {
     let (dir, store, request) = acceptance_fixture();
@@ -543,9 +544,14 @@ fn assert_second_update_rolls_back(
             },
         )
         .unwrap();
-    store
-        .record_outcome(id, 0, 0, &ToolOutcome::Succeeded("first result".into()))
-        .unwrap();
+    for (index, result) in (0..)
+        .zip(["first result", "second result"])
+        .take(completed_calls)
+    {
+        store
+            .record_outcome(id, 0, index, &ToolOutcome::Succeeded(result.into()))
+            .unwrap();
+    }
     for attempt in 0..3 {
         store.count_attempt(id, attempt).unwrap();
     }
@@ -573,8 +579,29 @@ fn assert_second_update_rolls_back(
 
 #[cfg(test)]
 #[test]
+fn turn_is_rolled_back_when_resetting_attempts_fails() {
+    assert_second_update_rolls_back(c"messages", "record a model turn", 2, |store, id| {
+        store.record_turn(
+            id,
+            1,
+            &Turn::Tools {
+                text: None,
+                calls: ToolCalls::new(vec![ToolCall {
+                    provider_id: ProviderCallId::parse("third").unwrap(),
+                    name: "test".into(),
+                    arguments: "{}".into(),
+                }])
+                .unwrap(),
+                continuation: None,
+            },
+        )
+    });
+}
+
+#[cfg(test)]
+#[test]
 fn outcome_is_rolled_back_when_resetting_attempts_fails() {
-    assert_second_update_rolls_back(c"messages", "record a tool outcome", |store, id| {
+    assert_second_update_rolls_back(c"messages", "record a tool outcome", 1, |store, id| {
         store.record_outcome(id, 0, 1, &ToolOutcome::Succeeded("second result".into()))
     });
 }
@@ -582,7 +609,7 @@ fn outcome_is_rolled_back_when_resetting_attempts_fails() {
 #[cfg(test)]
 #[test]
 fn failure_is_rolled_back_when_completing_calls_fails() {
-    assert_second_update_rolls_back(c"calls", "record a chat failure", |store, id| {
+    assert_second_update_rolls_back(c"calls", "record a chat failure", 1, |store, id| {
         store.record_failure(id).map(drop)
     });
 }

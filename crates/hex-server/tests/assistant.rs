@@ -1583,6 +1583,8 @@ fn a_retryable_acceptance_apology_failure_is_not_retried() {
     slack.dm(USER, &long, "1.1", None);
     peer.wait_for("/api/chat.postMessage", 1);
     slack.dm(USER, &long, "2.1", None);
+    // This ACK cannot arrive until the receiver queues the second apology.
+    slack.send("ignored", json!({}));
     release.send(()).unwrap();
     second_posted.recv_timeout(Duration::from_secs(15)).unwrap();
     service.stop();
