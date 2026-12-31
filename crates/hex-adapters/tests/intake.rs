@@ -7,8 +7,9 @@ use std::os::unix::fs::PermissionsExt;
 use hex_adapters::intake::{FILE, SqliteIntakeStore, StoredFailure, StoredIntake};
 use hex_application::{IntakeStore, IntakeWork, LedgerError, Recorded};
 use hex_domain::{
-    AcceptanceFailed, Category, EventId, IntakeAccepted, IntakeFailure, IntakeId, IntakeState,
-    MailDelivery, MailSource, OccurredAt, Refusal, RunId, Uid, UidValidity,
+    AcceptanceFailed, Category, DocumentConsumer, DocumentId, DocumentReceived, EventId,
+    IntakeAccepted, IntakeFailure, IntakeId, IntakeState, MailDelivery, MailSource, OccurredAt,
+    PartPosition, Refusal, RunId, Uid, UidValidity,
 };
 use tempfile::TempDir;
 
@@ -34,6 +35,141 @@ fn accepted(delivery: MailDelivery, raw: &[u8]) -> IntakeAccepted {
         category: Category::Er,
         at: OccurredAt::from_unix_millis(1),
     }
+}
+
+#[test]
+fn completing_an_intake_scrubs_inline_and_overflow_raw_bytes_while_open() {
+    const SENTINEL: &[u8] = b"private-raw-email-sentinel";
+    for copies in [1, 4096] {
+        let dir = private_dir();
+        let store = SqliteIntakeStore::open(dir.path()).unwrap();
+        let source = MailSource::new("hex", "imap.example.com", 993);
+        let raw = SENTINEL.repeat(copies);
+        let event = accepted(delivery(1, 1), &raw);
+        store.accept(&source, &event, &raw).unwrap();
+        store
+            .hand_off(&DocumentReceived {
+                id: EventId::generate(),
+                document: DocumentId::derive(event.intake, PartPosition::new(1)),
+                intake: event.intake,
+                at: OccurredAt::from_unix_millis(2),
+            })
+            .unwrap();
+        let path = dir.path().join(FILE);
+        let contains_raw = |bytes: &[u8]| bytes.windows(SENTINEL.len()).any(|w| w == SENTINEL);
+        let before = fs::read(&path).unwrap();
+        assert!(contains_raw(&before), "missing positive control: {copies}");
+        assert!(matches!(
+            store.record_extracted(event.intake, RunId::generate()),
+            Err(LedgerError::NotPending)
+        ));
+        assert_eq!(
+            store.load_pending(event.intake).unwrap(),
+            Some((event.run, raw))
+        );
+
+        store.record_extracted(event.intake, event.run).unwrap();
+        let after = fs::read(&path).unwrap();
+        assert!(!contains_raw(&after), "raw bytes in database: {copies}");
+        let journal = fs::read(dir.path().join(format!("{FILE}-journal"))).unwrap();
+        assert!(!contains_raw(&journal), "raw bytes in journal: {copies}");
+        if copies > 1 {
+            assert!(before.len() - after.len() > SENTINEL.len() * (copies - 300));
+        }
+    }
+}
+
+#[test]
+fn document_registration_rolls_back_both_event_and_handoffs_and_replay_fills_gaps() {
+    use DocumentConsumer::{Filing, Forwarding};
+
+    let dir = private_dir();
+    let source = MailSource::new("hex", "imap.example.com", 993);
+    let path = dir.path().join(FILE);
+    let raw = b"private email";
+    let mail = accepted(delivery(1, 1), raw);
+    let first = DocumentReceived {
+        id: EventId::generate(),
+        document: DocumentId::derive(mail.intake, PartPosition::new(1)),
+        intake: mail.intake,
+        at: OccurredAt::from_unix_millis(12),
+    };
+    let second = DocumentReceived {
+        id: EventId::generate(),
+        document: DocumentId::derive(mail.intake, PartPosition::new(2)),
+        ..first
+    };
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    store.accept(&source, &mail, raw).unwrap();
+    drop(store);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_forwarding BEFORE INSERT ON document_handoffs
+             WHEN new.consumer = 'forwarding'
+             BEGIN SELECT RAISE(ABORT, 'no forwarding'); END;",
+        )
+        .unwrap();
+
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    assert!(store.hand_off(&first).is_err());
+    assert!(store.document_handoffs().unwrap().is_empty());
+    drop(store);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM document_handoffs", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+    db.execute_batch("DROP TRIGGER refuse_forwarding").unwrap();
+    drop(db);
+
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    store.hand_off(&first).unwrap();
+    store.hand_off(&second).unwrap();
+    assert_eq!(
+        store.document_handoffs().unwrap(),
+        [
+            (first, vec![Filing, Forwarding]),
+            (second, vec![Filing, Forwarding])
+        ]
+    );
+    drop(store);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    assert!(
+        db.execute("UPDATE document_events SET occurred_at = 0", [])
+            .is_err()
+    );
+    // Prove the immutability trigger, not just the handoff's foreign key.
+    db.pragma_update(None, "foreign_keys", false).unwrap();
+    assert!(db.execute("DELETE FROM document_events", []).is_err());
+    db.execute(
+        "DELETE FROM document_handoffs WHERE document = ?1 AND consumer = 'forwarding'",
+        [first.document.to_bytes()],
+    )
+    .unwrap();
+    drop(db);
+
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    assert_eq!(
+        store.document_handoffs().unwrap(),
+        [(first, vec![Filing]), (second, vec![Filing, Forwarding])]
+    );
+    store
+        .hand_off(&DocumentReceived {
+            id: EventId::generate(),
+            at: OccurredAt::from_unix_millis(13),
+            ..first
+        })
+        .unwrap();
+    assert_eq!(
+        store.document_handoffs().unwrap(),
+        [
+            (first, vec![Filing, Forwarding]),
+            (second, vec![Filing, Forwarding])
+        ]
+    );
 }
 
 fn refused(delivery: MailDelivery) -> AcceptanceFailed {
@@ -116,7 +252,7 @@ fn each_delivery_keeps_its_first_outcome_across_reopening() {
             delivery: delivery(1, 1),
             category: Category::Er,
             state: IntakeState::Pending,
-            raw,
+            raw: Some(raw),
         }
     );
     assert_eq!(
@@ -184,7 +320,7 @@ fn repeats_under_new_uid_validity_or_source_keep_the_original_intake_and_run() {
             delivery: first.delivery,
             category: first.category,
             state: IntakeState::Pending,
-            raw: raw.to_vec(),
+            raw: Some(raw.to_vec()),
         }]
     );
     drop(store);
@@ -285,9 +421,14 @@ fn repeats_leave_terminal_extraction_outcomes_unchanged() {
             store.recorded(&source, repeat.delivery).unwrap(),
             Some(outcome)
         );
+        let intakes = store.intakes(&source).unwrap();
+        let found = &intakes[(uid - 1) as usize];
         assert_eq!(
-            store.intakes(&source).unwrap()[(uid - 1) as usize].state,
-            expected
+            (found.state, found.raw.as_deref()),
+            (
+                expected,
+                (expected != IntakeState::Extracted).then_some(raw)
+            )
         );
     }
     assert!(store.next_pending(0).unwrap().is_none());
@@ -401,7 +542,10 @@ fn private_state_reopens_through_a_system_alias_or_a_relative_path() {
     let relative = std::path::Path::new(&up).join(real.strip_prefix("/").unwrap());
     assert!(relative.is_relative());
     let store = SqliteIntakeStore::open(&relative).unwrap();
-    assert_eq!(store.intakes(&source).unwrap()[0].raw, b"raw");
+    assert_eq!(
+        store.intakes(&source).unwrap()[0].raw.as_deref(),
+        Some(&b"raw"[..])
+    );
 }
 
 #[test]
@@ -431,7 +575,7 @@ fn only_the_current_pending_run_can_record() {
                 delivery: mail.delivery,
                 category: mail.category,
                 state: IntakeState::Pending,
-                raw: raw.to_vec(),
+                raw: Some(raw.to_vec()),
             }]
         );
         assert_eq!(
@@ -462,8 +606,19 @@ fn only_the_current_pending_run_can_record() {
         IntakeState::Failed(IntakeFailure::UnreadableEmail)
     );
     drop(store);
-    // Extraction must not change the acceptance and refusal history.
     let db = rusqlite::Connection::open(&path).unwrap();
+    // Reject either inconsistent state even outside the adapter's update methods.
+    for sql in [
+        "UPDATE intakes SET state = 'extracted', cause = NULL",
+        "UPDATE intakes SET raw = NULL",
+    ] {
+        let error = db.execute(sql, []).unwrap_err();
+        assert_eq!(
+            error.sqlite_error().unwrap().extended_code.get(),
+            rusqlite::ffi::SQLITE_CONSTRAINT_CHECK
+        );
+    }
+    // Extraction must not change the acceptance and refusal history.
     let mut statement = db
         .prepare("SELECT id, kind, intake, run, occurred_at FROM intake_events ORDER BY rowid")
         .unwrap();
@@ -613,7 +768,14 @@ fn a_zero_byte_file_can_be_initialized() {
 
 #[test]
 fn other_intake_schema_versions_are_refused_unchanged() {
-    for (version, header_only) in [(0, true), (0, false), (1, false), (2, false), (4, false)] {
+    for (version, header_only) in [
+        (0, true),
+        (0, false),
+        (1, false),
+        (2, false),
+        (3, false),
+        (5, false),
+    ] {
         let dir = private_dir();
         let path = dir.path().join(FILE);
         let db = rusqlite::Connection::open(&path).unwrap();
@@ -635,13 +797,13 @@ fn other_intake_schema_versions_are_refused_unchanged() {
             .err()
             .unwrap_or_else(|| panic!("opened populated schema version {version}"));
         let mut expected =
-            format!("stored schema version {version} is not supported (this build reads 3)");
-        if matches!(version, 1 | 2) {
+            format!("stored schema version {version} is not supported (this build reads 4)");
+        if matches!(version, 1..=3) {
             expected.push_str("; stop hex and remove intake.sqlite and documents.sqlite together");
         } else {
             assert!(matches!(
                 error,
-                LedgerError::UnsupportedSchema { found, expected: 3 } if found == version
+                LedgerError::UnsupportedSchema { found, expected: 4 } if found == version
             ));
         }
         assert_eq!(error.to_string(), expected);
@@ -656,7 +818,7 @@ fn other_intake_schema_versions_are_refused_unchanged() {
 
 #[test]
 fn obsolete_intake_versions_in_the_wal_are_refused_unchanged() {
-    for version in [1, 2] {
+    for version in [1, 2, 3] {
         let source = private_dir();
         let source_db = source.path().join(FILE);
         let db = rusqlite::Connection::open(&source_db).unwrap();
@@ -688,7 +850,7 @@ fn obsolete_intake_versions_in_the_wal_are_refused_unchanged() {
         assert_eq!(
             error.to_string(),
             format!(
-                "stored schema version {version} is not supported (this build reads 3); \
+                "stored schema version {version} is not supported (this build reads 4); \
                  stop hex and remove intake.sqlite and documents.sqlite together"
             )
         );
@@ -747,14 +909,14 @@ fn an_obsolete_intake_store_is_refused_after_rollback_journal_recovery() {
             error,
             LedgerError::ObsoleteIntakeSchema {
                 found: 1,
-                expected: 3
+                expected: 4
             }
         ),
         "{error:?}"
     );
     assert_eq!(
         error.to_string(),
-        "stored schema version 1 is not supported (this build reads 3); stop hex and remove intake.sqlite and documents.sqlite together"
+        "stored schema version 1 is not supported (this build reads 4); stop hex and remove intake.sqlite and documents.sqlite together"
     );
     assert!(
         fs::read(&copy).unwrap() == committed,

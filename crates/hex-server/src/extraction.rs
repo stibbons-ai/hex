@@ -217,6 +217,10 @@ mod tests {
             (self.load)(id)
         }
 
+        fn hand_off(&self, _: &hex_domain::DocumentReceived) -> Result<(), LedgerError> {
+            Ok(())
+        }
+
         fn record_extracted(&self, id: IntakeId, run: RunId) -> Result<(), LedgerError> {
             (self.finish)(id, run);
             Ok(())
@@ -280,7 +284,7 @@ mod tests {
         };
         assert_eq!(row.id, accepted.intake);
         assert_eq!(row.state, IntakeState::Pending);
-        assert_eq!(row.raw, PDF);
+        assert_eq!(row.raw.as_deref(), Some(PDF));
     }
 
     #[test]

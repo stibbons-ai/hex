@@ -1,13 +1,14 @@
-//! Extracting one accepted Intake. Separate durable writes leave a replayable gap: the Intake
-//! stays pending until every Document is stored. Document IDs are stable; a replay never restores
-//! expired bytes.
+//! Extracting one accepted Intake. The Intake stays pending until every Document is stored
+//! and handed off. Replay closes the gap between the two stores without duplicating work
+//! or restoring expired bytes.
 
 use std::borrow::Cow;
 use std::time::Duration;
 use std::{error::Error, fmt};
 
 use hex_domain::{
-    DocumentId, DocumentType, IntakeFailure, IntakeId, OccurredAt, PartPosition, RunId,
+    DocumentId, DocumentReceived, DocumentType, EventId, IntakeFailure, IntakeId, OccurredAt,
+    PartPosition, RunId,
 };
 
 use crate::{Clock, LedgerError};
@@ -163,8 +164,11 @@ pub trait IntakeWork {
     fn next_pending(&self, after: i64) -> Result<Option<PendingIntakeRow>, LedgerError>;
     /// The current run and raw email, only while this Intake is pending.
     fn load_pending(&self, id: IntakeId) -> Result<Option<(RunId, Vec<u8>)>, LedgerError>;
-    /// Both recording methods require the Intake to still be pending under `run`.
+    /// Commits the event and all expected handoffs; replay fills gaps without replacing work.
+    fn hand_off(&self, received: &DocumentReceived) -> Result<(), LedgerError>;
+    /// Completes a pending `run` and releases its raw email.
     fn record_extracted(&self, id: IntakeId, run: RunId) -> Result<(), LedgerError>;
+    /// Fails a pending `run` without releasing its raw email.
     fn record_failed(
         &self,
         id: IntakeId,
@@ -252,9 +256,16 @@ impl<'a> ExtractDocuments<'a> {
                 bytes: part.bytes,
             };
             let doc = DocumentId::derive(id, part.position);
+            let at = self.clock.now();
             self.documents
-                .put(doc, &document, self.clock.now())
+                .put(doc, &document, at)
                 .map_err(ExtractError::Document)?;
+            self.intakes.hand_off(&DocumentReceived {
+                id: EventId::generate(),
+                document: doc,
+                intake: id,
+                at,
+            })?;
             stored.push(doc);
         }
         if stored.is_empty() {

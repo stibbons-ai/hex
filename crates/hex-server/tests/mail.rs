@@ -5,6 +5,7 @@
 //! Durable state is read back through the intake store's public contract once the service no
 //! longer holds it.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -20,13 +21,15 @@ use std::time::{Duration, Instant};
 use hex_adapters::clock::SystemClock;
 use hex_adapters::documents::{self, SqliteDocumentStore};
 use hex_adapters::intake::SqliteIntakeStore;
+use hex_adapters::mime::MimeEmail;
 use hex_application::{
-    Clock, Document, DocumentReadError, DocumentStore, IntakeStore, IntakeWork, Recorded,
+    Clock, Document, DocumentReadError, DocumentStore, DocumentStoreError, ExtractDocuments,
+    IntakeStore, IntakeWork, LedgerError, PendingIntakeRow, Recorded, StoredDocument,
 };
 use hex_domain::{
-    Category, DocumentId, DocumentType, EventId, IntakeAccepted, IntakeFailure, IntakeId,
-    IntakeState, MailDelivery, MailSource, OccurredAt, PartPosition, Refusal, RunId, Uid,
-    UidValidity,
+    Category, DocumentConsumer, DocumentId, DocumentReceived, DocumentType, EventId,
+    IntakeAccepted, IntakeFailure, IntakeId, IntakeState, MailDelivery, MailSource, OccurredAt,
+    PartPosition, Refusal, RunId, Uid, UidValidity,
 };
 use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::pem::PemObject;
@@ -980,8 +983,12 @@ fn a_flag_containing_uidvalidity_does_not_block_intake() {
 
     let (store, source) = home.store(&peer);
     let intakes = store.intakes(&source).unwrap();
-    let raws: Vec<_> = intakes.iter().map(|i| i.raw.as_slice()).collect();
-    assert_eq!(raws, [flagged.as_slice(), unflagged.as_slice()], "{log}");
+    let raws: Vec<_> = intakes.iter().map(|i| i.raw.as_deref()).collect();
+    assert_eq!(
+        raws,
+        [Some(flagged.as_slice()), Some(unflagged.as_slice())],
+        "{log}"
+    );
     let state = peer.state();
     assert!(state.inbox().is_empty());
     let accepted: Vec<_> = state
@@ -1103,7 +1110,7 @@ fn read_and_unread_mail_is_accepted_moved_with_its_flags_and_new_mail_arrives_by
     let (store, source) = home.store(&peer);
     let intakes = store.intakes(&source).unwrap();
     let raws: Vec<_> = intakes.iter().map(|i| i.raw.clone()).collect();
-    assert_eq!(raws, [unread, read, later]);
+    assert_eq!(raws, [Some(unread), Some(read), Some(later)]);
     assert!(intakes.iter().all(|i| i.category == Category::Er));
     let failures = store.failures(&source).unwrap();
     assert_eq!(failures.len(), 1);
@@ -1128,14 +1135,14 @@ fn obsolete_intake_schema_stops_startup_before_opening_other_state() {
     let path = home.path("state/intake.sqlite");
     rusqlite::Connection::open(&path)
         .unwrap()
-        .execute_batch("CREATE TABLE preserved (value TEXT); INSERT INTO preserved VALUES ('kept'); PRAGMA user_version = 2")
+        .execute_batch("CREATE TABLE preserved (value TEXT); INSERT INTO preserved VALUES ('kept'); PRAGMA user_version = 3")
         .unwrap();
     let before = fs::read(&path).unwrap();
 
     let output = wait(home.command().spawn().unwrap());
     assert_eq!(output.status.code(), Some(1));
     let log = String::from_utf8(output.stderr).unwrap();
-    assert!(log.contains("hex-server: cannot open Intake store: stored schema version 2 is not supported (this build reads 3); stop hex and remove intake.sqlite and documents.sqlite together"), "{log}");
+    assert!(log.contains("hex-server: cannot open Intake store: stored schema version 3 is not supported (this build reads 4); stop hex and remove intake.sqlite and documents.sqlite together"), "{log}");
     assert!(fs::read(path).unwrap() == before);
     assert_eq!(fs::read_dir(home.path("state")).unwrap().count(), 1);
     assert!(peer.state().commands.is_empty());
@@ -1252,9 +1259,9 @@ fn extraction_survives_restart_without_blocking_mail_and_wakes_on_new_acceptance
         assert_eq!(log.matches(&failure).count(), 1, "{log}");
     }
     let store = SqliteDocumentStore::open(&state_dir).unwrap();
-    for (mail, raw) in after[2..].iter().zip([good, fresh_raw]) {
+    for mail in &after[2..] {
         assert_eq!(mail.state, IntakeState::Extracted);
-        assert_eq!(mail.raw, raw);
+        assert_eq!(mail.raw, None);
         let document_id = DocumentId::derive(mail.id, PartPosition::new(3));
         let stored = store.get(document_id).unwrap().unwrap();
         assert_eq!(stored.document.kind, DocumentType::Pdf);
@@ -1275,6 +1282,233 @@ fn extraction_survives_restart_without_blocking_mail_and_wakes_on_new_acceptance
     assert_eq!(state.folder(ACCEPTED)[2].flags, ["\\Seen"]);
     assert!(state.folder(FAILED).is_empty());
     assert!(state.violations.is_empty(), "{:?}", state.violations);
+}
+
+/// Park only after a real store call has returned and released its transaction.
+struct InterruptedExtraction<'a> {
+    intakes: SqliteIntakeStore,
+    documents: SqliteDocumentStore,
+    marker: &'a Path,
+    stop_after: (usize, usize),
+    stored: Cell<usize>,
+    handed_off: Cell<usize>,
+}
+
+impl InterruptedExtraction<'_> {
+    fn park_at_boundary(&self) {
+        if (self.stored.get(), self.handed_off.get()) == self.stop_after {
+            fs::write(self.marker, "committed").unwrap();
+            loop {
+                thread::park();
+            }
+        }
+    }
+}
+
+impl IntakeWork for InterruptedExtraction<'_> {
+    fn last_pending(&self) -> Result<i64, LedgerError> {
+        self.intakes.last_pending()
+    }
+
+    fn next_pending(&self, after: i64) -> Result<Option<PendingIntakeRow>, LedgerError> {
+        self.intakes.next_pending(after)
+    }
+
+    fn load_pending(&self, id: IntakeId) -> Result<Option<(RunId, Vec<u8>)>, LedgerError> {
+        self.intakes.load_pending(id)
+    }
+
+    fn hand_off(&self, received: &DocumentReceived) -> Result<(), LedgerError> {
+        self.intakes.hand_off(received)?;
+        self.handed_off.set(self.handed_off.get() + 1);
+        self.park_at_boundary();
+        Ok(())
+    }
+
+    fn record_extracted(&self, id: IntakeId, run: RunId) -> Result<(), LedgerError> {
+        self.intakes.record_extracted(id, run)
+    }
+
+    fn record_failed(
+        &self,
+        id: IntakeId,
+        run: RunId,
+        cause: IntakeFailure,
+    ) -> Result<(), LedgerError> {
+        self.intakes.record_failed(id, run, cause)
+    }
+}
+
+impl DocumentStore for InterruptedExtraction<'_> {
+    fn put(
+        &self,
+        id: DocumentId,
+        document: &Document<'_>,
+        at: OccurredAt,
+    ) -> Result<(), DocumentStoreError> {
+        self.documents.put(id, document, at)?;
+        self.stored.set(self.stored.get() + 1);
+        self.park_at_boundary();
+        Ok(())
+    }
+
+    fn get(&self, id: DocumentId) -> Result<Option<StoredDocument>, DocumentReadError> {
+        self.documents.get(id)
+    }
+
+    fn purge_through(&self, cutoff: OccurredAt) -> Result<usize, LedgerError> {
+        self.documents.purge_through(cutoff)
+    }
+}
+
+#[test]
+fn extraction_child() {
+    let Some(state) = std::env::var_os("HEX_TEST_HANDOFF_STATE").map(PathBuf::from) else {
+        return;
+    };
+    let stop_after = (
+        std::env::var("HEX_TEST_HANDOFF_STORED")
+            .unwrap()
+            .parse()
+            .unwrap(),
+        std::env::var("HEX_TEST_HANDOFF_REGISTERED")
+            .unwrap()
+            .parse()
+            .unwrap(),
+    );
+    let store = InterruptedExtraction {
+        intakes: SqliteIntakeStore::open(&state).unwrap(),
+        documents: SqliteDocumentStore::open(&state).unwrap(),
+        marker: &state.join("parked"),
+        stop_after,
+        stored: Cell::new(0),
+        handed_off: Cell::new(0),
+    };
+    let (_, intake) = store.next_pending(0).unwrap().unwrap();
+    let result = ExtractDocuments::new(&store, &MimeEmail::default(), &store, &SystemClock)
+        .extract(intake.unwrap());
+    panic!("extraction did not park at {stop_after:?}: {result:?}");
+}
+
+#[test]
+fn killed_during_handoffs_resumes_all_documents_without_replacing_work() {
+    let mut raw = b"Message-ID: <five-pdfs@example.test>\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n".to_vec();
+    let payloads = (1..=5)
+        .map(|part| format!("%PDF-1.7 {SECRET}-{part}"))
+        .collect::<Vec<_>>();
+    for pdf in &payloads {
+        raw.extend_from_slice(
+            format!("--b\r\nContent-Type: application/pdf\r\n\r\n{pdf}\r\n").as_bytes(),
+        );
+    }
+    raw.extend_from_slice(b"--b--\r\n");
+
+    // Third handoff, fourth stored Document before its event, last event before completion.
+    for (stored, registered) in [(3, 3), (4, 3), (5, 5)] {
+        let peer = Peer::start("IMAP4rev1 MOVE IDLE", vec![message(1, vec![], raw.clone())]);
+        let home = Home::new(&peer, "");
+        let state = home.path("state");
+        let (intakes, source) = home.store(&peer);
+        let (intake, run) = seed_intake(&intakes, &source, 1, SystemClock.now(), &raw);
+        drop(intakes);
+        let marker = state.join("parked");
+        fs::write(&marker, "").unwrap();
+        let child = Running(Some(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "extraction_child", "--nocapture"])
+                .env("HEX_TEST_HANDOFF_STATE", &state)
+                .env("HEX_TEST_HANDOFF_STORED", stored.to_string())
+                .env("HEX_TEST_HANDOFF_REGISTERED", registered.to_string())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        ));
+        wait_for_log(&marker, |text| text == "committed");
+        child.kill();
+
+        let ids = (1..=5)
+            .map(|part| DocumentId::derive(intake, PartPosition::new(part)))
+            .collect::<Vec<_>>();
+        let inspect = |stored, registered, pending| {
+            let (intakes, source) = home.store(&peer);
+            let rows = intakes.intakes(&source).unwrap();
+            let [row] = rows.as_slice() else {
+                panic!("expected exactly one Intake");
+            };
+            assert_eq!((row.id, row.run), (intake, run));
+            assert_eq!(
+                (row.state, row.raw.as_deref()),
+                if pending {
+                    (IntakeState::Pending, Some(raw.as_slice()))
+                } else {
+                    (IntakeState::Extracted, None)
+                }
+            );
+            let events = intakes.document_handoffs().unwrap();
+            assert_eq!(events.len(), registered);
+            let documents = SqliteDocumentStore::open(&state).unwrap();
+            for (index, (&id, pdf)) in ids.iter().zip(&payloads).enumerate() {
+                let found = documents.get(id).unwrap();
+                if index >= stored {
+                    assert!(found.is_none(), "unexpected bytes for {id}");
+                    continue;
+                }
+                let document = found.unwrap();
+                assert_eq!(document.document.bytes.as_ref(), pdf.as_bytes());
+                assert_eq!(document.document.kind, DocumentType::Pdf);
+                if let Some((event, consumers)) = events.get(index) {
+                    assert_eq!((event.document, event.intake), (id, intake));
+                    assert_eq!(
+                        consumers,
+                        &[DocumentConsumer::Filing, DocumentConsumer::Forwarding]
+                    );
+                    if pending {
+                        assert_eq!(event.at, document.stored_at);
+                    }
+                }
+            }
+            events
+        };
+        let before = inspect(stored, registered, true);
+
+        let log_path = home.path("handoff.log");
+        let server = home.spawn_logged(&log_path);
+        let extracted = format!("Intake {intake} extracted 5 Document(s):");
+        wait_for_log(&log_path, |log| log.contains(&extracted));
+        peer.wait_for("recorded delivery moved", |s| {
+            s.folder(ACCEPTED).len() == 1 && s.idling == 1
+        });
+        server.stop();
+        let log = fs::read_to_string(&log_path).unwrap();
+        eprint!("{log}");
+        home.assert_private_log(&log, &["five-pdfs@example.test"]);
+        assert_eq!(log.matches(&extracted).count(), 1);
+        assert!(
+            peer.state()
+                .commands
+                .iter()
+                .all(|c| !c.contains("BODY.PEEK"))
+        );
+        let complete = inspect(5, 5, false);
+        assert_eq!(&complete[..registered], before);
+
+        let server = home.spawn();
+        peer.wait_for("second restart reached IDLE", |s| s.idling == 1);
+        let repeat = peer.deliver(email("five-pdfs", 0), vec![]);
+        peer.wait_for("repeat moved", |s| {
+            s.folder(ACCEPTED).len() == 2 && s.idling == 1
+        });
+        let log = server.stop();
+        assert!(
+            log.contains(&format!(
+                "INBOX {VALIDITY}/{repeat} repeat delivery for Intake {intake}"
+            )),
+            "{log}"
+        );
+        assert!(!log.contains(&extracted), "{log}");
+        assert_eq!(inspect(5, 5, false), complete);
+    }
 }
 
 #[test]
@@ -1350,9 +1584,19 @@ fn startup_expires_queued_and_failed_documents_without_refetching_mail() {
     assert_eq!(stored.stored_at, young);
     let (intakes, source) = home.store(&peer);
     let rows = intakes.intakes(&source).unwrap();
+    let events = intakes.document_handoffs().unwrap();
+    let [(event, consumers)] = events.as_slice() else {
+        panic!("expected exactly one handoff event, found {events:?}");
+    };
+    assert_eq!((event.intake, event.document), (queued, queued_doc));
+    assert_eq!(
+        consumers,
+        &[DocumentConsumer::Filing, DocumentConsumer::Forwarding]
+    );
     assert!(
-        rows.iter()
-            .any(|row| row.id == queued && row.state == IntakeState::Extracted && row.raw == raw)
+        rows.iter().any(|row| row.id == queued
+            && row.state == IntakeState::Extracted
+            && row.raw.is_none())
     );
     assert!(
         rows.iter().any(|row| row.id == failed
@@ -1517,7 +1761,7 @@ fn a_stalled_email_blocks_neither_other_mail_nor_status_nor_shutdown() {
         .into_iter()
         .map(|i| i.raw)
         .collect();
-    assert_eq!(raws, [other, slow]);
+    assert_eq!(raws, [Some(other), Some(slow)]);
 }
 
 #[test]
@@ -1697,7 +1941,7 @@ fn an_email_of_exactly_the_limit_is_accepted_and_one_byte_more_refused() {
         let (store, source) = home.store(&peer);
         let intakes = store.intakes(&source).unwrap();
         assert_eq!(intakes.len(), 1);
-        assert_eq!(intakes[0].raw, exact);
+        assert_eq!(intakes[0].raw.as_deref(), Some(exact.as_slice()));
         let failures = store.failures(&source).unwrap();
         assert_eq!(failures.len(), 1);
         assert_eq!(
@@ -1736,7 +1980,7 @@ fn replies_in_lower_case_still_list_fetch_and_move_the_email() {
     let (store, source) = home.store(&peer);
     let intakes = store.intakes(&source).unwrap();
     assert_eq!(intakes.len(), 1);
-    assert_eq!(intakes[0].raw, raw);
+    assert_eq!(intakes[0].raw, Some(raw));
 }
 
 #[test]
@@ -1812,7 +2056,7 @@ fn a_body_of_another_size_than_listed_is_accepted_but_an_empty_or_cut_one_stays_
             .into_iter()
             .map(|i| i.raw)
             .collect();
-        assert_eq!(raws, [shorter.clone(), longer.clone()]);
+        assert_eq!(raws, [Some(shorter.clone()), Some(longer.clone())]);
         assert!(store.failures(&source).unwrap().is_empty());
     }
     // Served whole after a restart, each is accepted once with its exact bytes.
@@ -1829,7 +2073,7 @@ fn a_body_of_another_size_than_listed_is_accepted_but_an_empty_or_cut_one_stays_
         .into_iter()
         .map(|i| i.raw)
         .collect();
-    assert_eq!(raws, [shorter, longer, empty, cut]);
+    assert_eq!(raws, [Some(shorter), Some(longer), Some(empty), Some(cut)]);
 }
 
 #[test]
@@ -2125,7 +2369,7 @@ fn other_fetch_lines_are_not_kept_so_the_body_still_fits() {
     let (store, source) = home.store(&peer);
     let intakes = store.intakes(&source).unwrap();
     assert_eq!(intakes.len(), 1);
-    assert_eq!(intakes[0].raw, raw);
+    assert_eq!(intakes[0].raw, Some(raw));
 }
 
 #[test]
@@ -2276,7 +2520,7 @@ fn a_lowercase_ok_greeting_allows_login_and_acceptance() {
     assert_eq!(state.folder(ACCEPTED)[0].raw, raw);
     drop(state);
     let (store, source) = home.store(&peer);
-    assert_eq!(store.intakes(&source).unwrap()[0].raw, raw);
+    assert_eq!(store.intakes(&source).unwrap()[0].raw, Some(raw));
 }
 
 #[test]
@@ -2746,7 +2990,7 @@ fn an_exists_literal_behind_the_size_reply_requires_a_new_session() {
     let intakes = store.intakes(&source).unwrap();
     assert_eq!(intakes.len(), 1);
     assert_eq!(intakes[0].delivery.validity.get(), RECREATED_VALIDITY);
-    assert_eq!(intakes[0].raw, raw);
+    assert_eq!(intakes[0].raw, Some(raw));
 }
 
 #[test]
@@ -2883,7 +3127,10 @@ fn assert_reused_uid_accepted(home: &Home, peer: &Peer, old: Vec<u8>, new: Vec<u
         .into_iter()
         .map(|i| (i.delivery.validity.get(), i.delivery.uid.get(), i.raw))
         .collect();
-    assert_eq!(stored, [(VALIDITY, 7, old), (RECREATED_VALIDITY, 7, new)]);
+    assert_eq!(
+        stored,
+        [(VALIDITY, 7, Some(old)), (RECREATED_VALIDITY, 7, Some(new))]
+    );
 }
 
 #[test]
@@ -2909,8 +3156,8 @@ fn killed_at_the_move_the_email_is_already_durable_and_a_restart_only_moves_it()
         let intakes = store.intakes(&source).unwrap();
         assert_eq!(intakes.len(), 1);
         assert_eq!(
-            (intakes[0].raw.as_slice(), intakes[0].category),
-            (raw.as_slice(), Category::Er)
+            (intakes[0].raw.as_deref(), intakes[0].category),
+            (Some(raw.as_slice()), Category::Er)
         );
         assert_eq!(intakes[0].delivery.validity.get(), VALIDITY);
         assert_ne!(intakes[0].id.to_string(), intakes[0].run.to_string());
@@ -2975,7 +3222,7 @@ fn a_repeat_is_durable_before_move_and_restart_does_not_fetch_it_again() {
         let (store, source) = home.store(&peer);
         let intakes = store.intakes(&source).unwrap();
         assert_eq!(intakes.len(), 1);
-        assert_eq!(intakes[0].raw, first);
+        assert_eq!(intakes[0].raw, Some(first));
         assert!(
             log.contains(&format!(
                 "INBOX {VALIDITY}/1 accepted: Intake {} (run {})",
@@ -3092,7 +3339,7 @@ fn reconcile_move(disconnect: DropMove) {
         store.intakes(&source).unwrap()
     };
     assert_eq!(initial.len(), 2);
-    assert_eq!(initial[0].raw, raw);
+    assert_eq!(initial[0].raw, None);
     assert_eq!(initial[0].state, IntakeState::Extracted);
     let uncertain = format!(
         "INBOX {VALIDITY}/1: Intake {} is recorded, but MOVE outcome is uncertain: \
@@ -3175,7 +3422,7 @@ fn a_lost_move_reply_still_names_the_repeat_delivery() {
     let (store, source) = home.store(&peer);
     let intakes = store.intakes(&source).unwrap();
     assert_eq!(intakes.len(), 1);
-    assert_eq!(intakes[0].raw, first);
+    assert_eq!(intakes[0].raw, Some(first));
     assert_eq!(peer.state().folder(ACCEPTED)[1].raw, repeat);
     let delivery = format!("INBOX {VALIDITY}/{uid}");
     assert!(
@@ -3229,13 +3476,13 @@ fn assert_message_id_deliveries(first_id: &str, second_id: &str) {
     let log = server.stop();
     let (store, source) = home.store(&peer);
     let rows = store.intakes(&source).unwrap();
-    let actual: Vec<_> = rows.iter().map(|row| row.raw.as_slice()).collect();
+    let actual: Vec<_> = rows.iter().map(|row| row.raw.as_deref()).collect();
     assert_eq!(
         actual,
-        [first.as_slice(), second.as_slice()],
+        [Some(first.as_slice()), Some(second.as_slice())],
         "second email stored: {}; third email stored: {}",
-        actual.contains(&second.as_slice()),
-        actual.contains(&repeat.as_slice())
+        actual.contains(&Some(second.as_slice())),
+        actual.contains(&Some(repeat.as_slice()))
     );
     assert!(
         log.contains(&format!(
@@ -3289,14 +3536,14 @@ fn repeat_deliveries_with_and_without_message_id_only_move_to_accepted() {
         store.intakes(&source).unwrap()
     };
     assert_eq!(initial.len(), 2);
-    assert_eq!(initial[0].raw, by_id);
+    assert_eq!(initial[0].raw, None);
     assert_eq!(initial[0].state, IntakeState::Extracted);
     let id = DocumentId::derive(initial[0].id, PartPosition::new(0));
     let documents = SqliteDocumentStore::open(&home.path("state")).unwrap();
     let original = documents.get(id).unwrap().unwrap();
     assert_eq!(original.document.bytes.as_ref(), b"%PDF-original");
     drop(documents);
-    assert_eq!(initial[1].raw, fallback);
+    assert_eq!(initial[1].raw.as_deref(), Some(fallback.as_slice()));
     for (uid, intake) in [(3, initial[0].id), (4, initial[1].id), (5, initial[1].id)] {
         let line = format!("INBOX {VALIDITY}/{uid} repeat delivery for Intake {intake}");
         println!(
@@ -3526,7 +3773,7 @@ fn an_email_the_store_cannot_write_stays_in_inbox_while_other_mail_is_accepted()
             .into_iter()
             .map(|i| i.raw)
             .collect();
-        assert_eq!(raws, std::slice::from_ref(&small));
+        assert_eq!(raws, [Some(small.clone())]);
         assert!(store.failures(&source).unwrap().is_empty());
     }
 
@@ -3547,7 +3794,7 @@ fn an_email_the_store_cannot_write_stays_in_inbox_while_other_mail_is_accepted()
         .into_iter()
         .map(|i| i.raw)
         .collect();
-    assert_eq!(raws, [small, large]);
+    assert_eq!(raws, [Some(small), Some(large)]);
 }
 
 #[test]
