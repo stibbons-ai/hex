@@ -243,6 +243,7 @@ fn peer_content_is_never_logged_and_tricklers_are_bounded() {
     let home = Home::new();
     let server = home.start();
 
+    let connecting = Instant::now();
     let trickler = UnixStream::connect(home.socket()).unwrap();
     let connected = Instant::now();
     let mut writer = trickler.try_clone().unwrap();
@@ -284,12 +285,17 @@ fn peer_content_is_never_logged_and_tricklers_are_bounded() {
         Err(e) => panic!("service kept the trickling connection open: {e:?}"),
     }
     assert!(rest.is_empty(), "{rest:?}");
-    let closed = connected.elapsed();
+    let closed = Instant::now();
+    let since_connecting = closed.duration_since(connecting);
+    let since_connected = closed.duration_since(connected);
     assert!(
-        closed >= Duration::from_millis(1500),
-        "closed too early after {closed:?}"
+        since_connecting >= Duration::from_millis(1500),
+        "closed too early after {since_connecting:?}"
     );
-    assert!(closed < Duration::from_secs(3), "closed after {closed:?}");
+    assert!(
+        since_connected < Duration::from_secs(3),
+        "closed after {since_connected:?}"
+    );
 
     let out = server.wait();
     let stopped = signalled.elapsed();
