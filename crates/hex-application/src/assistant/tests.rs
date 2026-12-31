@@ -347,10 +347,18 @@ impl Peer {
     }
 
     fn run(&self, models: impl IntoIterator<Item = Result<ModelTurn, ModelError>>) -> MessageId {
+        self.run_with_tools(&[self], models)
+    }
+
+    fn run_with_tools(
+        &self,
+        tools: &[&dyn Tool],
+        models: impl IntoIterator<Item = Result<ModelTurn, ModelError>>,
+    ) -> MessageId {
         self.models.borrow_mut().extend(models);
         let conversation = conversation();
         let id = MessageId::derive(&conversation, &conversation.root);
-        AnswerChat::new(self, self, self, &[self], self).run(&ClaimedMessage {
+        AnswerChat::new(self, self, self, tools, self).run(&ClaimedMessage {
             id,
             conversation: conversation.clone(),
         });
@@ -1019,6 +1027,35 @@ fn shutdown_after_a_tool_turn_defers_dispatch_without_regenerating_the_turn() {
     assert_eq!(*peer.reservations.borrow(), [1]);
     assert!(peer.replies.borrow().is_empty());
     assert!(!peer.closed.get());
+
+    peer.stopped.set(false);
+    peer.run([Ok(answer())]);
+    assert_eq!(*peer.calls.borrow(), [ToolCallId::derive(id, 0, 0)]);
+    assert_eq!(peer.seen.borrow().len(), 2);
+    peer.assert_reply("answer");
+}
+
+#[test]
+fn shutdown_leaves_an_unregistered_call_pending_until_resume() {
+    let peer = Peer {
+        stop_after_write: Cell::new(Some(Write::Turn)),
+        ..Peer::default()
+    };
+    let assert_pending = |phase: &str| {
+        let turns = peer.turns.borrow();
+        let [Turn::Tools { calls, .. }] = turns.as_slice() else {
+            panic!("expected one recorded tool turn {phase}");
+        };
+        assert_eq!(calls.as_slice()[0].outcome, None, "{phase}");
+        assert!(peer.calls.borrow().is_empty(), "{phase}");
+        assert!(peer.replies.borrow().is_empty(), "{phase}");
+        assert!(!peer.closed.get(), "{phase}");
+    };
+
+    let id = peer.run_with_tools(&[], [Ok(tools(&["tool"]))]);
+    assert_pending("after recording the turn");
+    peer.run_with_tools(&[], []);
+    assert_pending("on stopped re-entry");
 
     peer.stopped.set(false);
     peer.run([Ok(answer())]);

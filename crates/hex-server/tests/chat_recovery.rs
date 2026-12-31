@@ -125,6 +125,19 @@ fn a_panicking_tool_recovers_and_releases_the_next_question() {
     }
     let posts = peer.wait_for_within(POST, 2, Duration::from_secs(40));
     assert!(posts.iter().all(|post| post.body["thread_ts"] == ROOT));
+    assert_eq!(
+        posts[0].body["text"],
+        "ANSWER-1 from the model: &lt;!here&gt; &amp; co"
+    );
+    assert_eq!(
+        posts[1].body["text"],
+        "ANSWER-2 from the model: &lt;!here&gt; &amp; co"
+    );
+    let requests = peer.seen(MODEL);
+    let messages = requests.last().unwrap().body["messages"]
+        .as_array()
+        .unwrap();
+    assert_eq!(messages.last().unwrap()["content"], "QUESTION-next");
     let tools = peer.seen(TOOL);
     assert_eq!(tools.len(), 2);
     assert_eq!(tools[0].body["id"], tools[1].body["id"]);
