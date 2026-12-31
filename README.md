@@ -232,8 +232,9 @@ of recorded questions are ignored. The loop can run tools, but none are enabled 
   when delivery is uncertain. Storage retries repeat the write, not the model or tool.
   If hex cannot record the failure or reserve a posting attempt, it posts no apology until
   storage recovers and it can count the attempt.
-  A panicking step is retried after a 30-second wait under the same attempt limit. An already
-  attempted post is not repeated in the same process just because closing the message fails.
+  A panicking step waits 30 seconds, then the usual 1, 3 or 9 seconds for an attempt already
+  counted, under the same attempt limit. An already attempted post is not repeated in the
+  same process just because closing the message fails.
 - Calls use the system's trusted root certificates, no proxy and no redirects. `api_base`
   overrides exist for local verification peers and accept plain `http` only to loopback.
 

@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hex_adapters::http::{Url, agent, post_json};
 use hex_application::{Tool, ToolDescription, ToolOutcome, ToolUnavailable};
@@ -80,7 +80,8 @@ fn start(home: &Home, config: &Path, port: u16) -> Service {
 #[test]
 fn a_panicking_tool_recovers_and_releases_the_next_question() {
     let ws = WsPeer::start();
-    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let attempted = attempts.clone();
     let peer = HttpPeer::scripted(ws.port, move |request| match request.path.as_str() {
         MODEL
             if request.body["messages"].as_array().unwrap().last().unwrap()["content"]
@@ -93,10 +94,15 @@ fn a_panicking_tool_recovers_and_releases_the_next_question() {
                 ]}),
             ))
         }
-        TOOL if attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 => {
-            Some((418, Value::Null))
+        TOOL => {
+            let mut attempted = attempted.lock().unwrap();
+            attempted.push(Instant::now());
+            if attempted.len() == 1 {
+                Some((418, Value::Null))
+            } else {
+                Some((200, json!(OUTCOME)))
+            }
         }
-        TOOL => Some((200, json!(OUTCOME))),
         _ => None,
     });
     let home = Home::default();
@@ -107,20 +113,27 @@ fn a_panicking_tool_recovers_and_releases_the_next_question() {
     peer.wait_for(TOOL, 1);
     slack.dm(USER, "QUESTION-next", "100.000200", Some(ROOT));
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let log = home.stderr();
         assert!(!log.contains("CANARY-tool-panic"), "{log}");
         if log.contains("assistant: step panicked") {
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "{log}");
+        assert!(Instant::now() < deadline, "{log}");
         std::thread::sleep(Duration::from_millis(10));
     }
     let posts = peer.wait_for_within(POST, 2, Duration::from_secs(40));
     assert!(posts.iter().all(|post| post.body["thread_ts"] == ROOT));
-    assert_eq!(peer.seen(TOOL).len(), 2);
-    assert_eq!(peer.seen(TOOL)[0].body["id"], peer.seen(TOOL)[1].body["id"]);
+    let tools = peer.seen(TOOL);
+    assert_eq!(tools.len(), 2);
+    assert_eq!(tools[0].body["id"], tools[1].body["id"]);
+    let attempts = attempts.lock().unwrap();
+    let elapsed = attempts[1].duration_since(attempts[0]);
+    assert!(
+        elapsed >= Duration::from_secs(30),
+        "tool retried after {elapsed:?}, before the 30-second panic recovery delay"
+    );
     service.stop();
     assert_clean(&home.stderr());
 }

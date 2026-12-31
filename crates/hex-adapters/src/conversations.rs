@@ -117,7 +117,8 @@ impl SqliteConversationStore {
         if metadata.mode() & 0o777 != 0o600 {
             return Err(private(StorageCause::PermissionDenied));
         }
-        let schema = format!("{CONVERSATIONS_SCHEMA}{WORK_V2}PRAGMA user_version = 2;");
+        let schema =
+            format!("{CONVERSATIONS_SCHEMA}{WORK_V2}PRAGMA user_version = {SCHEMA_VERSION};");
         let connection =
             open_exclusive_checked(&path, &schema, SCHEMA_VERSION, true, |tx, found| {
                 if found == 1 {
@@ -132,7 +133,7 @@ impl SqliteConversationStore {
                     INSERT INTO turns (message, position, kind, text)
                         SELECT id, 0, 'answer', answer FROM messages_v1 WHERE answer IS NOT NULL;
                     DROP TABLE messages_v1;
-                    PRAGMA user_version = 2;"
+                    PRAGMA user_version = {SCHEMA_VERSION};"
                     ))
                     .map_err(storage("upgrade the conversation schema"))?;
                 }

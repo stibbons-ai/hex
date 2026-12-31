@@ -1,7 +1,7 @@
 //! Error mapping of the model and Slack Web API adapters over real loopback HTTP: each provider
 //! response maps to its typed error, and no provider text reaches the error's output.
 
-use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::net::TcpListener;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
@@ -406,9 +406,14 @@ fn rejects_inconsistent_tool_stops_bad_ids_and_non_object_arguments() {
             "tool_use",
             json!([{"type":"text","text":"x".repeat(hex_domain::MAX_TEXT + 1)}, valid.clone()]),
         ),
-        ("tool_use", json!([valid.clone(), valid])),
+        ("tool_use", json!([valid.clone(), valid.clone()])),
         ("tool_use", json!([block("a", json!([LEAK]))])),
         ("end_turn", json!([{"type":"text"}])),
+        (
+            "end_turn",
+            json!([{"type":"text"}, {"type":"text","text":"fine"}]),
+        ),
+        ("tool_use", json!([{"type":"text"}, valid])),
         ("end_turn", json!([{"type":"text","text":"fine"}, 42])),
         ("end_turn", json!({"type":"text","text":"fine"})),
         ("tool_use", json!([{"type":"tool_use","id":"a","input":{}}])),
@@ -561,16 +566,7 @@ fn status_errors_ignore_oversized_or_incomplete_bodies() {
         thread::scope(|scope| {
             scope.spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(&stream);
-                let mut line = String::new();
-                let mut length = 0;
-                while reader.read_line(&mut line).unwrap() > 2 {
-                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
-                        length = n.trim().parse().unwrap();
-                    }
-                    line.clear();
-                }
-                reader.read_exact(&mut vec![0; length]).unwrap();
+                read_post(&mut BufReader::new(&stream)).unwrap().unwrap();
                 write!(stream, "HTTP/1.1 401 X\r\ncontent-length: 10\r\n\r\n").unwrap();
                 let _ = finished.recv_timeout(Duration::from_secs(2));
             });
