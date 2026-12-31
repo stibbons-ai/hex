@@ -285,6 +285,10 @@ fn peer_content_is_never_logged_and_tricklers_are_bounded() {
     }
     assert!(rest.is_empty(), "{rest:?}");
     let closed = connected.elapsed();
+    assert!(
+        closed >= Duration::from_millis(1500),
+        "closed too early after {closed:?}"
+    );
     assert!(closed < Duration::from_secs(3), "closed after {closed:?}");
 
     let out = server.wait();
