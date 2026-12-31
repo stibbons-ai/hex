@@ -119,7 +119,8 @@ pub trait Tool {
     fn run(&self, id: ToolCallId, arguments: &str) -> Result<ToolOutcome, ToolUnavailable>;
 }
 
-/// Produces the next model turn. All calls in the supplied history have outcomes.
+/// Produces the next model turn. Every call in a complete history has an outcome.
+/// Adapters must reject a missing outcome as [`ModelError::InvalidHistory`] without sending a request.
 pub trait LanguageModel {
     fn turn(
         &self,
