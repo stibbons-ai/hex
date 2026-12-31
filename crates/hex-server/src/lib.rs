@@ -547,6 +547,8 @@ impl RecoverRuns for Waking<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use hex_adapters::clock::SystemClock;
     use hex_adapters::ledger::SqliteLedger;
     use hex_application::PendingRun;
@@ -597,6 +599,7 @@ mod tests {
 
     #[test]
     fn one_worker_retries_a_failed_listing_without_notification() {
+        let retry = Duration::from_millis(50);
         let claims = ChatClaims::default();
         let shutdown = ShutdownSignal::install().unwrap();
         let (send, received) = mpsc::channel();
@@ -608,19 +611,28 @@ mod tests {
             let shutdown = &shutdown;
             scope.spawn(move || {
                 let mut pending = Some(message);
-                let mut fail_once = true;
-                let claimed = claims.next(shutdown, Duration::from_millis(10), |_| {
-                    if std::mem::take(&mut fail_once) {
+                let mut failure = None::<Instant>;
+                let mut elapsed = None;
+                let claimed = claims.next(shutdown, retry, |_| {
+                    let Some(failed_at) = failure else {
+                        failure = Some(Instant::now());
                         return Err(LedgerError::InUse);
-                    }
+                    };
+                    elapsed = Some(failed_at.elapsed());
                     Ok(pending.take())
                 });
-                send.send(claimed.map(|(_, message)| message.id)).unwrap();
+                send.send((claimed.map(|(_, message)| message.id), elapsed))
+                    .unwrap();
             });
             let result = received.recv_timeout(Duration::from_secs(2));
             shutdown.raise();
             claims.stop();
-            assert_eq!(result, Ok(Some(expected)));
+            let (claimed, elapsed) = result.expect("listing must recover within 2 s");
+            assert_eq!(claimed, Some(expected));
+            assert!(
+                elapsed.is_some_and(|elapsed| elapsed >= retry),
+                "listing retried before {retry:?}: {elapsed:?}"
+            );
         });
     }
 
@@ -668,16 +680,27 @@ mod tests {
         let (ready, idle) = mpsc::channel();
         let (error, failed) = mpsc::channel();
         let (send, received) = mpsc::channel();
-        let pending = Mutex::new((Vec::<ClaimedMessage>::new(), false));
+        let (early, retried_early) = mpsc::channel();
+        let pending = Mutex::new((Vec::<ClaimedMessage>::new(), false, None));
 
         thread::scope(|scope| {
             for _ in 0..3 {
                 scope.spawn(|| {
                     if let Some((_, message)) = claims.next(&shutdown, CLAIM_RETRY, |_| {
-                        let (queue, fail_once) = &mut *pending.lock().unwrap();
+                        let (queue, fail_once, failure) = &mut *pending.lock().unwrap();
+                        let worker = thread::current().id();
                         if std::mem::take(fail_once) {
                             error.send(()).unwrap();
+                            *failure = Some((worker, Instant::now()));
                             return Err(LedgerError::InUse);
+                        }
+                        if let Some((failed_worker, failed_at)) = *failure
+                            && worker == failed_worker
+                        {
+                            let elapsed = failed_at.elapsed();
+                            if elapsed < CLAIM_RETRY {
+                                early.send(elapsed).unwrap();
+                            }
                         }
                         if queue.is_empty() {
                             ready.send(()).unwrap();
@@ -695,7 +718,7 @@ mod tests {
                 for _ in 0..3 {
                     idle.recv_timeout(wait)?;
                 }
-                *pending.lock().unwrap() = (vec![message("1.1")], true);
+                *pending.lock().unwrap() = (vec![message("1.1")], true, None);
                 claims.accepted(&Ok(true));
                 failed.recv_timeout(wait)?;
                 pending.lock().unwrap().0.push(message("2.1"));
@@ -705,8 +728,15 @@ mod tests {
                     received.recv_timeout(wait)?.conversation.root,
                 ])
             })();
+            // Let the failing worker report an early retry even if both peers claimed first.
+            let early = retried_early.recv_timeout(wait);
             shutdown.raise();
             claims.stop();
+            assert_eq!(
+                early,
+                Err(mpsc::RecvTimeoutError::Timeout),
+                "failed worker listed again before {CLAIM_RETRY:?}"
+            );
             let roots = result.expect("both messages must be claimed before listing retries");
             let mut roots = roots.each_ref().map(hex_domain::MessageTs::as_str);
             roots.sort();
