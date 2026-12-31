@@ -699,7 +699,7 @@ mod tests {
                         if let Some((failed_worker, failed_at)) = *failure
                             && worker == failed_worker
                         {
-                            relist.send(failed_at.elapsed()).unwrap();
+                            relist.send((failed_at.elapsed(), queue.len())).unwrap();
                         }
                         if queue.is_empty() {
                             ready.send(()).unwrap();
@@ -725,17 +725,21 @@ mod tests {
                     received.recv_timeout(wait)?.conversation.root,
                 ])
             })();
-            let elapsed = relisted.recv_timeout(retry + wait);
+            let relist = relisted.recv_timeout(retry + wait);
             shutdown.raise();
             claims.stop();
             let roots = result.expect("both messages must be claimed before listing retries");
             let mut roots = roots.each_ref().map(hex_domain::MessageTs::as_str);
             roots.sort();
             assert_eq!(roots, ["1.1", "2.1"]);
-            let elapsed = elapsed.expect("failed worker must list again");
+            let (elapsed, remaining) = relist.expect("failed worker must list again");
             assert!(
                 elapsed >= retry,
                 "failed worker listed again before {retry:?}: {elapsed:?}"
+            );
+            assert_eq!(
+                remaining, 0,
+                "other workers must claim both messages before the failed worker lists again"
             );
         });
     }
