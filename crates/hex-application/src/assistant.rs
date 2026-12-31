@@ -126,7 +126,7 @@ pub enum ChannelError {
     Status(u16),
     /// The channel refused the call with this error code (a short, fixed identifier).
     Refused(String),
-    /// The channel reported a failure that may have taken effect (a short, fixed error code).
+    /// The channel reported a failure without proving rejection (a short, fixed label).
     Failed(String),
     /// The response is not one the adapter understands.
     InvalidResponse,
@@ -136,7 +136,7 @@ impl ChannelError {
     /// Describes the delivery outcome of this attempt only.
     pub fn posting_status(&self) -> &'static str {
         match self {
-            Self::RateLimited | Self::Status(300..=499) | Self::Refused(_) => "not posted",
+            Self::RateLimited | Self::Status(400..=499 | 501) | Self::Refused(_) => "not posted",
             Self::Timeout
             | Self::Transport
             | Self::Status(_)
@@ -492,12 +492,22 @@ fn reply_diagnostic_distinguishes_rejection_from_an_unconfirmed_post() {
         ),
         (
             ChannelError::Status(302),
-            "not posted: channel answered HTTP 302",
+            "posting unconfirmed: channel answered HTTP 302",
             false,
         ),
         (
-            ChannelError::Status(404),
-            "not posted: channel answered HTTP 404",
+            ChannelError::Status(303),
+            "posting unconfirmed: channel answered HTTP 303",
+            false,
+        ),
+        (
+            ChannelError::Status(400),
+            "not posted: channel answered HTTP 400",
+            false,
+        ),
+        (
+            ChannelError::Status(499),
+            "not posted: channel answered HTTP 499",
             false,
         ),
         (
@@ -506,13 +516,33 @@ fn reply_diagnostic_distinguishes_rejection_from_an_unconfirmed_post() {
             true,
         ),
         (
-            ChannelError::Refused("unknown".into()),
-            "not posted: channel refused the call: unknown",
+            ChannelError::Status(501),
+            "not posted: channel answered HTTP 501",
+            true,
+        ),
+        (
+            ChannelError::Status(502),
+            "posting unconfirmed: channel answered HTTP 502",
+            true,
+        ),
+        (
+            ChannelError::Refused("channel_not_found".into()),
+            "not posted: channel refused the call: channel_not_found",
             false,
         ),
         (
             ChannelError::Failed("internal_error".into()),
             "posting unconfirmed: channel failed the call: internal_error",
+            false,
+        ),
+        (
+            ChannelError::Failed("unknown".into()),
+            "posting unconfirmed: channel failed the call: unknown",
+            false,
+        ),
+        (
+            ChannelError::Failed("service_unavailable".into()),
+            "posting unconfirmed: channel failed the call: service_unavailable",
             false,
         ),
         (

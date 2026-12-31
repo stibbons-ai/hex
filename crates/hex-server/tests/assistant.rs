@@ -194,7 +194,7 @@ fn shutdown_interrupts_the_reconnect_backoff() {
     assert_clean(&log);
     assert!(!log.contains("canary"), "{log}");
     assert_eq!(
-        log.matches("connection failed: apps.connections.open: channel refused the call: unknown")
+        log.matches("connection failed: apps.connections.open: channel failed the call: unknown")
             .count(),
         1,
         "{log}"
@@ -1063,8 +1063,7 @@ fn refused_answers_and_apologies_are_reported_and_release_their_conversations() 
     });
     let home = Home::default();
     let config = home.configure(peer.port, |c| c);
-    let failed =
-        "hex-server: assistant: terminal: reply not posted: channel refused the call: unknown";
+    let failed = "hex-server: assistant: terminal: reply posting unconfirmed: channel failed the call: unknown";
     let succeeded = "hex-server: assistant: reply posted";
     for (root, question, rejected, followup, answer) in [
         (

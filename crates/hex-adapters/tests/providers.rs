@@ -590,9 +590,17 @@ fn status_errors_ignore_oversized_or_incomplete_bodies() {
 #[test]
 fn redirects_are_not_followed() {
     let (elsewhere, location) = untouched();
-    let redirect = || respond_with(302, format!("location: {location}/\r\n"), LEAK.to_owned());
-    assert_eq!(ask_at(redirect()), Err(ModelError::InvalidResponse));
-    assert_eq!(post_at(redirect()), Err(ChannelError::Status(302)));
+    for status in [302, 303] {
+        let redirect = || {
+            respond_with(
+                status,
+                format!("location: {location}/\r\n"),
+                LEAK.to_owned(),
+            )
+        };
+        assert_eq!(ask_at(redirect()), Err(ModelError::InvalidResponse));
+        assert_eq!(post_at(redirect()), Err(ChannelError::Status(status)));
+    }
     assert_eq!(connections(&elsewhere), 0, "a redirect was followed");
 }
 
@@ -659,12 +667,17 @@ fn slack_responses_map_to_typed_errors_without_response_text() {
         (
             200,
             format!(r#"{{"ok":false,"error":"{LEAK}"}}"#),
-            ChannelError::Refused("unknown".into()),
+            ChannelError::Failed("unknown".into()),
         ),
         (
             200,
             r#"{"ok":false,"error":"private_message_canary"}"#.to_owned(),
-            ChannelError::Refused("unknown".into()),
+            ChannelError::Failed("unknown".into()),
+        ),
+        (
+            200,
+            r#"{"ok":false}"#.to_owned(),
+            ChannelError::Failed("unknown".into()),
         ),
         (
             200,
@@ -675,6 +688,11 @@ fn slack_responses_map_to_typed_errors_without_response_text() {
             200,
             r#"{"ok":false,"error":"fatal_error"}"#.to_owned(),
             ChannelError::Failed("fatal_error".into()),
+        ),
+        (
+            200,
+            r#"{"ok":false,"error":"service_unavailable"}"#.to_owned(),
+            ChannelError::Failed("service_unavailable".into()),
         ),
         (429, LEAK.to_owned(), ChannelError::RateLimited),
         (503, LEAK.to_owned(), ChannelError::Status(503)),

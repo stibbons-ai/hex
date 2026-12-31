@@ -310,8 +310,10 @@ fn call(
         .and_then(|code| SLACK_ERRORS.iter().find(|known| **known == code))
         .map_or("unknown", |known| *known);
     Err(match label {
-        // Slack may raise these after some of the operation has already succeeded.
-        "internal_error" | "fatal_error" => ChannelError::Failed(label.into()),
+        // None of these proves that Slack rejected the operation.
+        "internal_error" | "fatal_error" | "service_unavailable" | "unknown" => {
+            ChannelError::Failed(label.into())
+        }
         _ => ChannelError::Refused(label.into()),
     })
 }
