@@ -288,10 +288,12 @@ impl IntakeId {
     /// UUIDv5 of `01 || id` when exactly one Message-ID field exists and its value is
     /// usable. Strip one optional bracket pair and any surrounding SP/TAB and comments.
     /// Comments must balance, may nest, and a backslash quotes the next byte. Bare IDs
-    /// allow no comments. Preserve case. An ID ending in a domain literal takes
-    /// precedence: a nonempty left part of visible ASCII other than `<>()`, the
-    /// first `@`, then `[` and zero or more RFC 5322 dtext bytes (0x21–0x5A or
-    /// 0x5E–0x7E), then `]`. Otherwise require visible ASCII other than `<>()`
+    /// allow no comments. The ID must be valid UTF-8; keep its exact bytes without
+    /// case folding or Unicode normalization. An ID ending in a domain literal
+    /// takes precedence: a nonempty left part of visible ASCII other than `<>()`
+    /// or non-ASCII characters, the first `@`, then `[` and zero or more RFC 5322
+    /// dtext ASCII bytes (0x21–0x5A or 0x5E–0x7E) or non-ASCII characters, then `]`.
+    /// Otherwise require visible ASCII other than `<>()` or non-ASCII characters,
     /// with nonempty parts around the last `@`.
     ///
     /// Headers end at the first empty line. LF (with an optional preceding CR) ends a
@@ -412,7 +414,7 @@ fn skip_id_comments(mut value: &[u8]) -> Option<&[u8]> {
 }
 
 fn plain_id_byte(b: &u8) -> bool {
-    (0x21..=0x7e).contains(b) && !b"<>()".contains(b)
+    matches!(b, 0x21..=0x7e | 0x80..=0xff) && !b"<>()".contains(b)
 }
 
 fn domain_literal_end(id: &[u8]) -> Option<usize> {
@@ -420,9 +422,13 @@ fn domain_literal_end(id: &[u8]) -> Option<usize> {
     let literal = id[at + 1..].strip_prefix(b"[")?;
     let close = literal
         .iter()
-        .position(|b| !matches!(b, 0x21..=0x5a | 0x5e..=0x7e))?;
-    (literal[close] == b']' && at != 0 && id[..at].iter().all(plain_id_byte))
-        .then_some(at + close + 3)
+        .position(|b| !matches!(b, 0x21..=0x5a | 0x5e..=0x7e | 0x80..=0xff))?;
+    let end = at + close + 3;
+    (literal[close] == b']'
+        && at != 0
+        && id[..at].iter().all(plain_id_byte)
+        && std::str::from_utf8(&id[..end]).is_ok())
+    .then_some(end)
 }
 
 fn usable_message_id(value: &[u8]) -> Option<&[u8]> {
@@ -452,7 +458,8 @@ fn usable_message_id(value: &[u8]) -> Option<&[u8]> {
         value
     };
     let at = id.iter().rposition(|&b| b == b'@')?;
-    (at > 0 && at + 1 < id.len() && id.iter().all(plain_id_byte)).then_some(id)
+    (at > 0 && at + 1 < id.len() && id.iter().all(plain_id_byte) && std::str::from_utf8(id).is_ok())
+        .then_some(id)
 }
 
 impl EventId {

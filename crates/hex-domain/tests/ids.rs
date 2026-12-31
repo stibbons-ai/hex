@@ -341,7 +341,13 @@ fn intake_identity_preserves_message_id_domain_literals() {
         assert_eq!(derive(value), literal, "{value}");
     }
     let mut ids = HashSet::from([literal.to_owned(), FALLBACK.to_owned()]);
-    for value in ["<One@[(x)<y>]>", "<abc@[(x)<y>]>", "<AbC@[(z)<y>]>"] {
+    for value in [
+        "<One@[(x)<y>]>",
+        "<abc@[(x)<y>]>",
+        "<AbC@[(z)<y>]>",
+        "<a@[(x)@y]>",
+        "<b@[(x)@y]>",
+    ] {
         assert!(ids.insert(derive(value)), "{value}");
     }
     assert_eq!(
@@ -351,6 +357,50 @@ fn intake_identity_preserves_message_id_domain_literals() {
     for value in ["<a@[b]>", "a@[b]"] {
         assert_eq!(derive(value), "intake_092d06eb-4311-5006-990f-5a3ccb14a8b9");
     }
+}
+
+#[test]
+fn intake_identity_preserves_utf8_message_id_bytes() {
+    let derive = |value: &str| {
+        let header = format!("Message-ID: {value}\n");
+        IntakeId::derive(&[header.as_bytes(), RAW_FALLBACK].concat()).to_string()
+    };
+    // These UUIDv5 vectors were computed with Bun node:crypto, as above.
+    let cafe = "intake_5e4243da-e5d9-57c1-9488-8537f602206d";
+    for (value, expected) in [
+        ("<caf\u{e9}@example.org>", cafe),
+        ("caf\u{e9}@example.org", cafe),
+        ("(before) <caf\u{e9}@example.org> (after)", cafe),
+        (
+            "<th\u{e9}@example.org>",
+            "intake_72b95572-feb1-565e-b477-57820491af97",
+        ),
+        (
+            "<cafe\u{301}@example.org>",
+            "intake_3e444c9e-fb65-5326-aed7-8f68c5a3a790",
+        ),
+        (
+            "<a@ex\u{e4}mple.org>",
+            "intake_ca7b98a4-36aa-5b69-a116-97ef270534ac",
+        ),
+        (
+            "<a@[caf\u{e9}]>",
+            "intake_1d149bec-2d9f-5fe6-a67f-30a3b1d86d80",
+        ),
+    ] {
+        assert_eq!(derive(value), expected, "{value}");
+    }
+    assert_ne!(derive("<CAF\u{c9}@example.org>"), cafe);
+
+    let mut ids = HashSet::from([FALLBACK.to_owned()]);
+    for value in ["<a@[(\u{e9})]>", "<b@[(\u{e9})]>"] {
+        assert!(ids.insert(derive(value)), "{value}");
+    }
+
+    assert_eq!(
+        IntakeId::derive(b"Message-ID: <a@[b>(\xff]>)"),
+        IntakeId::derive(b"Message-ID: <a@[b>")
+    );
 }
 
 #[test]
@@ -397,6 +447,11 @@ fn absent_or_unusable_message_id_uses_the_stable_fallback() {
         b"Message-ID: <a@[b>(])\n",
         b"Message-ID: <a @b>\n",
         b"Message-ID: <a@\xff>\n",
+        b"Message-ID: <\xc3@\xa9>\n",
+        b"Message-ID: <\xff@b>\n",
+        b"Message-ID: <a@[\xff]>\n",
+        b"Message-ID: <a@[(\xff)]>\n",
+        b"Message-ID: a@\xff\n",
         b"Message-ID: <a@\x7f>\n",
         b"Message-ID: <ab>\n",
         b"Message-ID: <@b>\n",

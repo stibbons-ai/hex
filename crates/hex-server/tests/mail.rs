@@ -3193,15 +3193,32 @@ fn a_lost_move_reply_still_names_the_repeat_delivery() {
 
 #[test]
 fn domain_literal_message_ids_distinguish_intakes_and_keep_the_original_bytes() {
-    let first = b"Message-ID: <one@[(x)]>\r\n\r\noriginal".to_vec();
-    let second = b"Message-ID: <two@[(x)]>\r\n\r\noriginal".to_vec();
-    let repeat = b"Message-ID: <one@[(x)]>\r\n\r\nchanged".to_vec();
+    assert_message_id_deliveries("<one@[(x)]>", "<two@[(x)]>");
+}
+
+#[test]
+fn utf8_atom_message_ids_distinguish_intakes_and_keep_the_original_bytes() {
+    assert_message_id_deliveries("<caf\u{e9}@example.org>", "<th\u{e9}@example.org>");
+}
+
+#[test]
+fn utf8_literal_message_ids_distinguish_intakes_and_keep_the_original_bytes() {
+    assert_message_id_deliveries("<one@[\u{e9}]>", "<two@[\u{e9}]>");
+}
+
+fn assert_message_id_deliveries(first_id: &str, second_id: &str) {
+    let raw = |id, body| {
+        format!("Message-ID: {id}\r\nDate: Wed, 30 Dec 2026 12:00:00 +0000\r\nFrom: supplier@example.org\r\nSubject: Invoice\r\n\r\n{body}").into_bytes()
+    };
+    let first = raw(first_id, "original");
+    let second = raw(second_id, "original");
+    let repeat = raw(first_id, "changed");
     let peer = Peer::start(
         "IMAP4rev1 MOVE IDLE",
         vec![
             message(1, vec![], first.clone()),
             message(2, vec![], second.clone()),
-            message(3, vec![], repeat),
+            message(3, vec![], repeat.clone()),
         ],
     );
     let home = Home::new(&peer, "");
@@ -3213,7 +3230,13 @@ fn domain_literal_message_ids_distinguish_intakes_and_keep_the_original_bytes() 
     let (store, source) = home.store(&peer);
     let rows = store.intakes(&source).unwrap();
     let actual: Vec<_> = rows.iter().map(|row| row.raw.as_slice()).collect();
-    assert_eq!(actual, [first.as_slice(), second.as_slice()]);
+    assert_eq!(
+        actual,
+        [first.as_slice(), second.as_slice()],
+        "second email stored: {}; third email stored: {}",
+        actual.contains(&second.as_slice()),
+        actual.contains(&repeat.as_slice())
+    );
     assert!(
         log.contains(&format!(
             "INBOX {VALIDITY}/3 repeat delivery for Intake {}",
