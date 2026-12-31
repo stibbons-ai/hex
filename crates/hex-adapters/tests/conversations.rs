@@ -1434,6 +1434,12 @@ fn corrupt_claim_progress_and_history_are_refused_without_writes() {
         ("INSERT INTO turns SELECT id, 0, 'tools', NULL, NULL, NULL FROM messages;
           INSERT INTO calls SELECT id, 0, 0, 'p', 'tool', CAST(X'80' AS TEXT), NULL, NULL FROM messages",
             "both", "tool arguments"),
+        ("INSERT INTO turns SELECT id, 0, 'tools', NULL, 'opaque format', 'opaque data' FROM messages;
+          INSERT INTO calls SELECT id, 0, 0, 'p', 'tool', '[]', NULL, NULL FROM messages",
+            "load", "tool arguments"),
+        ("INSERT INTO turns SELECT id, 0, 'tools', NULL, 'opaque format', 'opaque data' FROM messages;
+          INSERT INTO calls SELECT id, 0, 0, 'p', 'tool', '{broken', NULL, NULL FROM messages",
+            "load", "tool arguments"),
         ("INSERT INTO turns SELECT id, 0, 'tools', NULL, NULL, NULL FROM messages;
           INSERT INTO calls SELECT id, 0, 1, 'p', 'tool', '{}', NULL, NULL FROM messages",
             "load", "call position"),
@@ -1521,6 +1527,10 @@ fn corrupt_claim_progress_and_history_are_refused_without_writes() {
             }
             if matches!(operation, "history" | "both") {
                 refused(store.history(first.id()).map(drop));
+            }
+            if operation == "load" && label == "tool arguments" {
+                // Stored arguments are unused when replaying the opaque continuation.
+                store.history(first.id()).unwrap();
             }
             if operation == "outcome" {
                 refused(store.record_outcome(first.id(), 0, 0, &ToolOutcome::Succeeded("effect".into())));
@@ -1623,6 +1633,7 @@ fn checkpoint_replays_preserve_recorded_content_across_reopen() {
         continuation: Some(continuation),
     };
     let final_turn = answer_turn("answer", opaque.clone());
+    let first_history;
     {
         let store = SqliteConversationStore::open(dir.path()).unwrap();
         store.accept(&first).unwrap();
@@ -1697,6 +1708,7 @@ fn checkpoint_replays_preserve_recorded_content_across_reopen() {
         ));
         assert_eq!(store.load(id).unwrap(), progress);
         assert!(store.history(id).unwrap() == history);
+        first_history = history;
         store.close(id).unwrap();
     }
     let store = SqliteConversationStore::open(dir.path()).unwrap();
@@ -1710,8 +1722,45 @@ fn checkpoint_replays_preserve_recorded_content_across_reopen() {
         claim(&store, &next.conversation, &[]).unwrap().id,
         next.id()
     );
+    let next_call = ToolCall {
+        name: "next tool".into(),
+        provider_id: ProviderCallId::parse("next").unwrap(),
+        arguments: r#"{"next":true}"#.into(),
+    };
     store
-        .record_turn(next.id(), 0, &answer("next answer"))
+        .record_turn(
+            next.id(),
+            0,
+            &Turn::Tools {
+                text: None,
+                calls: ToolCalls::new(vec![next_call.clone()]).unwrap(),
+                continuation: None,
+            },
+        )
+        .unwrap();
+    let next_outcome = ToolOutcome::Failed("next result".into());
+    store
+        .record_outcome(next.id(), 0, 0, &next_outcome)
+        .unwrap();
+    let history = store.history(next.id()).unwrap();
+    assert_eq!(history[..first_history.len()], first_history);
+    assert_eq!(
+        history[first_history.len()..],
+        [
+            ChatMessage::Question(next.text.clone()),
+            ChatMessage::Turn(Turn::Tools {
+                text: None,
+                calls: ToolCalls::new(vec![RecordedCall {
+                    call: next_call,
+                    outcome: Some(next_outcome),
+                }])
+                .unwrap(),
+                continuation: None,
+            }),
+        ]
+    );
+    store
+        .record_turn(next.id(), 1, &answer("next answer"))
         .unwrap();
     store.close(next.id()).unwrap();
     assert!(claim(&store, &next.conversation, &[]).is_none());

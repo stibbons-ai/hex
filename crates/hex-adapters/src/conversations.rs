@@ -15,7 +15,7 @@ use hex_domain::{
     ChatAdapter, ChatId, Conversation, ConversationId, MessageId, MessageText, MessageTs,
 };
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OptionalExtension, Row};
+use rusqlite::{Connection, OptionalExtension, Row, Statement};
 
 use crate::control::euid;
 use crate::ledger::{id, open_exclusive_checked, storage, text};
@@ -466,6 +466,113 @@ fn a_failed_commit_without_rollback_cannot_accept_a_phantom_question() {
 }
 
 #[cfg(test)]
+fn deny_update(store: &SqliteConversationStore, table: Option<&'static std::ffi::CStr>) {
+    use rusqlite::ffi;
+    use std::ffi::{CStr, c_char, c_int, c_void};
+
+    unsafe extern "C" fn authorize(
+        context: *mut c_void,
+        action: c_int,
+        table: *const c_char,
+        _: *const c_char,
+        _: *const c_char,
+        _: *const c_char,
+    ) -> c_int {
+        if action != ffi::SQLITE_UPDATE {
+            return ffi::SQLITE_OK;
+        }
+        // SAFETY: SQLite passes a NUL-terminated table name for SQLITE_UPDATE;
+        // the context points to a static C string.
+        if unsafe { CStr::from_ptr(table) == CStr::from_ptr(context.cast()) } {
+            ffi::SQLITE_DENY
+        } else {
+            ffi::SQLITE_OK
+        }
+    }
+
+    let connection = store.connection.lock().unwrap();
+    // SAFETY: The guard holds the live connection, and the callback only reads
+    // the static table name. No callback is installed for a null context.
+    let result = unsafe {
+        ffi::sqlite3_set_authorizer(
+            connection.handle(),
+            table.map(|_| authorize as _),
+            table.map_or(std::ptr::null_mut(), |name| name.as_ptr().cast_mut().cast()),
+        )
+    };
+    assert_eq!(result, ffi::SQLITE_OK);
+}
+
+#[cfg(test)]
+fn assert_second_update_rolls_back(
+    table: &'static std::ffi::CStr,
+    during: &'static str,
+    write: impl Fn(&SqliteConversationStore, MessageId) -> Result<(), LedgerError>,
+) {
+    let (dir, store, request) = acceptance_fixture();
+    let id = request.id();
+    let calls = ["first", "second"].map(|provider_id| ToolCall {
+        provider_id: ProviderCallId::parse(provider_id).unwrap(),
+        name: "test".into(),
+        arguments: "{}".into(),
+    });
+    store.accept(&request).unwrap();
+    store
+        .record_turn(
+            id,
+            0,
+            &Turn::Tools {
+                text: None,
+                calls: ToolCalls::new(calls.into()).unwrap(),
+                continuation: None,
+            },
+        )
+        .unwrap();
+    store
+        .record_outcome(id, 0, 0, &ToolOutcome::Succeeded("first result".into()))
+        .unwrap();
+    for attempt in 0..3 {
+        store.count_attempt(id, attempt).unwrap();
+    }
+    let progress = store.load(id).unwrap();
+    let history = store.history(id).unwrap();
+    let unchanged = |store: &SqliteConversationStore| {
+        assert_eq!(store.load(id).unwrap(), progress, "progress changed");
+        assert_eq!(store.history(id).unwrap(), history, "history changed");
+    };
+
+    deny_update(&store, Some(table));
+    let result = write(&store, id);
+    deny_update(&store, None);
+    assert!(
+        matches!(result, Err(LedgerError::Storage { during: operation, .. }) if operation == during),
+        "{result:?}"
+    );
+    unchanged(&store);
+    drop(store);
+
+    let store = SqliteConversationStore::open(dir.path()).unwrap();
+    unchanged(&store);
+    write(&store, id).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn outcome_is_rolled_back_when_resetting_attempts_fails() {
+    assert_second_update_rolls_back(c"messages", "record a tool outcome", |store, id| {
+        store.record_outcome(id, 0, 1, &ToolOutcome::Succeeded("second result".into()))
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn failure_is_rolled_back_when_completing_calls_fails() {
+    assert_second_update_rolls_back(c"calls", "record a chat failure", |store, id| {
+        store.record_failure(id).map(drop)
+    });
+}
+
+#[cfg(test)]
 #[test]
 fn standalone_writes_cannot_succeed_inside_a_leftover_transaction() {
     let (dir, store, request) = acceptance_fixture();
@@ -573,10 +680,15 @@ impl ConversationStore for SqliteConversationStore {
                     if !contiguous {
                         return Err(LedgerError::Corrupt("call position"));
                     }
+                    let position = row.get(0).map_err(storage(during))?;
+                    let call = tool_call(row, during)?;
+                    if crate::anthropic::object(&call.arguments).is_none() {
+                        return Err(LedgerError::Corrupt("tool arguments"));
+                    }
                     Some(PendingCall {
                         turn,
-                        position: row.get(0).map_err(storage(during))?,
-                        call: tool_call(row, during)?,
+                        position,
+                        call,
                     })
                 } else {
                     None
@@ -617,6 +729,7 @@ impl ConversationStore for SqliteConversationStore {
             .query([through.to_bytes()])
             .map_err(storage(during))?;
         let mut messages = Vec::new();
+        let mut reader = HistoryReader::new(&connection);
         while let Some(row) = rows.next().map_err(storage(during))? {
             let message = id(column(row, 0, during)?, MessageId::from_bytes, "message id")?;
             messages.push(ChatMessage::Question(message_text(
@@ -624,7 +737,8 @@ impl ConversationStore for SqliteConversationStore {
                 "question text",
             )?));
             messages.extend(
-                turns(&connection, message.to_bytes())?
+                reader
+                    .turns(message.to_bytes())?
                     .into_iter()
                     .map(ChatMessage::Turn),
             );
@@ -685,7 +799,7 @@ impl ConversationStore for SqliteConversationStore {
             )
             .map_err(storage(during))?;
         if inserted == 0 {
-            let recorded = turns(&tx, message)?;
+            let recorded = HistoryReader::new(&tx).turns(message)?;
             let identical = match recorded.get(position as usize) {
                 Some(Turn::Answer {
                     text,
@@ -842,59 +956,84 @@ fn message_text(value: ValueRef<'_>, what: &'static str) -> Result<MessageText, 
     MessageText::parse(text(value, what)?).map_err(|_| LedgerError::Corrupt(what))
 }
 
-fn turns(connection: &Connection, message: [u8; 16]) -> Result<Vec<RecordedTurn>, LedgerError> {
-    let during = "read model turns";
-    let mut statement = connection.prepare(
-        "SELECT position, kind, text, format, continuation FROM turns WHERE message = ?1 ORDER BY position",
-    ).map_err(storage(during))?;
-    let mut rows = statement.query([message]).map_err(storage(during))?;
-    let mut turns = Vec::new();
-    while let Some(row) = rows.next().map_err(storage(during))? {
-        let value = |i| column(row, i, during);
-        let position: u32 = row.get(0).map_err(storage(during))?;
-        if position as usize != turns.len() {
-            return Err(LedgerError::Corrupt("turn position"));
-        }
-        let continuation = match (value(3)?, value(4)?) {
-            (ValueRef::Null, ValueRef::Null) => None,
-            (format, data) => Some(Continuation {
-                format: text(format, "continuation format")?.into(),
-                data: text(data, "continuation data")?.into(),
-            }),
-        };
-        let body = value(2)?;
-        turns.push(match text(value(1)?, "turn kind")? {
-            "answer" => Turn::Answer {
-                text: message_text(body, "answer text")?,
-                continuation,
-            },
-            "tools" => Turn::Tools {
-                text: if body == ValueRef::Null {
-                    None
-                } else {
-                    Some(message_text(body, "turn text")?)
-                },
-                calls: calls(connection, message, position)?,
-                continuation,
-            },
-            _ => return Err(LedgerError::Corrupt("turn kind")),
-        });
-    }
-    Ok(turns)
+struct HistoryReader<'a> {
+    connection: &'a Connection,
+    turns: Option<Statement<'a>>,
+    calls: Option<Statement<'a>>,
 }
 
-fn calls(
-    connection: &Connection,
+impl<'a> HistoryReader<'a> {
+    fn new(connection: &'a Connection) -> Self {
+        Self {
+            connection,
+            turns: None,
+            calls: None,
+        }
+    }
+
+    fn turns(&mut self, message: [u8; 16]) -> Result<Vec<RecordedTurn>, LedgerError> {
+        let during = "read model turns";
+        let statement = match &mut self.turns {
+            Some(statement) => statement,
+            slot => slot.insert(self.connection.prepare(
+                "SELECT position, kind, text, format, continuation FROM turns WHERE message = ?1 ORDER BY position",
+            ).map_err(storage(during))?),
+        };
+        let mut rows = statement.query([message]).map_err(storage(during))?;
+        let mut turns = Vec::new();
+        while let Some(row) = rows.next().map_err(storage(during))? {
+            let value = |i| column(row, i, during);
+            let position: u32 = row.get(0).map_err(storage(during))?;
+            if position as usize != turns.len() {
+                return Err(LedgerError::Corrupt("turn position"));
+            }
+            let continuation = match (value(3)?, value(4)?) {
+                (ValueRef::Null, ValueRef::Null) => None,
+                (format, data) => Some(Continuation {
+                    format: text(format, "continuation format")?.into(),
+                    data: text(data, "continuation data")?.into(),
+                }),
+            };
+            let body = value(2)?;
+            turns.push(match text(value(1)?, "turn kind")? {
+                "answer" => Turn::Answer {
+                    text: message_text(body, "answer text")?,
+                    continuation,
+                },
+                "tools" => Turn::Tools {
+                    text: if body == ValueRef::Null {
+                        None
+                    } else {
+                        Some(message_text(body, "turn text")?)
+                    },
+                    calls: calls(self.connection, &mut self.calls, message, position)?,
+                    continuation,
+                },
+                _ => return Err(LedgerError::Corrupt("turn kind")),
+            });
+        }
+        Ok(turns)
+    }
+}
+
+fn calls<'a>(
+    connection: &'a Connection,
+    statement: &mut Option<Statement<'a>>,
     message: [u8; 16],
     turn: u32,
 ) -> Result<ToolCalls<RecordedCall>, LedgerError> {
     let during = "read tool calls";
-    let mut statement = connection
-        .prepare(
-            "SELECT position, provider_id, name, arguments, outcome_kind, outcome
+    let statement = match statement {
+        Some(statement) => statement,
+        slot => slot.insert(
+            connection
+                .prepare(
+                    "SELECT position, provider_id, name, arguments, outcome_kind, outcome
          FROM calls WHERE message = ?1 AND turn = ?2 ORDER BY position",
-        )
-        .map_err(storage(during))?;
+                )
+                .map_err(storage(during))?,
+        ),
+    };
     let mut rows = statement.query((message, turn)).map_err(storage(during))?;
     let mut calls = Vec::new();
     while let Some(row) = rows.next().map_err(storage(during))? {

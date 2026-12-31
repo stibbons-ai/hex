@@ -145,7 +145,7 @@ enum RequestBlock<'a> {
     },
 }
 
-fn object(json: &str) -> Option<&RawValue> {
+pub(crate) fn object(json: &str) -> Option<&RawValue> {
     if !json.trim_start().starts_with('{') {
         return None;
     }
