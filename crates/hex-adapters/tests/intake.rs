@@ -1006,6 +1006,123 @@ fn an_unrecorded_forwarding_outcome_survives_reopening_beside_a_corrupt_row() {
 }
 
 #[test]
+fn forwarding_reads_only_its_own_handoff() {
+    use hex_application::forwarding::{ForwardingStore, PendingForwarding};
+    use hex_domain::ForwardingTarget::SevDesk;
+
+    let dir = private_dir();
+    let source = MailSource::new("hex", "imap.example.com", 993);
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    let mail = accepted(delivery(1, 1), b"raw");
+    store.accept(&source, &mail, b"raw").unwrap();
+    let at = OccurredAt::from_unix_millis(10);
+    let [forwarded, filed] = [1, 2].map(|part| {
+        let document = DocumentId::derive(mail.intake, PartPosition::new(part));
+        store
+            .hand_off(&DocumentReceived {
+                id: EventId::generate(),
+                document,
+                intake: mail.intake,
+                at,
+            })
+            .unwrap();
+        document
+    });
+    drop(store);
+    let db = rusqlite::Connection::open(dir.path().join(FILE)).unwrap();
+    for (document, consumer) in [(forwarded, "filing"), (filed, "forwarding")] {
+        let deleted = db
+            .execute(
+                "DELETE FROM document_handoffs WHERE document = ?1 AND consumer = ?2",
+                (document.to_bytes(), consumer),
+            )
+            .unwrap();
+        assert_eq!(deleted, 1);
+    }
+    drop(db);
+
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    let first = |document| PendingForwarding {
+        document,
+        attempt: None,
+        due: at,
+    };
+    let rows = store.pending_forwarding(SevDesk).unwrap();
+    let [Ok(row)] = rows.as_slice() else {
+        panic!("expected only the forwarding handoff: {rows:?}");
+    };
+    assert_eq!(*row, first(forwarded));
+    let claim =
+        |document| store.begin_forwarding(SevDesk, first(document), RunId::generate(), at, at);
+    claim(forwarded).unwrap();
+    assert!(matches!(claim(filed), Err(LedgerError::NotPending)));
+    assert_eq!(store.forwarding_state(SevDesk, filed).unwrap(), None);
+}
+
+#[test]
+fn early_stale_and_finished_forwarding_claims_change_nothing() {
+    use hex_adapters::intake::ForwardingState;
+    use hex_application::forwarding::{ForwardingAttempt, ForwardingStore, PendingForwarding};
+    use hex_domain::{ForwardingFailure, ForwardingTarget::SevDesk};
+
+    let dir = private_dir();
+    let source = MailSource::new("hex", "imap.example.com", 993);
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    let mail = accepted(delivery(1, 1), b"raw");
+    store.accept(&source, &mail, b"raw").unwrap();
+    let at = OccurredAt::from_unix_millis;
+    for (part, failure) in [(1, None), (2, Some(ForwardingFailure::Rejected))] {
+        let document = DocumentId::derive(mail.intake, PartPosition::new(part));
+        store
+            .hand_off(&DocumentReceived {
+                id: EventId::generate(),
+                document,
+                intake: mail.intake,
+                at: at(10),
+            })
+            .unwrap();
+        let state = || store.forwarding_state(SevDesk, document).unwrap();
+        let claim = |attempt, run, now| {
+            let pending = PendingForwarding {
+                document,
+                attempt,
+                due: at(10),
+            };
+            store.begin_forwarding(SevDesk, pending, run, at(now), at(100))
+        };
+        let refused = |result| {
+            assert!(matches!(result, Err(LedgerError::NotPending)), "{result:?}");
+        };
+        refused(claim(None, RunId::generate(), 9));
+        assert_eq!(state(), None);
+
+        let run = RunId::generate();
+        claim(None, run, 10).unwrap();
+        let current = ForwardingAttempt { run, count: 1 };
+        let pending = Some((current, at(100), ForwardingState::Pending));
+        for stale in [
+            ForwardingAttempt {
+                run: RunId::generate(),
+                count: 1,
+            },
+            ForwardingAttempt { run, count: 2 },
+        ] {
+            refused(claim(Some(stale), RunId::generate(), 100));
+            assert_eq!(state(), pending);
+        }
+
+        store
+            .finish_forwarding(SevDesk, document, run, failure)
+            .unwrap();
+        let finished = failure.map_or(ForwardingState::Succeeded, ForwardingState::Failed);
+        refused(claim(Some(current), RunId::generate(), 100));
+        refused(claim(None, RunId::generate(), 100));
+        refused(store.defer_forwarding(SevDesk, document, run, at(200)));
+        assert_eq!(state(), Some((current, at(100), finished)));
+    }
+}
+
+#[test]
 fn forwarding_is_per_target_guarded_bounded_and_durable() {
     use hex_adapters::intake::ForwardingState;
     use hex_application::forwarding::ForwardingStore;

@@ -737,6 +737,55 @@ mod tests {
     }
 
     #[test]
+    fn the_store_is_published_only_after_the_startup_cleanup() {
+        struct BeforeCleanup<'a>(&'a Documents<'a>);
+
+        impl Clock for BeforeCleanup<'_> {
+            fn now(&self) -> OccurredAt {
+                assert!(
+                    self.0.store.get().is_none(),
+                    "Forwarding could read Documents before the cleanup"
+                );
+                OccurredAt::from_unix_millis(86_400_042)
+            }
+        }
+
+        let dir = state();
+        let at = OccurredAt::from_unix_millis(42);
+        let id = seed_pdf(dir.path(), at);
+        let documents = Documents {
+            state: dir.path(),
+            store: OnceLock::new(),
+        };
+        let clock = BeforeCleanup(&documents);
+        let stop = Stop::new();
+        let work = Work {
+            last: || {
+                let store = documents.store.get().expect("published after the cleanup");
+                assert!(
+                    matches!(store.get(id), Err(DocumentReadError::Expired(e)) if e.stored_at == at)
+                );
+                stop.trigger();
+                Ok(0)
+            },
+            scan: |_| unreachable!(),
+            load: |_| unreachable!(),
+            finish: |_, _| unreachable!(),
+        };
+        let (_wake, woken) = sync_channel(1);
+        super::run(
+            (&documents, &[]),
+            &work,
+            woken,
+            &stop,
+            BOUND,
+            &clock,
+            Duration::from_secs(86_400),
+        );
+        assert!(stop.is_stopped());
+    }
+
+    #[test]
     fn cleanup_runs_on_a_utc_midnight_crossing_of_one_millisecond() {
         let dir = state();
         let stop = Stop::new();

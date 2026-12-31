@@ -7,7 +7,7 @@ use hex_adapters::intake::ForwardingState;
 use hex_adapters::mail_transport::Stop;
 use hex_adapters::smtp::Smtp;
 use hex_application::ReadEmail;
-use hex_application::forwarding::{SendCause, SendDisposition, SendDocument};
+use hex_application::forwarding::{ForwardingStore, SendCause, SendDisposition, SendDocument};
 use hex_domain::{ForwardingFailure, ForwardingTarget};
 
 use super::smtp_peer::{Action, PAPER_LOGIN, SEV_LOGIN, SmtpPeer, Stage, Submission};
@@ -20,10 +20,11 @@ const SERVER_TEXT: &str = "SENTINEL-smtp-reply";
 const NAME: &str = "SENTINEL-café.pdf";
 const PDF: &[u8] = b"%PDF-1.7 SENTINEL-document-content\x00\xff";
 /// What no log may show: names, bytes, server text and credentials, also as sent.
-const PRIVATE: [&str; 8] = [
+const PRIVATE: [&str; 9] = [
     "SENTINEL-caf",
     "%53%45%4E%54%49%4E%45%4C", // "SENTINEL" in an encoded file name
     "SENTINEL-document-content",
+    "JVBERi0xLjcgU0VOVElORUwtZG9jdW1lbnQtY29udGVudAD/", // base64 of `PDF`
     SERVER_TEXT,
     SEV_LOGIN.1,
     PAPER_LOGIN.1,
@@ -463,6 +464,111 @@ fn forwarding_absent_or_disabled_never_connects_and_enabling_drains_the_backlog(
     assert_eq!((sev.count(), paper.count()), (2, 0));
 }
 
+#[test]
+fn a_disabled_target_with_valid_credentials_stays_off_beside_an_enabled_one() {
+    let imap = Peer::start(
+        "IMAP4rev1 MOVE IDLE",
+        vec![message(1, vec![], pdf("one-target"))],
+    );
+    let sev = SmtpPeer::start(|_, _| Action::Normal);
+    let paper = SmtpPeer::start_as("server.pem", PAPER_LOGIN, |_, _| Action::Normal);
+    let home = Home::new(&imap, "");
+    let off = target(&home, "paperless-ngx", paper.port, PAPER, true, 10)
+        .replace("enabled = true", "enabled = false");
+    setup(
+        &home,
+        &imap,
+        &(target(&home, "sevdesk", sev.port, SEV, true, 10) + &off),
+    );
+    let log_path = home.path("forwarding.log");
+    let running = home.spawn_logged(&log_path);
+    let sent = sev.next();
+    wait_for_log(&log_path, |log| log.contains("SMTP handoff confirmed"));
+    running.stop();
+    let log = fs::read_to_string(&log_path).unwrap();
+    assert!(log.contains("Forwarding paperless-ngx off"), "{log}");
+    assert_eq!((sev.count(), paper.count()), (1, 0));
+    let id: DocumentId = header(&sent, "Subject: hex: Document ").parse().unwrap();
+    let (store, _) = home.store(&imap);
+    let waiting = |target| {
+        let rows = store.pending_forwarding(target).unwrap();
+        rows.into_iter()
+            .map(|row| row.unwrap().document)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(waiting(ForwardingTarget::SevDesk), []);
+    assert_eq!(waiting(ForwardingTarget::Paperless), [id]);
+}
+
+#[test]
+fn enabling_a_target_fails_the_expired_backlog_and_sends_the_rest() {
+    const DAY: u64 = 86_400_000;
+    let imap = Peer::start("IMAP4rev1 MOVE IDLE", vec![]);
+    let sev = SmtpPeer::start(|_, _| Action::Normal);
+    let home = Home::new(&imap, "");
+    setup(
+        &home,
+        &imap,
+        &target(&home, "sevdesk", sev.port, SEV, true, 10),
+    );
+    let config = home.path("hex.toml");
+    let settings = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("document_retention_days = 3\n{settings}")).unwrap();
+    // What earlier runs without the target left behind.
+    let (intakes, source) = home.store(&imap);
+    let documents = SqliteDocumentStore::open(&home.path("state")).unwrap();
+    let now = SystemClock.now().unix_millis();
+    let [old, young] = [(1, "old", 4), (2, "young", 2)].map(|(uid, name, days)| {
+        let at = OccurredAt::from_unix_millis(now - days * DAY);
+        let (intake, run) = seed_intake(&intakes, &source, uid, at, &pdf(name));
+        let document = DocumentId::derive(intake, PartPosition::new(0));
+        let stored = Document {
+            kind: DocumentType::Pdf,
+            name: None,
+            bytes: PDF.into(),
+        };
+        documents.put(document, &stored, at).unwrap();
+        intakes
+            .hand_off(&DocumentReceived {
+                id: EventId::generate(),
+                document,
+                intake,
+                at,
+            })
+            .unwrap();
+        intakes.record_extracted(intake, run).unwrap();
+        document
+    });
+    drop((documents, intakes));
+
+    let log_path = home.path("forwarding.log");
+    let running = home.spawn_logged(&log_path);
+    let sent = sev.next();
+    assert_eq!(
+        header(&sent, "Subject: hex: Document "),
+        young.to_string(),
+        "an expired Document was sent"
+    );
+    wait_for_log(&log_path, |log| log.contains("SMTP handoff confirmed"));
+    running.stop();
+    let (store, _) = home.store(&imap);
+    let state = |id| {
+        store
+            .forwarding_state(ForwardingTarget::SevDesk, id)
+            .unwrap()
+            .unwrap()
+            .2
+    };
+    assert_eq!(
+        (state(old), state(young)),
+        (
+            ForwardingState::Failed(ForwardingFailure::Expired),
+            ForwardingState::Succeeded
+        )
+    );
+    assert_eq!(sev.count(), 1);
+}
+
 fn direct(
     port: u16,
     timeout: u16,
@@ -483,12 +589,17 @@ fn direct(
     )
 }
 
+/// `ca` empty: no `ca_file`, so the system's roots.
 fn direct_settings(port: u16, timeout: u16, ca: &str) -> (Home, config::Settings) {
     let home = Home::isolated();
-    let target = target(&home, "sevdesk", port, SEV, true, timeout).replace(
-        fixture("ca.pem").to_str().unwrap(),
-        fixture(ca).to_str().unwrap(),
-    );
+    let target = target(&home, "sevdesk", port, SEV, true, timeout);
+    let ca_file = |name| format!("ca_file = '{}'\n", fixture(name).display());
+    let chosen = if ca.is_empty() {
+        String::new()
+    } else {
+        ca_file(ca)
+    };
+    let target = target.replace(&ca_file("ca.pem"), &chosen);
     let settings = config::parse(&format!(
         "socket = '/tmp/hex.sock'
 state = '/tmp/hex'
@@ -553,22 +664,59 @@ fn smtp_small_message_literal_and_filenames_round_trip_without_injection() {
 #[test]
 fn smtp_auth_challenges_when_the_initial_response_would_exceed_the_line_limit() {
     let password = std::str::from_utf8(&[b'x'; 1024]).unwrap();
-    let peer = SmtpPeer::start_as("server.pem", (SEV_LOGIN.0, password), |_, _| Action::Normal);
-    let (home, settings) = direct_settings(peer.port, 1, "ca.pem");
-    fs::write(home.path("sevdesk-password"), password).unwrap();
-    Smtp::new(&settings.forwarding[0], &Stop::new())
-        .unwrap()
-        .send(
-            document_id(),
-            &Document {
-                kind: DocumentType::Pdf,
-                name: None,
-                bytes: PDF.into(),
-            },
-            OccurredAt::from_unix_millis(0),
-        )
-        .unwrap();
-    assert_envelope(&peer.next(), SEV, "sevdesk");
+    for (reply, expected) in [
+        (None, None),
+        (Some("535 refused\r\n"), Some(SendDisposition::Unauthorized)),
+        (Some("454 later\r\n"), Some(SendDisposition::Transient)),
+    ] {
+        let peer =
+            SmtpPeer::start_as(
+                "server.pem",
+                (SEV_LOGIN.0, password),
+                move |_, at| match reply {
+                    Some(text) if at == Stage::Password => Action::Reply(text),
+                    _ => Action::Normal,
+                },
+            );
+        let (home, settings) = direct_settings(peer.port, 1, "ca.pem");
+        fs::write(home.path("sevdesk-password"), password).unwrap();
+        let result = Smtp::new(&settings.forwarding[0], &Stop::new())
+            .unwrap()
+            .send(
+                document_id(),
+                &Document {
+                    kind: DocumentType::Pdf,
+                    name: None,
+                    bytes: PDF.into(),
+                },
+                OccurredAt::from_unix_millis(0),
+            );
+        peer.reached(Stage::Password);
+        assert_eq!(result.err().map(|error| error.disposition), expected);
+        if expected.is_none() {
+            assert_envelope(&peer.next(), SEV, "sevdesk");
+        }
+    }
+}
+
+#[test]
+fn smtp_refused_connection_is_transient() {
+    let port = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let error = direct(port, 1, "ca.pem", None, PDF, &Stop::new()).unwrap_err();
+    assert_eq!(error.disposition, SendDisposition::Transient);
+    assert!(
+        matches!(
+            error.cause,
+            SendCause::Connection(hex_application::MailError::Connection {
+                during: "connect",
+                cause: hex_application::ConnectionCause::Io(io::ErrorKind::ConnectionRefused),
+            })
+        ),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -843,7 +991,11 @@ fn smtp_times_out_a_trickled_tls_handshake() {
 
 #[test]
 fn smtp_never_sends_credentials_to_untrusted_or_wrong_name_peers() {
-    for (leaf, ca) in [("server.pem", "other-ca.pem"), ("other-name.pem", "ca.pem")] {
+    for (leaf, ca) in [
+        ("server.pem", "other-ca.pem"),
+        ("other-name.pem", "ca.pem"),
+        ("server.pem", ""), // the system's roots
+    ] {
         let peer = SmtpPeer::start_as(leaf, SEV_LOGIN, |_, _| Action::Normal);
         let error = direct(peer.port, 1, ca, None, PDF, &Stop::new()).unwrap_err();
         assert!(matches!(

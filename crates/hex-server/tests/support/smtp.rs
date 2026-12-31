@@ -23,6 +23,8 @@ pub(super) enum Stage {
     Greeting,
     Ehlo,
     Auth,
+    /// The credentials arrived after the AUTH challenge.
+    Password,
     Mail,
     Rcpt,
     Data,
@@ -200,7 +202,9 @@ fn dialog(
             return Ok(());
         }
         assert_login(&command(wire)?, login);
-        write_reply(wire, "235 accepted\r\n")?;
+        if !answer(wire, Stage::Password, "235 accepted\r\n")? {
+            return Ok(());
+        }
     } else {
         assert_login(&auth["AUTH PLAIN ".len()..], login);
         if !answer(wire, Stage::Auth, "235 accepted\r\n")? {

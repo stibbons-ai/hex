@@ -165,12 +165,16 @@ mod tests {
     }
 
     /// Lists `pending`, or fails the scan without any; refuses to record every outcome.
-    struct Fake {
+    struct Fake<'a> {
         calls: Sender<Call>,
-        pending: Vec<PendingForwarding>,
+        pending: Vec<Result<PendingForwarding, &'static str>>,
+        /// Refuses the credentials instead.
+        accept: bool,
+        /// Triggered while sending.
+        stop: Option<&'a Stop>,
     }
 
-    impl ForwardingStore for Fake {
+    impl ForwardingStore for Fake<'_> {
         fn pending_forwarding(
             &self,
             _: ForwardingTarget,
@@ -179,7 +183,11 @@ mod tests {
             if self.pending.is_empty() {
                 return Err(LedgerError::InUse);
             }
-            Ok(self.pending.iter().copied().map(Ok).collect())
+            Ok(self
+                .pending
+                .iter()
+                .map(|row| row.map_err(LedgerError::Corrupt))
+                .collect())
         }
         fn begin_forwarding(
             &self,
@@ -212,9 +220,15 @@ mod tests {
         }
     }
 
-    impl SendDocument for Fake {
+    impl SendDocument for Fake<'_> {
         fn send(&self, _: DocumentId, _: &Document<'_>, _: OccurredAt) -> Result<(), SendError> {
             self.calls.send(Call::Send).unwrap();
+            if let Some(stop) = self.stop {
+                stop.trigger();
+            }
+            if self.accept {
+                return Ok(());
+            }
             Err(SendError {
                 disposition: SendDisposition::Unauthorized,
                 cause: SendCause::Reply {
@@ -263,6 +277,8 @@ mod tests {
         let fake = Fake {
             calls,
             pending: vec![],
+            accept: false,
+            stop: None,
         };
         let (wake, woken) = sync_channel(1);
         wake.send(()).unwrap();
@@ -281,30 +297,94 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_document_is_tried_when_due_without_a_wake() {
+    fn the_earliest_waiting_document_is_tried_when_due_without_a_wake() {
+        let dir = tempfile::tempdir().unwrap();
+        let documents = stored(&dir);
+        for earliest_first in [true, false] {
+            let (calls, seen) = channel();
+            let due = SystemClock.now().unix_millis() + 400;
+            let mut rows = vec![Ok(pending(1, due)), Ok(pending(2, due + 3_600_000))];
+            if !earliest_first {
+                rows.reverse();
+            }
+            let fake = Fake {
+                calls,
+                pending: rows,
+                accept: false,
+                stop: None,
+            };
+            let (wake, woken) = sync_channel(1);
+            let stop = Stop::new();
+            thread::scope(|scope| {
+                scope.spawn(|| run(&documents, &fake, &fake, TARGET, woken, &stop));
+                let first = seen.recv_timeout(Duration::from_secs(5));
+                let second = seen.recv_timeout(Duration::from_secs(2));
+                let begun = seen.recv_timeout(Duration::from_secs(2));
+                stop.trigger();
+                drop(wake);
+                assert_eq!((first, second), (Ok(Call::Scan), Ok(Call::Scan)));
+                let Ok(Call::Begin(id, at)) = begun else {
+                    panic!("expected one due Document, got {begun:?}");
+                };
+                assert_eq!(id, document(1));
+                assert!(at.unix_millis() >= due);
+            });
+        }
+    }
+
+    #[test]
+    fn a_corrupt_row_does_not_stop_its_sibling_and_an_unrecorded_outcome_waits_despite_a_wake() {
         let dir = tempfile::tempdir().unwrap();
         let documents = stored(&dir);
         let (calls, seen) = channel();
-        let due = SystemClock.now().unix_millis() + 400;
         let fake = Fake {
             calls,
-            pending: vec![pending(1, due)],
+            pending: vec![Err("Forwarding run"), Ok(pending(1, 0))],
+            accept: true,
+            stop: None,
         };
-        let (_wake, woken) = sync_channel(1);
+        let (wake, woken) = sync_channel(1);
+        wake.send(()).unwrap();
         let stop = Stop::new();
         thread::scope(|scope| {
             scope.spawn(|| run(&documents, &fake, &fake, TARGET, woken, &stop));
-            let first = seen.recv_timeout(Duration::from_secs(5));
-            let second = seen.recv_timeout(Duration::from_secs(5));
-            let begun = seen.recv_timeout(Duration::from_secs(5));
+            let pass = [(); 3].map(|()| seen.recv_timeout(Duration::from_secs(2)));
+            let next = seen.recv_timeout(Duration::from_millis(300));
             stop.trigger();
-            assert_eq!((first, second), (Ok(Call::Scan), Ok(Call::Scan)));
-            let Ok(Call::Begin(id, at)) = begun else {
-                panic!("expected one due Document, got {begun:?}");
-            };
-            assert_eq!(id, document(1));
-            assert!(at.unix_millis() >= due);
+            drop(wake);
+            assert!(
+                matches!(
+                    &pass,
+                    [Ok(Call::Scan), Ok(Call::Begin(id, _)), Ok(Call::Send)] if *id == document(1)
+                ),
+                "{pass:?}"
+            );
+            assert!(next.is_err(), "{next:?} despite the unrecorded outcome");
         });
+    }
+
+    #[test]
+    fn stop_during_a_send_starts_no_further_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let documents = stored(&dir);
+        let (calls, seen) = channel();
+        let stop = Stop::new();
+        let fake = Fake {
+            calls,
+            pending: vec![Ok(pending(1, 0)), Ok(pending(2, 0))],
+            accept: true,
+            stop: Some(&stop),
+        };
+        let (_wake, woken) = sync_channel(1);
+        run(&documents, &fake, &fake, TARGET, woken, &stop);
+        let calls = seen.try_iter().collect::<Vec<_>>();
+        assert!(
+            matches!(
+                calls.as_slice(),
+                [Call::Scan, Call::Begin(id, _), Call::Send] if *id == document(1)
+            ),
+            "{calls:?}"
+        );
     }
 
     #[test]
@@ -314,7 +394,9 @@ mod tests {
         let (calls, seen) = channel();
         let fake = Fake {
             calls,
-            pending: vec![pending(1, 0), pending(2, 0)],
+            pending: vec![Ok(pending(1, 0)), Ok(pending(2, 0))],
+            accept: false,
+            stop: None,
         };
         let (_wake, woken) = sync_channel(1);
         let stop = Stop::new();
