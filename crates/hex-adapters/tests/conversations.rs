@@ -1670,7 +1670,17 @@ fn checkpoint_replays_preserve_recorded_content_across_reopen() {
     {
         let store = SqliteConversationStore::open(dir.path()).unwrap();
         store.record_turn(id, 0, &turn).unwrap();
+        assert_eq!(
+            store.load(id).unwrap().attempts,
+            1,
+            "turn replay reset the next step's reservation"
+        );
         store.record_outcome(id, 0, 0, &outcome).unwrap();
+        assert_eq!(
+            store.load(id).unwrap().attempts,
+            1,
+            "outcome replay reset the next step's reservation"
+        );
         store.count_attempt(id, 0).unwrap();
         assert!(matches!(
             store.count_attempt(id, 2),
