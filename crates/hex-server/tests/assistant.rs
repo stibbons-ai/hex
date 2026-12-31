@@ -1448,7 +1448,7 @@ fn held_apology_or_answer_does_not_delay_another_conversation() {
         slack.dm(USER, &format!("QUESTION-{first}"), "1.1", None);
         peer.wait_for("/api/chat.postMessage", 1);
         slack.dm(USER, "QUESTION-independent", "2.1", None);
-        let posts = peer.wait_for("/api/chat.postMessage", 2);
+        let posts = peer.wait_for_within("/api/chat.postMessage", 2, Duration::from_secs(4));
         assert_eq!(posts[1].body["thread_ts"], "2.1");
         release.send(()).unwrap();
         service.stop();
