@@ -1512,7 +1512,10 @@ fn queued_apologies_do_not_delay_acknowledgements_and_drain_on_shutdown() {
     release.send(()).unwrap();
     assert_eq!(service.exit_code(), Some(0));
     let log = home.stderr();
-    assert!(!log.contains("acceptance apology not posted"), "{log}");
+    assert!(
+        !log.contains("acceptance apology") && !log.contains("acceptance apologies"),
+        "{log}"
+    );
     let posts = peer.seen("/api/chat.postMessage");
     let mut roots = posts
         .iter()

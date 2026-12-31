@@ -348,6 +348,20 @@ fn acceptance_fixture() -> (tempfile::TempDir, SqliteConversationStore, ChatRequ
 
 #[cfg(test)]
 #[test]
+fn conversation_commits_are_flushed_through_the_drive_cache() {
+    let (_dir, store, _) = acceptance_fixture();
+    let connection = store.connection().unwrap();
+    let pragma = |name: &str| -> i64 {
+        connection
+            .query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(pragma("fullfsync"), 1, "fullfsync");
+    assert_eq!(pragma("synchronous"), 2, "synchronous = FULL");
+}
+
+#[cfg(test)]
+#[test]
 fn an_uncertain_commit_is_accepted_only_if_its_message_can_be_read() {
     let (_dir, store, request) = acceptance_fixture();
     let failed_commit = || {
