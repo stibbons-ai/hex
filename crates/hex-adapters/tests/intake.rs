@@ -932,6 +932,80 @@ fn an_obsolete_intake_store_is_refused_after_rollback_journal_recovery() {
 }
 
 #[test]
+fn an_unrecorded_forwarding_outcome_survives_reopening_beside_a_corrupt_row() {
+    use hex_application::forwarding::{ForwardingAttempt, ForwardingStore, PendingForwarding};
+    use hex_domain::ForwardingTarget::SevDesk;
+
+    let dir = private_dir();
+    let source = MailSource::new("hex", "imap.example.com", 993);
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    let mail = accepted(delivery(1, 1), b"raw");
+    store.accept(&source, &mail, b"raw").unwrap();
+    let at = OccurredAt::from_unix_millis;
+    let [healthy, corrupt] = [1, 2].map(|part| {
+        let document = DocumentId::derive(mail.intake, PartPosition::new(part));
+        store
+            .hand_off(&DocumentReceived {
+                id: EventId::generate(),
+                document,
+                intake: mail.intake,
+                at: at(10),
+            })
+            .unwrap();
+        document
+    });
+    let begin = |document, attempt, due, next| {
+        let run = RunId::generate();
+        let pending = PendingForwarding {
+            document,
+            attempt,
+            due: at(due),
+        };
+        store
+            .begin_forwarding(SevDesk, pending, run, at(due), at(next))
+            .unwrap();
+        run
+    };
+    let stale = begin(healthy, None, 10, 100);
+    let run = begin(
+        healthy,
+        Some(ForwardingAttempt {
+            run: stale,
+            count: 1,
+        }),
+        100,
+        200,
+    );
+    assert!(matches!(
+        store.defer_forwarding(SevDesk, healthy, stale, at(900)),
+        Err(LedgerError::NotPending)
+    ));
+    begin(corrupt, None, 10, 50);
+    drop(store);
+    rusqlite::Connection::open(dir.path().join(FILE))
+        .unwrap()
+        .execute(
+            "UPDATE forwarding SET run = zeroblob(16) WHERE document = ?1",
+            [corrupt.to_bytes()],
+        )
+        .unwrap();
+
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    let rows = store.pending_forwarding(SevDesk).unwrap();
+    let [Err(LedgerError::Corrupt(_)), Ok(row)] = rows.as_slice() else {
+        panic!("expected the corrupt row, then its sibling: {rows:?}");
+    };
+    assert_eq!(
+        *row,
+        PendingForwarding {
+            document: healthy,
+            attempt: Some(ForwardingAttempt { run, count: 2 }),
+            due: at(200),
+        }
+    );
+}
+
+#[test]
 fn forwarding_is_per_target_guarded_bounded_and_durable() {
     use hex_adapters::intake::ForwardingState;
     use hex_application::forwarding::ForwardingStore;

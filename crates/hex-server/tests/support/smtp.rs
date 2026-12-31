@@ -7,9 +7,16 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
+use hex_adapters::mime::MimeEmail;
+use hex_application::ReadEmail;
 use rustls::{ServerConnection, StreamOwned};
 
 use super::{BOUND, server_tls};
+
+/// The user and password a target must log in with.
+pub(super) type Login = (&'static str, &'static str);
+pub(super) const SEV_LOGIN: Login = ("sevdesk-user", "SENTINEL-sevdesk-pass");
+pub(super) const PAPER_LOGIN: Login = ("paperless-user", "SENTINEL-paperless-pass");
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Stage {
@@ -21,12 +28,15 @@ pub(super) enum Stage {
     Data,
     Body,
     End,
+    Quit,
+    Closed,
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Action {
     Normal,
     Reply(&'static str),
+    DuringBody(&'static str),
     Close,
     Hold,
 }
@@ -49,11 +59,12 @@ pub(super) struct SmtpPeer {
 
 impl SmtpPeer {
     pub fn start(script: impl Fn(usize, Stage) -> Action + Send + Sync + 'static) -> Self {
-        Self::start_as("server.pem", script)
+        Self::start_as("server.pem", SEV_LOGIN, script)
     }
 
     pub fn start_as(
         leaf: &str,
+        login: Login,
         script: impl Fn(usize, Stage) -> Action + Send + Sync + 'static,
     ) -> Self {
         let tls = server_tls(leaf);
@@ -67,6 +78,7 @@ impl SmtpPeer {
         let shutdown = stop.clone();
         let script = Arc::new(script);
         let worker = thread::spawn(move || {
+            let mut sessions = Vec::new();
             for socket in listener.incoming() {
                 if *shutdown.0.lock().unwrap() {
                     break;
@@ -83,7 +95,7 @@ impl SmtpPeer {
                     stage.clone(),
                     shutdown.clone(),
                 );
-                thread::spawn(move || {
+                sessions.push(thread::spawn(move || {
                     let script = |at| script(i, at);
                     let stage = |at| {
                         let _ = stage.send((i, at));
@@ -94,9 +106,17 @@ impl SmtpPeer {
                             .wait_timeout_while(lock.lock().unwrap(), BOUND, |stopped| !*stopped)
                             .unwrap();
                     };
-                    let _ = dialog(&mut wire, &script, &stage, &hold, &send);
-                });
+                    let _ = dialog(&mut wire, login, &script, &stage, &hold, &send);
+                    stage(Stage::Closed);
+                }));
             }
+            // Never let an assertion look like an ordinary disconnect to the test.
+            assert!(
+                sessions
+                    .into_iter()
+                    .map(JoinHandle::join)
+                    .all(|end| end.is_ok())
+            );
         });
         Self {
             port,
@@ -133,7 +153,11 @@ impl Drop for SmtpPeer {
         *self.stop.0.lock().unwrap() = true;
         self.stop.1.notify_all();
         let _ = TcpStream::connect(("127.0.0.1", self.port));
-        self.worker.take().unwrap().join().unwrap();
+        let worker = self.worker.take().unwrap().join();
+        assert!(
+            thread::panicking() || worker.is_ok(),
+            "the client broke the SMTP peer's expectations, see above"
+        );
     }
 }
 
@@ -141,6 +165,7 @@ type Wire = BufReader<StreamOwned<ServerConnection, TcpStream>>;
 
 fn dialog(
     wire: &mut Wire,
+    login: Login,
     script: &dyn Fn(Stage) -> Action,
     reached: &dyn Fn(Stage),
     hold: &dyn Fn(),
@@ -151,6 +176,7 @@ fn dialog(
         let (reply, proceed) = match script(at) {
             Action::Normal => (normal, true),
             Action::Reply(text) => (text, false),
+            Action::DuringBody(_) => unreachable!("only valid during DATA transfer"),
             Action::Close => return Ok(false),
             Action::Hold => {
                 hold();
@@ -173,10 +199,13 @@ fn dialog(
         if !answer(wire, Stage::Auth, "334 \r\n")? {
             return Ok(());
         }
-        assert!(!command(wire)?.is_empty());
+        assert_login(&command(wire)?, login);
         write_reply(wire, "235 accepted\r\n")?;
-    } else if !answer(wire, Stage::Auth, "235 accepted\r\n")? {
-        return Ok(());
+    } else {
+        assert_login(&auth["AUTH PLAIN ".len()..], login);
+        if !answer(wire, Stage::Auth, "235 accepted\r\n")? {
+            return Ok(());
+        }
     }
     let from = command(wire)?;
     if !answer(wire, Stage::Mail, "250 sender OK\r\n")? {
@@ -191,8 +220,10 @@ fn dialog(
         return Ok(());
     }
     reached(Stage::Body);
+    let mut during_body = None;
     match script(Stage::Body) {
         Action::Normal => {}
+        Action::DuringBody(text) => during_body = Some(text),
         Action::Close => return Ok(()),
         Action::Hold => {
             hold();
@@ -218,13 +249,30 @@ fn dialog(
             !line.starts_with(b"."),
             "test data must not start with a dot"
         );
+        if let Some(text) = during_body.take() {
+            write_reply(wire, text)?;
+        }
         message.extend_from_slice(&line);
     }
     let _ = capture.send(Submission { from, to, message });
     if answer(wire, Stage::End, "250 queued\r\n")? && command(wire)? == "QUIT" {
-        write_reply(wire, "221 bye\r\n")?;
+        answer(wire, Stage::Quit, "221 bye\r\n")?;
     }
     Ok(())
+}
+
+/// Decodes the payload with the independent mail parser; never prints it.
+fn assert_login(payload: &str, (user, password): Login) {
+    let mail = format!(
+        "Content-Type: application/pdf\r\nContent-Transfer-Encoding: base64\r\n\r\n{payload}\r\n"
+    );
+    let reader = MimeEmail::default();
+    let parts = reader.parts(mail.as_bytes()).unwrap();
+    let expected = format!("\0{user}\0{password}");
+    assert!(
+        parts.len() == 1 && *parts[0].bytes == *expected.as_bytes(),
+        "wrong SMTP credentials"
+    );
 }
 
 fn command(wire: &mut Wire) -> io::Result<String> {

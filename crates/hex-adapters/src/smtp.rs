@@ -14,12 +14,13 @@ use rustls::ClientConfig;
 use crate::config::ForwardingSettings;
 use crate::control::euid;
 use crate::mail_transport::{
-    Budget, Secret, SetupError, Stop, Transport, client_config, connection, read_password,
+    Budget, Policy, Secret, SetupError, Stop, Transport, client_config, connection, read_password,
 };
 
 const MAX_LINE: usize = 510; // RFC 5321 §4.5.3.1.5, excluding CRLF
 const MAX_REPLY: usize = 16 * 1024;
 const BOUNDARY: &str = "hex-document";
+const AUTH: &str = "SMTP AUTH";
 const END_DATA: &str = "SMTP end of DATA";
 
 pub struct Smtp<'a> {
@@ -58,13 +59,13 @@ impl SendDocument for Smtp<'_> {
             settings.server_name.clone(),
             self.tls.clone(),
             self.stop,
+            Policy::Interruptible,
         )
         .map_err(transient)?;
         let mut session = Session {
             tx,
             timeout: settings.timeout,
         };
-        session.tx.bound_writes = true;
         session.expect("SMTP greeting", |code| code == 220, false)?;
         session.command("SMTP EHLO", b"EHLO [127.0.0.1]\r\n", |code| code == 250)?;
 
@@ -76,7 +77,6 @@ impl SendDocument for Smtp<'_> {
         let mut auth = String::from("AUTH PLAIN ");
         STANDARD.encode_string(plain, &mut auth);
         auth.push_str("\r\n");
-        const AUTH: &str = "SMTP AUTH";
         if auth.len() <= MAX_LINE + 2 {
             session.command(AUTH, auth.as_bytes(), |code| code == 235)?;
         } else {
@@ -214,6 +214,10 @@ impl Session<'_> {
     }
 
     fn complete(&mut self) -> Result<(), SendError> {
+        // Known limit: a reply arriving between this probe and the marker looks like the final one.
+        if !self.tx.buf.is_empty() || self.tx.fill(END_DATA, true).map_err(transient)? {
+            return Err(transient(connection(END_DATA, ConnectionCause::Protocol)));
+        }
         let mut started = false;
         self.tx
             .send_bounded(END_DATA, b".\r\n", &mut started)
@@ -240,7 +244,7 @@ impl Session<'_> {
         }
         let disposition = match code / 100 {
             4 => SendDisposition::Transient,
-            5 if stage == "SMTP AUTH" => SendDisposition::Unauthorized,
+            5 if stage == AUTH => SendDisposition::Unauthorized,
             5 => SendDisposition::Rejected,
             _ if final_reply => SendDisposition::Uncertain,
             _ => SendDisposition::Transient,
@@ -293,5 +297,207 @@ fn wire_error(error: MailError, uncertain: bool) -> SendError {
             SendDisposition::Transient
         },
         cause: SendCause::Connection(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::os::fd::AsRawFd;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::thread;
+
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+    use rustls::{ServerConfig, ServerConnection, StreamOwned};
+
+    use super::*;
+
+    const TIMEOUT: Duration = Duration::from_secs(1);
+
+    /// Shrinks a kernel buffer, so that little unread data blocks the writer.
+    fn shrink(socket: &impl AsRawFd, option: libc::c_int) {
+        let size: libc::c_int = 8 * 1024;
+        // SAFETY: a live socket and a pointer to one `c_int` of the stated length.
+        let set = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                option,
+                (&raw const size).cast(),
+                size_of_val(&size) as libc::socklen_t,
+            )
+        };
+        assert_eq!(set, 0);
+    }
+
+    /// A session past its greeting, over real TLS; `serve` then owns the server's end.
+    fn greeted(
+        stop: &Stop,
+        serve: impl FnOnce(StreamOwned<ServerConnection, TcpStream>) + Send + 'static,
+    ) -> Session<'_> {
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../hex-server/tests/fixtures/tls");
+        let certs = CertificateDer::pem_file_iter(fixtures.join("server.pem"))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_file(fixtures.join("server.key")).unwrap();
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let tls = ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        shrink(&listener, libc::SO_RCVBUF);
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let socket = listener.accept().unwrap().0;
+            let tls = ServerConnection::new(Arc::new(tls)).unwrap();
+            let mut stream = StreamOwned::new(tls, socket);
+            stream.write_all(b"220 ready\r\n").unwrap();
+            serve(stream);
+        });
+        let tx = Transport::open(
+            "127.0.0.1",
+            port,
+            TIMEOUT,
+            ServerName::try_from("127.0.0.1").unwrap(),
+            client_config(Some(&fixtures.join("ca.pem")), true).unwrap(),
+            stop,
+            Policy::Interruptible,
+        )
+        .unwrap();
+        shrink(&tx.stream.sock, libc::SO_SNDBUF);
+        let mut session = Session {
+            tx,
+            timeout: TIMEOUT,
+        };
+        session
+            .expect("SMTP greeting", |code| code == 220, false)
+            .unwrap();
+        session.start_budget(0);
+        session
+    }
+
+    type Fault = fn(&mut Session<'_>, &Stop);
+
+    /// A session with `fault`. The server neither answers nor closes until the returned
+    /// sender is dropped.
+    fn faulty(stop: &Stop, fault: Fault) -> (Session<'_>, mpsc::Sender<()>) {
+        let (over, wait) = mpsc::channel::<()>();
+        let mut session = greeted(stop, move |_stream| {
+            let _ = wait.recv();
+        });
+        fault(&mut session, stop);
+        (session, over)
+    }
+
+    #[test]
+    fn the_marker_is_uncertain_only_once_its_write_was_tried() {
+        let expired: Fault = |session, _| {
+            session.tx.budget = Budget::new(Instant::now(), Duration::ZERO, 0);
+        };
+        let stopped: Fault = |_, stop| stop.trigger();
+        let broken: Fault = |session, _| {
+            session.tx.stream.sock.shutdown(Shutdown::Write).unwrap();
+        };
+        let timed_out = connection(END_DATA, ConnectionCause::TimedOut);
+        let pipe = ConnectionCause::Io(io::ErrorKind::BrokenPipe);
+        for (fault, tried, cause) in [
+            (expired, false, timed_out),
+            (stopped, false, MailError::Stopped),
+            (broken, true, connection(END_DATA, pipe)),
+        ] {
+            let cause = format!("{cause:?}");
+
+            let stop = Stop::new();
+            let (mut session, _over) = faulty(&stop, fault);
+            let mut started = false;
+            let error = session
+                .tx
+                .send_bounded(END_DATA, b".\r\n", &mut started)
+                .unwrap_err();
+            assert_eq!((started, format!("{error:?}")), (tried, cause.clone()));
+
+            let stop = Stop::new();
+            let (mut session, _over) = faulty(&stop, fault);
+            let error = session.complete().unwrap_err();
+            let SendCause::Connection(actual) = error.cause else {
+                panic!("no reply was sent");
+            };
+            assert_eq!(format!("{actual:?}"), cause);
+            let expected = if tried {
+                SendDisposition::Uncertain
+            } else {
+                SendDisposition::Transient
+            };
+            assert_eq!(error.disposition, expected, "{cause}");
+        }
+    }
+
+    #[test]
+    fn a_close_before_the_marker_is_transient() {
+        let stop = Stop::new();
+        let (closed, done) = mpsc::channel();
+        let mut session = greeted(&stop, move |mut stream| {
+            stream.conn.send_close_notify();
+            stream.flush().unwrap();
+            closed.send(()).unwrap();
+        });
+        done.recv_timeout(TIMEOUT).unwrap();
+        let error = session.complete().unwrap_err();
+        assert_eq!(error.disposition, SendDisposition::Transient);
+        assert_eq!(
+            error.to_string(),
+            "cannot SMTP end of DATA: closed by the server"
+        );
+    }
+
+    #[test]
+    fn a_body_progressing_below_the_minimum_rate_ends_within_its_earned_time() {
+        let stop = Stop::new();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let progress = reads.clone();
+        // At most 8 KiB/s, half the minimum rate; never silent for `TIMEOUT`.
+        let mut session = greeted(&stop, move |mut stream| {
+            while matches!(stream.sock.read(&mut [0; 1024]), Ok(1..)) {
+                progress.fetch_add(1, Ordering::Relaxed);
+                thread::sleep(Duration::from_millis(125));
+            }
+        });
+        const BODY: u64 = 1024 * 1024;
+        session.start_budget(BODY);
+        let start = Instant::now();
+        let mut sent = 0;
+        let error = loop {
+            assert!(sent < BODY, "the slow body was sent completely");
+            match session.body(&[b'x'; 1024]) {
+                Ok(()) => sent += 1024,
+                Err(error) => break error,
+            }
+        };
+        let elapsed = start.elapsed();
+        assert!(
+            reads.load(Ordering::Relaxed) >= 4,
+            "peer didn't keep reading"
+        );
+        assert!(
+            sent > 0 && elapsed >= TIMEOUT,
+            "{sent} bytes in {elapsed:?}"
+        );
+        assert_eq!(error.disposition, SendDisposition::Transient);
+        assert_eq!(error.to_string(), "cannot SMTP message: timed out");
+        let bound = TIMEOUT + Duration::from_secs_f64(sent as f64 / (16.0 * 1024.0));
+        assert!(
+            elapsed < bound + Duration::from_millis(500),
+            "{sent} bytes took {elapsed:?}, allowed {bound:?}"
+        );
     }
 }

@@ -95,7 +95,7 @@ impl fmt::Display for SendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.cause {
             SendCause::Connection(error) => error.fmt(f)?,
-            SendCause::Reply { stage, code } => write!(f, "SMTP {stage}: reply {code}")?,
+            SendCause::Reply { stage, code } => write!(f, "{stage}: reply {code}")?,
         }
         if self.disposition == SendDisposition::Uncertain {
             f.write_str(" (acceptance uncertain)")?;
@@ -132,11 +132,35 @@ pub enum ForwardingOutcome {
     },
 }
 
+/// The store refused a write, so the Document stays pending.
 #[derive(Debug)]
 pub struct UnrecordedForwarding {
     pub run: RunId,
+    /// What could not be recorded; `None` if the attempt could not be counted and never ran.
+    pub outcome: Option<ForwardingOutcome>,
     pub error: LedgerError,
-    pub stop_target: bool,
+}
+
+impl fmt::Display for UnrecordedForwarding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.outcome {
+            None => f.write_str("not attempted")?,
+            Some(ForwardingOutcome::Succeeded) => {
+                f.write_str("SMTP handoff confirmed but not recorded, may be sent again")?;
+            }
+            Some(ForwardingOutcome::Retry { error, .. }) => {
+                write!(f, "{error}; retry not recorded")?;
+            }
+            Some(ForwardingOutcome::Failed { failure, error }) => {
+                write!(f, "{failure}")?;
+                if let Some(error) = error {
+                    write!(f, "; {error}")?;
+                }
+                f.write_str("; failure not recorded")?;
+            }
+        }
+        write!(f, "; stays pending: {}", self.error)
+    }
 }
 
 pub struct ForwardDocument<'a> {
@@ -173,8 +197,8 @@ impl ForwardDocument<'_> {
                     )
                     .map_err(|error| UnrecordedForwarding {
                         run,
+                        outcome: None,
                         error,
-                        stop_target: false,
                     })?;
                 let retry = |error| match delay {
                     Some(delay) => ForwardingOutcome::Retry {
@@ -204,29 +228,28 @@ impl ForwardDocument<'_> {
                 };
                 (run, outcome)
             };
-        let (write, stop_target) = match &outcome {
-            ForwardingOutcome::Succeeded => (
+        let write = match &outcome {
+            ForwardingOutcome::Succeeded => {
                 self.store
-                    .finish_forwarding(self.target, document, run, None),
-                false,
-            ),
-            ForwardingOutcome::Failed { failure, .. } => (
+                    .finish_forwarding(self.target, document, run, None)
+            }
+            ForwardingOutcome::Failed { failure, .. } => {
                 self.store
-                    .finish_forwarding(self.target, document, run, Some(*failure)),
-                *failure == Failure::Unauthorized,
-            ),
-            ForwardingOutcome::Retry { due, .. } => (
+                    .finish_forwarding(self.target, document, run, Some(*failure))
+            }
+            ForwardingOutcome::Retry { due, .. } => {
                 self.store
-                    .defer_forwarding(self.target, document, run, *due),
-                false,
-            ),
+                    .defer_forwarding(self.target, document, run, *due)
+            }
         };
-        write.map_err(|error| UnrecordedForwarding {
-            run,
-            error,
-            stop_target,
-        })?;
-        Ok((run, outcome))
+        match write {
+            Ok(()) => Ok((run, outcome)),
+            Err(error) => Err(UnrecordedForwarding {
+                run,
+                outcome: Some(outcome),
+                error,
+            }),
+        }
     }
 }
 
@@ -258,6 +281,7 @@ mod tests {
         time: Cell<u64>,
         send: Option<SendDisposition>,
         read: Read,
+        refuse_count: bool,
         refuse_write: bool,
     }
 
@@ -312,6 +336,9 @@ mod tests {
             _: OccurredAt,
             due: OccurredAt,
         ) -> Result<(), LedgerError> {
+            if self.refuse_count {
+                return Err(LedgerError::InUse);
+            }
             self.events
                 .borrow_mut()
                 .push(Event::Count(run, due.unix_millis()));
@@ -324,6 +351,9 @@ mod tests {
             _: RunId,
             due: OccurredAt,
         ) -> Result<(), LedgerError> {
+            if self.refuse_write {
+                return Err(LedgerError::InUse);
+            }
             self.events
                 .borrow_mut()
                 .push(Event::Defer(due.unix_millis()));
@@ -415,16 +445,81 @@ mod tests {
                 Event::Finish(None)
             ]
         );
+    }
+
+    #[test]
+    fn a_refused_count_neither_reads_nor_sends() {
         let fake = Fixture {
-            refuse_write: true,
+            refuse_count: true,
             ..Fixture::default()
         };
         let error = fake.forward(0).unwrap_err();
-        assert!(matches!(error.error, LedgerError::InUse));
+        assert!(error.outcome.is_none());
         assert_eq!(
-            *fake.events.borrow(),
-            [Event::Count(error.run, 5_000), Event::Read, Event::Send]
+            error.to_string(),
+            "not attempted; stays pending: the state is in use by another process"
         );
+        assert!(fake.events.borrow().is_empty());
+    }
+
+    #[test]
+    fn an_unrecorded_outcome_is_returned_with_the_store_error() {
+        for (send, expected) in [
+            (
+                None,
+                "SMTP handoff confirmed but not recorded, may be sent again",
+            ),
+            (
+                Some(SendDisposition::Uncertain),
+                "cannot test send: closed by the server (acceptance uncertain); retry not recorded",
+            ),
+            (
+                Some(SendDisposition::Unauthorized),
+                "credentials refused; cannot test send: closed by the server; failure not recorded",
+            ),
+        ] {
+            let fake = Fixture {
+                send,
+                refuse_write: true,
+                ..Fixture::default()
+            };
+            let error = fake.forward(0).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("{expected}; stays pending: the state is in use by another process")
+            );
+            assert!(matches!(
+                (send, &error.outcome),
+                (None, Some(ForwardingOutcome::Succeeded))
+                    | (
+                        Some(SendDisposition::Uncertain),
+                        Some(ForwardingOutcome::Retry { .. })
+                    )
+                    | (
+                        Some(SendDisposition::Unauthorized),
+                        Some(ForwardingOutcome::Failed {
+                            failure: ForwardingFailure::Unauthorized,
+                            ..
+                        })
+                    )
+            ));
+            assert_eq!(
+                *fake.events.borrow(),
+                [Event::Count(error.run, 5_000), Event::Read, Event::Send]
+            );
+        }
+    }
+
+    #[test]
+    fn smtp_reply_diagnostics_name_the_protocol_once() {
+        let error = SendError {
+            disposition: SendDisposition::Unauthorized,
+            cause: SendCause::Reply {
+                stage: "SMTP AUTH",
+                code: 535,
+            },
+        };
+        assert_eq!(error.to_string(), "SMTP AUTH: reply 535");
     }
 
     #[test]

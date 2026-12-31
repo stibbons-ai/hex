@@ -135,6 +135,7 @@ mod tests {
             ]
             .map(Some)
         );
+        assert_eq!(ForwardingFailure::parse("unknown"), None);
     }
 
     #[test]
@@ -145,6 +146,7 @@ mod tests {
             address
         );
         for invalid in [
+            "ab",
             "@b",
             "a@",
             "a..b@c",
@@ -165,6 +167,8 @@ mod tests {
         }
         assert!(MailAddress::parse(format!("{}@b", "a".repeat(65))).is_none());
         let label = "b".repeat(63);
+        assert!(MailAddress::parse(format!("a@{label}")).is_some());
+        assert!(MailAddress::parse(format!("a@{label}b")).is_none());
         assert!(MailAddress::parse(format!("a@{label}.{label}.{label}.{label}")).is_none());
     }
 }

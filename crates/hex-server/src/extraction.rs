@@ -30,6 +30,12 @@ pub(crate) struct Documents<'a> {
 /// owned, so neither TLS nor its filesystem/clock bookkeeping holds the connection lock.
 pub(crate) struct SharedDocuments(Mutex<SqliteDocumentStore>);
 
+impl SharedDocuments {
+    pub(crate) fn new(store: SqliteDocumentStore) -> Self {
+        Self(Mutex::new(store))
+    }
+}
+
 impl DocumentStore for SharedDocuments {
     fn put(
         &self,
@@ -73,7 +79,7 @@ pub(crate) fn run(
         let started = Instant::now();
         let opened = if documents.store.get().is_none() {
             match SqliteDocumentStore::open(documents.state) {
-                Ok(store) => Some(SharedDocuments(Mutex::new(store))),
+                Ok(store) => Some(SharedDocuments::new(store)),
                 Err(error) => {
                     diagnose!(
                         "hex-server: cannot open Document store; extraction stays pending: {error}"

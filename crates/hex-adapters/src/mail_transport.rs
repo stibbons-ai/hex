@@ -7,7 +7,9 @@ use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use hex_application::{ConnectionCause, MailError};
@@ -20,6 +22,8 @@ const MAX_FILE: u64 = 1024 * 1024;
 /// Least average transfer rate, in bytes per second, a command must keep once its
 /// `timeout_secs` are spent: each byte received extends its deadline by `1 / MIN_RATE` s.
 const MIN_RATE: u64 = 16 * 1024;
+/// How soon an interruptible connect notices [`Stop`].
+const STOP_CHECK: Duration = Duration::from_millis(50);
 
 /// Wakes workers and shuts down their open connections.
 #[derive(Default)]
@@ -219,9 +223,51 @@ pub(crate) fn client_config(
     Ok(Arc::new(tls))
 }
 
-// Tries each resolved address in turn. [`Stop`] is checked before resolving and before
-// each address, but cannot interrupt the step under way: stopping waits for the running
-// name resolution or for one connect attempt, at most `timeout`.
+/// What bounds connecting and writing, chosen once per connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Policy {
+    /// [`Stop`] waits for a running name resolution or connect attempt; a write is bounded
+    /// only by the socket's timeout.
+    Blocking,
+    /// [`Stop`] ends a running name resolution or connect attempt; every write also keeps
+    /// the current [`Budget`].
+    Interruptible,
+}
+
+/// Runs [`connect`] on its own thread, so [`Stop`] need not wait for the step under way.
+/// Once abandoned, the thread ends after that step and its socket is dropped.
+fn connect_interruptibly(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    stop: &Stop,
+) -> Result<TcpStream, MailError> {
+    stop.check()?;
+    let (connected, result) = mpsc::sync_channel(1);
+    let abandon = Arc::new(Stop::new());
+    let (host, abandoned) = (host.to_owned(), abandon.clone());
+    thread::Builder::new()
+        .spawn(move || {
+            let _ = connected.send(connect(&host, port, timeout, &abandoned));
+        })
+        .map_err(|e| io_error("connect", &e))?;
+    loop {
+        match result.recv_timeout(STOP_CHECK) {
+            Ok(connected) => {
+                stop.check()?;
+                return connected;
+            }
+            Err(RecvTimeoutError::Timeout) => stop.check().inspect_err(|_| abandon.trigger())?,
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(io_error("connect", &io::ErrorKind::Other.into()));
+            }
+        }
+    }
+}
+
+// Tries each resolved address in turn. `stop` is checked before resolving and before each
+// address, but cannot interrupt the step under way: the running name resolution, or one
+// connect attempt of at most `timeout`. [`connect_interruptibly`] does not wait for it.
 fn connect(host: &str, port: u16, timeout: Duration, stop: &Stop) -> Result<TcpStream, MailError> {
     stop.check()?;
     // shortcut: name resolution uses the system resolver's own time bound; bound it here
@@ -303,7 +349,7 @@ pub(crate) struct Transport<'a> {
     pub(crate) budget: Budget,
     stop: &'a Stop,
     _watched: Watched<'a>,
-    pub(crate) bound_writes: bool,
+    policy: Policy,
     /// The connection can no longer be used.
     pub(crate) broken: bool,
 }
@@ -316,8 +362,12 @@ impl<'a> Transport<'a> {
         server_name: ServerName<'static>,
         tls: Arc<ClientConfig>,
         stop: &'a Stop,
+        policy: Policy,
     ) -> Result<Self, MailError> {
-        let socket = connect(host, port, timeout, stop)?;
+        let socket = match policy {
+            Policy::Blocking => connect(host, port, timeout, stop)?,
+            Policy::Interruptible => connect_interruptibly(host, port, timeout, stop)?,
+        };
         let watched = stop.watch(&socket)?;
         let tls = ClientConnection::new(tls, server_name)
             .map_err(|_| connection("connect", ConnectionCause::Tls))?;
@@ -327,7 +377,7 @@ impl<'a> Transport<'a> {
             budget: Budget::new(Instant::now(), timeout, 0),
             stop,
             _watched: watched,
-            bound_writes: false,
+            policy,
             broken: false,
         })
     }
@@ -376,7 +426,8 @@ impl<'a> Transport<'a> {
     }
 
     fn write_tls(&mut self, during: &'static str, started: &mut bool) -> Result<(), MailError> {
-        if self.bound_writes {
+        let bounded = self.policy == Policy::Interruptible;
+        if bounded {
             self.stop.check()?;
             let remaining = self.budget.wait(Instant::now());
             if remaining.is_zero() {
@@ -389,7 +440,7 @@ impl<'a> Transport<'a> {
         }
         *started = true;
         match self.stream.conn.write_tls(&mut self.stream.sock) {
-            Ok(0) if self.bound_writes => Err(self.fail(during, &io::ErrorKind::WriteZero.into())),
+            Ok(0) if bounded => Err(self.fail(during, &io::ErrorKind::WriteZero.into())),
             Ok(_) => Ok(()),
             Err(error) => Err(self.fail(during, &error)),
         }

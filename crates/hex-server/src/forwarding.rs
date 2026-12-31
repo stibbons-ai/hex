@@ -90,12 +90,17 @@ pub(crate) fn run(
                             }
                             Err(error) => {
                                 diagnose!(
-                                    "hex-server: Forwarding {id} to {target} (run {}) stays pending: {}",
-                                    error.run,
-                                    error.error
+                                    "hex-server: Forwarding {id} to {target} (run {}): {error}",
+                                    error.run
                                 );
                                 store_error = true;
-                                error.stop_target
+                                matches!(
+                                    error.outcome,
+                                    Some(ForwardingOutcome::Failed {
+                                        failure: ForwardingFailure::Unauthorized,
+                                        ..
+                                    })
+                                )
                             }
                         };
                         if unauthorized {
@@ -130,4 +135,207 @@ pub(crate) fn run(
 
 fn earlier(next: &mut Option<OccurredAt>, due: OccurredAt) {
     *next = Some(next.map_or(due, |other| other.min(due)));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::OnceLock;
+    use std::sync::mpsc::{Sender, channel, sync_channel};
+    use std::thread;
+    use std::time::Instant;
+
+    use hex_adapters::documents::SqliteDocumentStore;
+    use hex_application::forwarding::{PendingForwarding, SendCause, SendDisposition, SendError};
+    use hex_application::{Document, DocumentStore, LedgerError};
+    use hex_domain::{DocumentId, DocumentType, IntakeId, PartPosition, RunId};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::extraction::SharedDocuments;
+
+    const TARGET: ForwardingTarget = ForwardingTarget::SevDesk;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Call {
+        Scan,
+        Begin(DocumentId, OccurredAt),
+        Send,
+    }
+
+    /// Lists `pending`, or fails the scan without any; refuses to record every outcome.
+    struct Fake {
+        calls: Sender<Call>,
+        pending: Vec<PendingForwarding>,
+    }
+
+    impl ForwardingStore for Fake {
+        fn pending_forwarding(
+            &self,
+            _: ForwardingTarget,
+        ) -> Result<Vec<Result<PendingForwarding, LedgerError>>, LedgerError> {
+            self.calls.send(Call::Scan).unwrap();
+            if self.pending.is_empty() {
+                return Err(LedgerError::InUse);
+            }
+            Ok(self.pending.iter().copied().map(Ok).collect())
+        }
+        fn begin_forwarding(
+            &self,
+            _: ForwardingTarget,
+            pending: PendingForwarding,
+            _: RunId,
+            now: OccurredAt,
+            _: OccurredAt,
+        ) -> Result<(), LedgerError> {
+            self.calls.send(Call::Begin(pending.document, now)).unwrap();
+            Ok(())
+        }
+        fn defer_forwarding(
+            &self,
+            _: ForwardingTarget,
+            _: DocumentId,
+            _: RunId,
+            _: OccurredAt,
+        ) -> Result<(), LedgerError> {
+            Err(LedgerError::InUse)
+        }
+        fn finish_forwarding(
+            &self,
+            _: ForwardingTarget,
+            _: DocumentId,
+            _: RunId,
+            _: Option<ForwardingFailure>,
+        ) -> Result<(), LedgerError> {
+            Err(LedgerError::InUse)
+        }
+    }
+
+    impl SendDocument for Fake {
+        fn send(&self, _: DocumentId, _: &Document<'_>, _: OccurredAt) -> Result<(), SendError> {
+            self.calls.send(Call::Send).unwrap();
+            Err(SendError {
+                disposition: SendDisposition::Unauthorized,
+                cause: SendCause::Reply {
+                    stage: "SMTP AUTH",
+                    code: 535,
+                },
+            })
+        }
+    }
+
+    fn document(part: u32) -> DocumentId {
+        DocumentId::derive(IntakeId::derive(b"worker"), PartPosition::new(part))
+    }
+
+    fn pending(part: u32, due: u64) -> PendingForwarding {
+        PendingForwarding {
+            document: document(part),
+            attempt: None,
+            due: OccurredAt::from_unix_millis(due),
+        }
+    }
+
+    /// An open Document store holding both Documents.
+    fn stored(dir: &TempDir) -> Documents<'_> {
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let store = SqliteDocumentStore::open(dir.path()).unwrap();
+        for part in [1, 2] {
+            let pdf = Document {
+                kind: DocumentType::Pdf,
+                name: None,
+                bytes: b"%PDF".as_slice().into(),
+            };
+            store.put(document(part), &pdf, SystemClock.now()).unwrap();
+        }
+        Documents {
+            state: dir.path(),
+            store: OnceLock::from(SharedDocuments::new(store)),
+        }
+    }
+
+    #[test]
+    fn a_failed_scan_waits_despite_a_wake_and_stops_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let documents = stored(&dir);
+        let (calls, seen) = channel();
+        let fake = Fake {
+            calls,
+            pending: vec![],
+        };
+        let (wake, woken) = sync_channel(1);
+        wake.send(()).unwrap();
+        let stop = Stop::new();
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| run(&documents, &fake, &fake, TARGET, woken, &stop));
+            let first = seen.recv_timeout(Duration::from_secs(5));
+            let second = seen.recv_timeout(Duration::from_millis(300));
+            let stopping = Instant::now();
+            stop.trigger();
+            worker.join().unwrap();
+            assert!(stopping.elapsed() < Duration::from_secs(2));
+            assert_eq!(first, Ok(Call::Scan));
+            assert!(second.is_err(), "{second:?} despite the failed scan");
+        });
+    }
+
+    #[test]
+    fn a_waiting_document_is_tried_when_due_without_a_wake() {
+        let dir = tempfile::tempdir().unwrap();
+        let documents = stored(&dir);
+        let (calls, seen) = channel();
+        let due = SystemClock.now().unix_millis() + 400;
+        let fake = Fake {
+            calls,
+            pending: vec![pending(1, due)],
+        };
+        let (_wake, woken) = sync_channel(1);
+        let stop = Stop::new();
+        thread::scope(|scope| {
+            scope.spawn(|| run(&documents, &fake, &fake, TARGET, woken, &stop));
+            let first = seen.recv_timeout(Duration::from_secs(5));
+            let second = seen.recv_timeout(Duration::from_secs(5));
+            let begun = seen.recv_timeout(Duration::from_secs(5));
+            stop.trigger();
+            assert_eq!((first, second), (Ok(Call::Scan), Ok(Call::Scan)));
+            let Ok(Call::Begin(id, at)) = begun else {
+                panic!("expected one due Document, got {begun:?}");
+            };
+            assert_eq!(id, document(1));
+            assert!(at.unix_millis() >= due);
+        });
+    }
+
+    #[test]
+    fn refused_credentials_stop_the_target_even_if_unrecorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let documents = stored(&dir);
+        let (calls, seen) = channel();
+        let fake = Fake {
+            calls,
+            pending: vec![pending(1, 0), pending(2, 0)],
+        };
+        let (_wake, woken) = sync_channel(1);
+        let stop = Stop::new();
+        thread::scope(|scope| {
+            let (done, ended) = channel();
+            let (documents, fake, stop) = (&documents, &fake, &stop);
+            scope.spawn(move || {
+                run(documents, fake, fake, TARGET, woken, stop);
+                done.send(()).unwrap();
+            });
+            let ended = ended.recv_timeout(Duration::from_secs(5));
+            stop.trigger();
+            assert_eq!(ended, Ok(()), "the worker did not end by itself");
+        });
+        let calls = seen.try_iter().collect::<Vec<_>>();
+        assert!(
+            matches!(
+                calls.as_slice(),
+                [Call::Scan, Call::Begin(id, _), Call::Send] if *id == document(1)
+            ),
+            "{calls:?}"
+        );
+    }
 }

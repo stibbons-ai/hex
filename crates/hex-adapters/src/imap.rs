@@ -18,7 +18,7 @@ use rustls::ClientConfig;
 use crate::config::MailboxSettings;
 use crate::control::euid;
 use crate::mail_transport::{
-    Budget, Secret, SetupError, Stop, Transport, client_config, connection, read_password,
+    Budget, Policy, Secret, SetupError, Stop, Transport, client_config, connection, read_password,
 };
 
 /// Longest response line accepted, literals excluded.
@@ -73,6 +73,7 @@ impl<'a> ImapMailbox<'a> {
                 self.settings.server_name.clone(),
                 self.tls.clone(),
                 self.stop,
+                Policy::Blocking,
             )?,
             validity: None,
         };

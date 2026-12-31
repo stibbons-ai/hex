@@ -1,5 +1,7 @@
 //! Real process walkthroughs and SMTP contracts using the same controlled TLS peer.
 
+use std::os::fd::AsRawFd;
+
 use hex_adapters::config;
 use hex_adapters::intake::ForwardingState;
 use hex_adapters::mail_transport::Stop;
@@ -8,7 +10,7 @@ use hex_application::ReadEmail;
 use hex_application::forwarding::{SendCause, SendDisposition, SendDocument};
 use hex_domain::{ForwardingFailure, ForwardingTarget};
 
-use super::smtp_peer::{Action, SmtpPeer, Stage, Submission};
+use super::smtp_peer::{Action, PAPER_LOGIN, SEV_LOGIN, SmtpPeer, Stage, Submission};
 use super::*;
 
 const FROM: &str = "out@example.test";
@@ -17,6 +19,18 @@ const PAPER: &str = "paperless@example.test";
 const SERVER_TEXT: &str = "SENTINEL-smtp-reply";
 const NAME: &str = "SENTINEL-café.pdf";
 const PDF: &[u8] = b"%PDF-1.7 SENTINEL-document-content\x00\xff";
+/// What no log may show: names, bytes, server text and credentials, also as sent.
+const PRIVATE: [&str; 8] = [
+    "SENTINEL-caf",
+    "%53%45%4E%54%49%4E%45%4C", // "SENTINEL" in an encoded file name
+    "SENTINEL-document-content",
+    SERVER_TEXT,
+    SEV_LOGIN.1,
+    PAPER_LOGIN.1,
+    // base64 of NUL user NUL password
+    "AHNldmRlc2stdXNlcgBTRU5USU5FTC1zZXZkZXNrLXBhc3M=",
+    "AHBhcGVybGVzcy11c2VyAFNFTlRJTkVMLXBhcGVybGVzcy1wYXNz",
+];
 
 fn pdf(name: &str) -> Vec<u8> {
     let mut raw =
@@ -34,14 +48,22 @@ fn setup(home: &Home, peer: &Peer, targets: &str) {
 }
 
 fn target(home: &Home, name: &str, port: u16, to: &str, enabled: bool, timeout: u16) -> String {
-    let password = home.path(if enabled {
-        "password"
+    let (user, secret) = if name == "sevdesk" {
+        SEV_LOGIN
     } else {
-        "no-smtp-password"
-    });
+        PAPER_LOGIN
+    };
+    let password = if enabled {
+        let path = home.path(&format!("{name}-password"));
+        fs::write(&path, secret).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    } else {
+        home.path("no-smtp-password")
+    };
     format!(
         "[forwarding.{name}]\nenabled = {enabled}\nhost = '127.0.0.1'\nport = {port}\n\
-        user = 'smtp-user'\npassword_file = '{}'\nca_file = '{}'\nfrom = '{FROM}'\nto = '{to}'\ntimeout_secs = {timeout}\n",
+        user = '{user}'\npassword_file = '{}'\nca_file = '{}'\nfrom = '{FROM}'\nto = '{to}'\ntimeout_secs = {timeout}\n",
         password.display(),
         fixture("ca.pem").display()
     )
@@ -110,7 +132,7 @@ fn saved(
 fn each_document_gets_one_unchanged_email_per_target_across_repeat_and_restart() {
     let imap = Peer::start("IMAP4rev1 MOVE IDLE", vec![]);
     let sev = SmtpPeer::start(|_, _| Action::Normal);
-    let paper = SmtpPeer::start(|_, _| Action::Normal);
+    let paper = SmtpPeer::start_as("server.pem", PAPER_LOGIN, |_, _| Action::Normal);
     let home = Home::new(&imap, "");
     setup(&home, &imap, &both(&home, &sev, &paper, true));
     let png = vec![b'x'; 10 * 1024 + 19];
@@ -154,7 +176,7 @@ fn each_document_gets_one_unchanged_email_per_target_across_repeat_and_restart()
         log.matches("SMTP handoff confirmed").count() == 6
     });
     let log = fs::read_to_string(&log_path).unwrap();
-    home.assert_private_log(&log, &[NAME, SERVER_TEXT, "SENTINEL-document-content"]);
+    home.assert_private_log(&log, &PRIVATE);
     println!(
         "Walkthrough log:\n{log}Captured SMTP DATA:\n{}",
         String::from_utf8(sample.unwrap()).unwrap()
@@ -193,13 +215,14 @@ fn a_stalled_target_does_not_stop_its_peer_mail_status_or_shutdown() {
             Action::Normal
         }
     });
-    let paper = SmtpPeer::start(|_, _| Action::Normal);
+    let paper = SmtpPeer::start_as("server.pem", PAPER_LOGIN, |_, _| Action::Normal);
     let home = Home::new(&imap, "");
     setup(&home, &imap, &both(&home, &sev, &paper, true));
     let log_path = home.path("forwarding.log");
     let running = home.spawn_logged(&log_path);
     imap.deliver(pdf("stalled"), vec![]);
     let unconfirmed = sev.next();
+    let stalled = Instant::now();
     imap.deliver(pdf("while-stalled"), vec![]);
     imap.wait_for("both deliveries moved", |s| s.folder(ACCEPTED).len() == 2);
     for _ in 0..2 {
@@ -209,6 +232,8 @@ fn a_stalled_target_does_not_stop_its_peer_mail_status_or_shutdown() {
         log.matches("SMTP handoff confirmed").count() == 2
     });
     assert!(home.status().starts_with("status running"));
+    // Waiting for the stalled target would take its 10 s timeout.
+    assert!(stalled.elapsed() < Duration::from_secs(8));
     let started = Instant::now();
     running.stop();
     assert!(started.elapsed() < Duration::from_secs(3));
@@ -229,7 +254,7 @@ fn transient_and_uncertain_end_of_data_are_retried_with_stable_identity() {
             Action::Normal
         }
     });
-    let paper = SmtpPeer::start(|i, at| {
+    let paper = SmtpPeer::start_as("server.pem", PAPER_LOGIN, |i, at| {
         if i == 0 && at == Stage::End {
             Action::Close
         } else {
@@ -264,7 +289,7 @@ fn transient_and_uncertain_end_of_data_are_retried_with_stable_identity() {
     });
     running.stop();
     let log = fs::read_to_string(&log_path).unwrap();
-    home.assert_private_log(&log, &[SERVER_TEXT, "SENTINEL-document-content"]);
+    home.assert_private_log(&log, &PRIVATE);
     for (message, target) in after.iter().zip(ForwardingTarget::ALL) {
         let (_, count, state) = saved(&home, &imap, target, message);
         assert_eq!((count, state), (2, ForwardingState::Succeeded));
@@ -333,7 +358,7 @@ fn rejection_fails_one_document_but_refused_credentials_pause_one_target() {
             Action::Normal
         }
     });
-    let paper = SmtpPeer::start(|i, at| {
+    let paper = SmtpPeer::start_as("server.pem", PAPER_LOGIN, |i, at| {
         if i == 0 && at == Stage::Auth {
             Action::Reply("535 SENTINEL-smtp-reply\r\n")
         } else {
@@ -351,7 +376,7 @@ fn rejection_fails_one_document_but_refused_credentials_pause_one_target() {
     });
     running.stop();
     let log = fs::read_to_string(&log_path).unwrap();
-    home.assert_private_log(&log, &[SERVER_TEXT]);
+    home.assert_private_log(&log, &PRIVATE);
     assert_eq!(
         saved(&home, &imap, ForwardingTarget::SevDesk, &rejected).2,
         ForwardingState::Failed(ForwardingFailure::Rejected)
@@ -388,7 +413,7 @@ fn forwarding_absent_or_disabled_never_connects_and_enabling_drains_the_backlog(
         vec![message(1, vec![], pdf("backlog"))],
     );
     let sev = SmtpPeer::start(|_, _| Action::Normal);
-    let paper = SmtpPeer::start(|_, _| Action::Normal);
+    let paper = SmtpPeer::start_as("server.pem", PAPER_LOGIN, |_, _| Action::Normal);
     let home = Home::new(&imap, "");
     let log_path = home.path("forwarding.log");
     for (i, settings) in [String::new(), both(&home, &sev, &paper, false)]
@@ -527,9 +552,10 @@ fn smtp_small_message_literal_and_filenames_round_trip_without_injection() {
 
 #[test]
 fn smtp_auth_challenges_when_the_initial_response_would_exceed_the_line_limit() {
-    let peer = SmtpPeer::start(|_, _| Action::Normal);
+    let password = std::str::from_utf8(&[b'x'; 1024]).unwrap();
+    let peer = SmtpPeer::start_as("server.pem", (SEV_LOGIN.0, password), |_, _| Action::Normal);
     let (home, settings) = direct_settings(peer.port, 1, "ca.pem");
-    fs::write(home.path("password"), "x".repeat(1024)).unwrap();
+    fs::write(home.path("sevdesk-password"), password).unwrap();
     Smtp::new(&settings.forwarding[0], &Stop::new())
         .unwrap()
         .send(
@@ -563,61 +589,154 @@ fn smtp_rejects_an_extra_reply_before_the_end_of_data() {
 }
 
 #[test]
+fn smtp_does_not_finish_data_with_unsolicited_input() {
+    let peer = SmtpPeer::start(|_, stage| match stage {
+        Stage::Body => Action::DuringBody("250 premature\r\n"),
+        Stage::End => Action::Reply("550 rejected\r\n"),
+        _ => Action::Normal,
+    });
+    let bytes = vec![b'x'; 4 * 1024 * 1024];
+    let error = direct(peer.port, 2, "ca.pem", None, &bytes, &Stop::new()).unwrap_err();
+    assert_eq!(error.disposition, SendDisposition::Transient);
+    assert!(
+        matches!(
+            error.cause,
+            SendCause::Connection(hex_application::MailError::Connection {
+                during: "SMTP end of DATA",
+                cause: hex_application::ConnectionCause::Protocol,
+            })
+        ),
+        "{error:?}"
+    );
+    peer.reached(Stage::Closed);
+    assert!(
+        peer.submissions.try_recv().is_err(),
+        "peer received the DATA marker"
+    );
+}
+
+#[test]
+fn smtp_stop_interrupts_a_pending_loopback_connect() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    // Reduce the accept queue; keep it full without ever accepting.
+    // SAFETY: the live listener owns this TCP descriptor.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
+    let addr = listener.local_addr().unwrap();
+    let mut queued = Vec::new();
+    for _ in 0..32 {
+        match TcpStream::connect_timeout(&addr, Duration::from_millis(100)) {
+            Ok(socket) => queued.push(socket),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => break,
+            Err(error) => panic!("filling loopback backlog: {error}"),
+        }
+    }
+    assert!(queued.len() < 32, "loopback accept queue did not fill");
+    let (home, settings) = direct_settings(addr.port(), 3, "ca.pem");
+    let stop = Stop::new();
+    let smtp = Smtp::new(&settings.forwarding[0], &stop).unwrap();
+    thread::scope(|scope| {
+        let (sent, result) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let _ = sent.send(smtp.send(
+                document_id(),
+                &Document {
+                    kind: DocumentType::Pdf,
+                    name: None,
+                    bytes: PDF.into(),
+                },
+                OccurredAt::from_unix_millis(0),
+            ));
+        });
+        assert!(
+            matches!(
+                result.recv_timeout(Duration::from_millis(150)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "connection was not pending"
+        );
+        stop.trigger();
+        let error = result
+            .recv_timeout(Duration::from_secs(1))
+            .expect("Stop did not interrupt the pending connect")
+            .unwrap_err();
+        assert_eq!(error.disposition, SendDisposition::Transient);
+        assert!(matches!(
+            error.cause,
+            SendCause::Connection(hex_application::MailError::Stopped)
+        ));
+    });
+    drop(home);
+}
+
+#[test]
 fn smtp_classifies_scripted_faults_at_every_reply_stage() {
     use SendDisposition::{Rejected, Transient, Unauthorized, Uncertain};
+    let long_line: &str = format!("250 {}\r\n", "x".repeat(507)).leak();
+    let long_reply: &str =
+        (format!("250-{}\r\n", "x".repeat(500)).repeat(33) + "250 end\r\n").leak();
+    let protocol = "unexpected server response";
     thread::scope(|scope| {
-        for stage in [
-            Stage::Greeting,
-            Stage::Ehlo,
-            Stage::Auth,
-            Stage::Mail,
-            Stage::Rcpt,
-            Stage::Data,
-            Stage::End,
+        for (stage, name, unexpected) in [
+            (Stage::Greeting, "SMTP greeting", 250),
+            (Stage::Ehlo, "SMTP EHLO", 220),
+            (Stage::Auth, "SMTP AUTH", 250),
+            (Stage::Mail, "SMTP MAIL FROM", 354),
+            (Stage::Rcpt, "SMTP RCPT TO", 354),
+            (Stage::Data, "SMTP DATA", 250),
+            (Stage::End, "SMTP end of DATA", 354),
         ] {
             scope.spawn(move || {
-                for (action, expected) in [
-                    (Action::Reply("451 SENTINEL-smtp-reply\r\n"), Transient),
+                let last = stage == Stage::End;
+                let lost = if last { Uncertain } else { Transient };
+                let refused = if stage == Stage::Auth {
+                    Unauthorized
+                } else {
+                    Rejected
+                };
+                let reply = |code: u16| format!("{name}: reply {code}");
+                let failed = |cause| format!("cannot {name}: {cause}");
+                let wrong_class: &str = format!("{unexpected} SENTINEL-smtp-reply\r\n").leak();
+                for (action, disposition, cause) in [
+                    (
+                        Action::Reply("451 SENTINEL-smtp-reply\r\n"),
+                        Transient,
+                        reply(451),
+                    ),
                     (
                         Action::Reply("535 SENTINEL-smtp-reply\r\n"),
-                        if stage == Stage::Auth {
-                            Unauthorized
-                        } else {
-                            Rejected
-                        },
+                        refused,
+                        reply(535),
                     ),
-                    (
-                        Action::Close,
-                        if stage == Stage::End {
-                            Uncertain
-                        } else {
-                            Transient
-                        },
-                    ),
-                    (
-                        Action::Hold,
-                        if stage == Stage::End {
-                            Uncertain
-                        } else {
-                            Transient
-                        },
-                    ),
+                    (Action::Reply(wrong_class), lost, reply(unexpected)),
+                    (Action::Close, lost, failed("closed by the server")),
+                    (Action::Hold, lost, failed("timed out")),
                     (
                         Action::Reply("250-SENTINEL-smtp-reply\r\n251 wrong continuation\r\n"),
-                        if stage == Stage::End {
-                            Uncertain
-                        } else {
-                            Transient
-                        },
+                        lost,
+                        failed(protocol),
                     ),
+                    (Action::Reply(long_line), lost, failed(protocol)),
+                    (Action::Reply(long_reply), lost, failed(protocol)),
+                    (Action::Reply("2x0 digits\r\n"), lost, failed(protocol)),
+                    (Action::Reply("650 class\r\n"), lost, failed(protocol)),
+                    (Action::Reply("250_separator\r\n"), lost, failed(protocol)),
+                    (Action::Reply("250 bare\nLF\r\n"), lost, failed(protocol)),
                 ] {
                     let peer = SmtpPeer::start(
                         move |_, at| if at == stage { action } else { Action::Normal },
                     );
                     let error =
                         direct(peer.port, 1, "ca.pem", None, PDF, &Stop::new()).unwrap_err();
-                    assert_eq!(error.disposition, expected, "{stage:?}: {error}");
-                    assert!(!format!("{error} {error:?}").contains(SERVER_TEXT));
+                    let suffix = if disposition == Uncertain {
+                        " (acceptance uncertain)"
+                    } else {
+                        ""
+                    };
+                    assert_eq!(
+                        (error.disposition, error.to_string()),
+                        (disposition, cause + suffix)
+                    );
+                    assert!(!format!("{error:?}").contains(SERVER_TEXT));
                 }
             });
         }
@@ -625,9 +744,107 @@ fn smtp_classifies_scripted_faults_at_every_reply_stage() {
 }
 
 #[test]
+fn smtp_accepts_any_positive_final_reply_whatever_quit_gets() {
+    for (stage, action) in [
+        (Stage::End, Action::Reply("250\r\n")),
+        (Stage::End, Action::Reply("251 queued elsewhere\r\n")),
+        (Stage::Quit, Action::Reply("502 refused\r\n")),
+        (Stage::Quit, Action::Close),
+    ] {
+        let peer = SmtpPeer::start(move |_, at| if at == stage { action } else { Action::Normal });
+        direct(peer.port, 1, "ca.pem", None, PDF, &Stop::new()).unwrap();
+        peer.reached(stage);
+    }
+}
+
+#[test]
+fn smtp_refuses_unusable_password_and_ca_files_promptly() {
+    use std::os::unix::ffi::OsStrExt;
+
+    type Spoil = fn(&Path, &Path);
+    let cases: [(&str, Spoil); 5] = [
+        ("PasswordFileNotPrivate", |password, _| {
+            fs::set_permissions(password, fs::Permissions::from_mode(0o640)).unwrap();
+        }),
+        ("PasswordFileNotPrivate", |password, _| {
+            let real = password.with_extension("real");
+            fs::rename(password, &real).unwrap();
+            std::os::unix::fs::symlink(real, password).unwrap();
+        }),
+        ("InvalidPassword", |password, _| {
+            fs::write(password, "two\nlines").unwrap();
+        }),
+        ("InvalidCaFile", |_, ca| {
+            fs::remove_file(ca).unwrap();
+            let name = std::ffi::CString::new(ca.as_os_str().as_bytes()).unwrap();
+            // SAFETY: a valid NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        }),
+        ("InvalidCaFile", |_, ca| {
+            fs::write(ca, "no certificate").unwrap();
+        }),
+    ];
+    for (expected, spoil) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.pem");
+        fs::copy(fixture("ca.pem"), &ca).unwrap();
+        let (home, settings) = direct_settings(1, 1, ca.to_str().unwrap());
+        assert!(Smtp::new(&settings.forwarding[0], &Stop::new()).is_ok());
+        spoil(&home.path("sevdesk-password"), &ca);
+        let (send, result) = std::sync::mpsc::channel();
+        // Not joined: opening a FIFO could block forever.
+        thread::spawn(move || {
+            let error = Smtp::new(&settings.forwarding[0], &Stop::new()).err();
+            send.send(error.map(|error| format!("{error:?}"))).unwrap();
+        });
+        let error = result
+            .recv_timeout(Duration::from_secs(2))
+            .expect("setup blocked");
+        assert_eq!(error.as_deref(), Some(expected));
+    }
+}
+
+#[test]
+fn smtp_times_out_a_trickled_tls_handshake() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let peer = thread::spawn(move || {
+        let mut socket = listener.accept().unwrap().0;
+        let mut tls = ServerConnection::new(server_tls("server.pem")).unwrap();
+        while !tls.wants_write() {
+            tls.read_tls(&mut socket).unwrap();
+            tls.process_new_packets().unwrap();
+        }
+        let mut hello = Vec::new();
+        while tls.wants_write() {
+            tls.write_tls(&mut hello).unwrap();
+        }
+        let sent = hello
+            .iter()
+            .take_while(|byte| {
+                sleep(Duration::from_millis(20));
+                socket.write_all(&[**byte]).is_ok()
+            })
+            .count();
+        (sent, hello.len())
+    });
+    let start = Instant::now();
+    let error = direct(port, 1, "ca.pem", None, PDF, &Stop::new()).unwrap_err();
+    let elapsed = start.elapsed();
+    assert_eq!(error.disposition, SendDisposition::Transient);
+    assert_eq!(error.to_string(), "cannot SMTP greeting: timed out");
+    assert!(
+        (Duration::from_secs(1)..Duration::from_secs(2)).contains(&elapsed),
+        "{elapsed:?}"
+    );
+    let (sent, all) = peer.join().unwrap();
+    assert!((2..all).contains(&sent), "{sent} of {all} bytes sent");
+}
+
+#[test]
 fn smtp_never_sends_credentials_to_untrusted_or_wrong_name_peers() {
     for (leaf, ca) in [("server.pem", "other-ca.pem"), ("other-name.pem", "ca.pem")] {
-        let peer = SmtpPeer::start_as(leaf, |_, _| Action::Normal);
+        let peer = SmtpPeer::start_as(leaf, SEV_LOGIN, |_, _| Action::Normal);
         let error = direct(peer.port, 1, ca, None, PDF, &Stop::new()).unwrap_err();
         assert!(matches!(
             error.cause,
@@ -636,13 +853,8 @@ fn smtp_never_sends_credentials_to_untrusted_or_wrong_name_peers() {
                 ..
             })
         ));
-        assert_eq!(
-            peer.stages
-                .try_iter()
-                .map(|(_, stage)| stage)
-                .collect::<Vec<_>>(),
-            [Stage::Greeting]
-        );
+        let stage = || peer.stages.recv_timeout(BOUND).unwrap().1;
+        assert_eq!([stage(), stage()], [Stage::Greeting, Stage::Closed]);
     }
 }
 
@@ -661,28 +873,37 @@ fn smtp_body_write_is_bounded_and_interruptible_before_the_marker() {
         let timeout = if cancel { 20 } else { 1 };
         let port = peer.port;
         thread::scope(|scope| {
-            let send = scope.spawn(|| direct(port, timeout, "ca.pem", None, &bytes, &stop));
-            peer.reached(Stage::Body);
+            // One Stop ends every blocked send.
+            let sends: Vec<_> = (0..if cancel { 2 } else { 1 })
+                .map(|_| scope.spawn(|| direct(port, timeout, "ca.pem", None, &bytes, &stop)))
+                .collect();
+            for _ in &sends {
+                peer.reached(Stage::Body);
+            }
             let start = Instant::now();
             if cancel {
+                sleep(Duration::from_millis(300)); // until both writes block
+                assert!(sends.iter().all(|send| !send.is_finished()));
                 stop.trigger();
             }
-            let error = send.join().unwrap().unwrap_err();
-            assert!(start.elapsed() < Duration::from_secs(4));
-            assert_eq!(error.disposition, SendDisposition::Transient);
-            if cancel {
-                assert!(matches!(
-                    error.cause,
-                    SendCause::Connection(hex_application::MailError::Stopped)
-                ));
-            } else {
-                assert!(matches!(
-                    error.cause,
-                    SendCause::Connection(hex_application::MailError::Connection {
-                        cause: hex_application::ConnectionCause::TimedOut,
-                        ..
-                    })
-                ));
+            for send in sends {
+                let error = send.join().unwrap().unwrap_err();
+                assert!(start.elapsed() < Duration::from_secs(4));
+                assert_eq!(error.disposition, SendDisposition::Transient);
+                if cancel {
+                    assert!(matches!(
+                        error.cause,
+                        SendCause::Connection(hex_application::MailError::Stopped)
+                    ));
+                } else {
+                    assert!(matches!(
+                        error.cause,
+                        SendCause::Connection(hex_application::MailError::Connection {
+                            cause: hex_application::ConnectionCause::TimedOut,
+                            ..
+                        })
+                    ));
+                }
             }
         });
         assert!(peer.submissions.try_recv().is_err());
