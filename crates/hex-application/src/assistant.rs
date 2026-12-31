@@ -41,6 +41,8 @@ impl ChatRequest {
 pub const UNRECORDED_OUTCOME: &str =
     "No result was recorded; the call may or may not have taken effect.";
 
+// Raising either limit requires a Conversation schema upgrade; raising ATTEMPTS also
+// requires updating the reservation predicate in the store's count_attempt.
 const ATTEMPTS: u32 = 4;
 const TURNS: u32 = 8;
 const STORE_RECOVERY: Duration = Duration::from_secs(30);
