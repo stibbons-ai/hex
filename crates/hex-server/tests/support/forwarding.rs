@@ -673,6 +673,8 @@ fn smtp_small_message_literal_and_filenames_round_trip_without_injection() {
     let long = format!("{}-café-\r\n\".pdf", "😀".repeat(350));
     for name in [
         Some("x\r\nBcc: extra@example.test\\\".pdf"),
+        Some(r#"x"; filename="other.pdf"#),
+        Some(r"a\b.pdf"),
         Some("café.pdf"),
         Some(long.as_str()),
         None,
@@ -681,6 +683,11 @@ fn smtp_small_message_literal_and_filenames_round_trip_without_injection() {
         let message = peer.next();
         assert_envelope(&message, SEV, "sevdesk");
         assert!(!message.message.windows(5).any(|line| line == b"\nBcc:"));
+        if name.is_some() {
+            let raw = std::str::from_utf8(&message.message).unwrap();
+            assert!(raw.contains("\r\n filename*0*="), "{name:?}");
+            assert!(!raw.contains("filename="), "{name:?}");
+        }
         let expected = name
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{}.pdf", document_id()));
@@ -899,6 +906,12 @@ fn smtp_classifies_scripted_faults_at_every_reply_stage() {
                     (Action::Reply("650 class\r\n"), lost, failed(protocol)),
                     (Action::Reply("250_separator\r\n"), lost, failed(protocol)),
                     (Action::Reply("250 bare\nLF\r\n"), lost, failed(protocol)),
+                    (Action::Reply("250 bad\0text\r\n"), lost, failed(protocol)),
+                    (
+                        Action::Reply("250-bad\0text\r\n250 OK\r\n"),
+                        lost,
+                        failed(protocol),
+                    ),
                 ] {
                     let peer = SmtpPeer::start(
                         move |_, at| if at == stage { action } else { Action::Normal },

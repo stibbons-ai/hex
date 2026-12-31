@@ -229,8 +229,8 @@ pub(crate) enum Policy {
     /// [`Stop`] waits for a running name resolution or connect attempt; a write is bounded
     /// only by the socket's timeout.
     Blocking,
-    /// [`Stop`] ends a running name resolution or connect attempt; every write also keeps
-    /// the current [`Budget`].
+    /// [`Stop`] ends the caller's wait for name resolution or connection; the running step
+    /// finishes on its own thread. Every write also keeps the current [`Budget`].
     Interruptible,
 }
 
