@@ -1555,6 +1555,63 @@ fn an_accept_failure_is_acknowledged_and_apologizes_once_without_asking_the_mode
 }
 
 #[test]
+fn a_retryable_acceptance_apology_failure_is_not_retried() {
+    let ws = WsPeer::start();
+    let (release, released) = std::sync::mpsc::channel();
+    let released = Mutex::new(Some(released));
+    let (second_post, second_posted) = std::sync::mpsc::channel();
+    let peer = HttpPeer::scripted(ws.port, move |request| {
+        if request.path == "/api/chat.postMessage" {
+            if request.body["thread_ts"] == "1.1"
+                && let Some(released) = released.lock().unwrap().take()
+            {
+                released.recv_timeout(Duration::from_secs(8)).unwrap();
+                return Some((503, json!({})));
+            }
+            if request.body["thread_ts"] == "2.1" {
+                second_post.send(()).unwrap();
+            }
+        }
+        None
+    });
+    let home = Home::default();
+    let config = home.configure(peer.port, |c| c);
+    damage_freelist(&home);
+    let service = home.spawn(&config, &TOKENS);
+    let mut slack = ws.next();
+    let long = format!("QUESTION-{}", "x".repeat(8192));
+    slack.dm(USER, &long, "1.1", None);
+    peer.wait_for("/api/chat.postMessage", 1);
+    slack.dm(USER, &long, "2.1", None);
+    release.send(()).unwrap();
+    second_posted.recv_timeout(Duration::from_secs(15)).unwrap();
+    service.stop();
+
+    let posts: Vec<_> = peer
+        .seen("/api/chat.postMessage")
+        .into_iter()
+        .map(|post| post.body)
+        .collect();
+    assert_eq!(
+        posts,
+        [
+            json!({"channel":DM,"thread_ts":"1.1","text":FAILURE_REPLY}),
+            json!({"channel":DM,"thread_ts":"2.1","text":FAILURE_REPLY}),
+        ]
+    );
+    assert!(peer.seen("/v1/messages").is_empty());
+    let log = home.stderr();
+    assert_clean(&log);
+    let error =
+        "hex-server: slack: acceptance apology posting unconfirmed: channel answered HTTP 503";
+    assert_eq!(
+        log.lines().filter(|line| *line == error).count(),
+        1,
+        "{log}"
+    );
+}
+
+#[test]
 fn a_storage_failure_posts_only_the_apology_and_logs_a_safe_cause() {
     let ws = WsPeer::start();
     let peer = HttpPeer::start(ws.port);
