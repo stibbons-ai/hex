@@ -1474,7 +1474,13 @@ fn held_apology_or_answer_does_not_delay_another_conversation() {
 
 #[test]
 fn events_without_an_envelope_id_are_ignored_before_acceptance() {
-    for (accept_fails, null_id) in [(false, false), (true, false), (false, true)] {
+    for (accept_fails, envelope_id) in [
+        (false, None),
+        (true, None),
+        (false, Some(Value::Null)),
+        (false, Some(json!(""))),
+        (true, Some(json!(""))),
+    ] {
         let ws = WsPeer::start();
         let (post, posted) = mpsc::channel();
         let peer = HttpPeer::scripted(ws.port, move |request| {
@@ -1504,8 +1510,8 @@ fn events_without_an_envelope_id_are_ignored_before_acceptance() {
                 },
             },
         });
-        if null_id {
-            envelope["envelope_id"] = Value::Null;
+        if let Some(id) = envelope_id {
+            envelope["envelope_id"] = id;
         }
         slack
             .socket

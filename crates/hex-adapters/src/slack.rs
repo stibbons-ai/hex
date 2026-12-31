@@ -578,7 +578,7 @@ impl SocketMode<'_> {
             return Ok(Handled::Other);
         };
         let is_event = envelope.kind.as_deref() == Some("events_api");
-        if is_event && envelope.envelope_id.is_none() {
+        if is_event && envelope.envelope_id.as_deref().is_none_or(str::is_empty) {
             diagnose!("hex-server: slack: event without an envelope ID ignored");
             return Ok(Handled::Other);
         }
