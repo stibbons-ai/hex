@@ -1,9 +1,8 @@
-//! Delivery outcomes in a SQLite file: each accepted delivery's exact raw email with its
-//! Intake, each refused delivery's failure, and an append-only event table.
+//! Delivery outcomes in a SQLite file: each Intake's original raw email, its repeat
+//! deliveries, each refused delivery's failure, and an append-only event table.
 //!
-//! An outcome and its event commit in one transaction, so stored bytes without their
-//! Intake, or the reverse, never exist. A source and delivery have at most one outcome. Like
-//! the operation ledger, one process at a time holds the file's exclusive lock.
+//! New Intakes and refusals commit with their events; repeat deliveries only link to an Intake.
+//! A source and delivery have at most one outcome. One process holds the file's exclusive lock.
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -23,14 +22,16 @@ use crate::private_state::private_file;
 /// The file's name inside the state directory.
 pub const FILE: &str = "intake.sqlite";
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = "
 CREATE TABLE intakes (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     -- The current attempt; a retry (#86) replaces it.
     run BLOB NOT NULL UNIQUE CHECK (length(run) = 16),
-    state TEXT NOT NULL CHECK (state IN ('pending')),
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'extracted', 'failed')),
+    cause TEXT CHECK (cause IN ('no-documents', 'unreadable-email'))
+        CHECK ((state = 'failed') = (cause IS NOT NULL)),
     source TEXT NOT NULL,
     uid_validity INTEGER NOT NULL CHECK (uid_validity BETWEEN 1 AND 4294967295),
     uid INTEGER NOT NULL CHECK (uid BETWEEN 1 AND 4294967295),
@@ -39,6 +40,7 @@ CREATE TABLE intakes (
     accepted_at INTEGER NOT NULL CHECK (accepted_at >= 0),
     UNIQUE (source, uid_validity, uid)
 ) STRICT;
+CREATE INDEX pending_intakes ON intakes(state) WHERE state = 'pending';
 CREATE TABLE acceptance_failures (
     run BLOB PRIMARY KEY CHECK (length(run) = 16),
     source TEXT NOT NULL,
@@ -59,25 +61,22 @@ CREATE TABLE intake_events (
     occurred_at INTEGER NOT NULL CHECK (occurred_at >= 0),
     CHECK ((kind = 'accepted') = (intake IS NOT NULL))
 ) STRICT;
+CREATE TABLE repeat_deliveries (
+    source TEXT NOT NULL,
+    uid_validity INTEGER NOT NULL CHECK (uid_validity BETWEEN 1 AND 4294967295),
+    uid INTEGER NOT NULL CHECK (uid BETWEEN 1 AND 4294967295),
+    intake BLOB NOT NULL REFERENCES intakes (id),
+    recorded_at INTEGER NOT NULL CHECK (recorded_at >= 0),
+    PRIMARY KEY (source, uid_validity, uid)
+) STRICT;
 CREATE TRIGGER intake_events_never_change BEFORE UPDATE ON intake_events
 BEGIN SELECT RAISE(ABORT, 'intake events are immutable'); END;
 CREATE TRIGGER intake_events_never_vanish BEFORE DELETE ON intake_events
 BEGIN SELECT RAISE(ABORT, 'intake events are immutable'); END;
-PRAGMA user_version = 1;
+PRAGMA user_version = 3;
 ";
 
-const UPGRADE_V1: &str = "
-ALTER TABLE intakes DROP COLUMN state;
-ALTER TABLE intakes ADD COLUMN state TEXT NOT NULL DEFAULT 'pending'
-    CHECK (state IN ('pending', 'extracted', 'failed'));
-ALTER TABLE intakes ADD COLUMN cause TEXT
-    CHECK (cause IN ('no-documents', 'unreadable-email'))
-    CHECK ((state = 'failed') = (cause IS NOT NULL));
-CREATE INDEX pending_intakes ON intakes(state) WHERE state = 'pending';
-PRAGMA user_version = 2;
-";
-
-/// A stored accepted delivery: its Intake state and exact raw email.
+/// A stored Intake with its original delivery and exact raw email.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredIntake {
     pub id: IntakeId,
@@ -112,17 +111,16 @@ impl SqliteIntakeStore {
     /// [`Self::open`] for the account `owner`; only tests name another.
     fn open_as(dir: &Path, owner: u32) -> Result<Self, LedgerError> {
         let path = private_file(dir, FILE, owner)?;
+        let connection =
+            open_exclusive(&path, SCHEMA, SCHEMA_VERSION, None).map_err(|error| match error {
+                LedgerError::UnsupportedSchema {
+                    found: found @ (1 | 2),
+                    expected,
+                } => LedgerError::ObsoleteIntakeSchema { found, expected },
+                other => other,
+            })?;
         Ok(Self {
-            connection: Mutex::new(open_exclusive(
-                &path,
-                SCHEMA,
-                SCHEMA_VERSION,
-                Some(|connection| {
-                    connection
-                        .execute_batch(UPGRADE_V1)
-                        .map_err(storage("upgrade the schema"))
-                }),
-            )?),
+            connection: Mutex::new(connection),
         })
     }
 
@@ -132,7 +130,7 @@ impl SqliteIntakeStore {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Every accepted delivery of `source` with its raw email, oldest first.
+    /// Every Intake first accepted from `source` with its raw email, oldest first.
     pub fn intakes(&self, source: &MailSource) -> Result<Vec<StoredIntake>, LedgerError> {
         let during = "list intakes";
         let connection = self.connection();
@@ -253,8 +251,12 @@ fn recorded(
     let key = (source.as_str(), delivery.validity.get(), delivery.uid.get());
     let mut accepted = tx
         .prepare(
-            "SELECT id, run, category FROM intakes
-             WHERE source = ?1 AND uid_validity = ?2 AND uid = ?3",
+            "SELECT id, run, category, 0 FROM intakes
+             WHERE source = ?1 AND uid_validity = ?2 AND uid = ?3
+             UNION ALL
+             SELECT i.id, i.run, i.category, 1 FROM repeat_deliveries AS r
+             JOIN intakes AS i ON i.id = r.intake
+             WHERE r.source = ?1 AND r.uid_validity = ?2 AND r.uid = ?3",
         )
         .map_err(storage(during))?;
     let mut rows = accepted.query(key).map_err(storage(during))?;
@@ -264,6 +266,7 @@ fn recorded(
             intake: id(column(0)?, IntakeId::from_bytes, "intake id")?,
             run: id(column(1)?, RunId::from_bytes, "run id")?,
             category: category(column(2)?)?,
+            repeat: row.get(3).map_err(storage(during))?,
         }));
     }
     let mut failed = tx
@@ -321,8 +324,8 @@ fn append_event(
 }
 
 impl SqliteIntakeStore {
-    /// Runs `insert` and appends its event in one transaction, unless the delivery already has
-    /// an outcome, which is returned instead.
+    /// Returns an existing delivery outcome or runs `insert` in one transaction.
+    /// `insert` appends its own event where due; a repeat delivery has none.
     fn record(
         &self,
         during: &'static str,
@@ -360,14 +363,43 @@ impl IntakeStore for SqliteIntakeStore {
     ) -> Result<Recorded, LedgerError> {
         let during = "accept the email";
         let IntakeAccepted {
-            id,
+            id: event_id,
             intake,
             run,
             delivery,
-            category,
+            category: new_category,
             at,
         } = *accepted;
         self.record(during, source, delivery, |tx| {
+            let mut known = tx
+                .prepare("SELECT run, category FROM intakes WHERE id = ?1")
+                .map_err(storage(during))?;
+            let mut rows = known.query([intake.to_bytes()]).map_err(storage(during))?;
+            if let Some(row) = rows.next().map_err(storage(during))? {
+                let run = id(
+                    row.get_ref(0).map_err(storage(during))?,
+                    RunId::from_bytes,
+                    "run id",
+                )?;
+                let category = category(row.get_ref(1).map_err(storage(during))?)?;
+                tx.execute(
+                    "INSERT INTO repeat_deliveries VALUES (?1, ?2, ?3, ?4, ?5)",
+                    (
+                        source.as_str(),
+                        delivery.validity.get(),
+                        delivery.uid.get(),
+                        intake.to_bytes(),
+                        millis(at)?,
+                    ),
+                )
+                .map_err(storage(during))?;
+                return Ok(Recorded::Accepted {
+                    intake,
+                    run,
+                    category,
+                    repeat: true,
+                });
+            }
             tx.execute(
                 "INSERT INTO intakes
                      (id, run, state, source, uid_validity, uid, category, raw, accepted_at)
@@ -378,17 +410,18 @@ impl IntakeStore for SqliteIntakeStore {
                     source.as_str(),
                     delivery.validity.get(),
                     delivery.uid.get(),
-                    category.as_str(),
+                    new_category.as_str(),
                     raw,
                     millis(at)?,
                 ),
             )
             .map_err(storage(during))?;
-            append_event(tx, during, "accepted", Some(intake), (id, run, at))?;
+            append_event(tx, during, "accepted", Some(intake), (event_id, run, at))?;
             Ok(Recorded::Accepted {
                 intake,
                 run,
-                category,
+                category: new_category,
+                repeat: false,
             })
         })
     }

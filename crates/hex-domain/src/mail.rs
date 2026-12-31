@@ -113,7 +113,7 @@ impl fmt::Display for MailDelivery {
 /// Where a delivery goes once its outcome is recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placement {
-    /// Durably accepted as pending Intake work.
+    /// The delivery is durably recorded for a new or already known Intake.
     Accepted,
     /// Definitively refused; its failure is recorded.
     Failed,

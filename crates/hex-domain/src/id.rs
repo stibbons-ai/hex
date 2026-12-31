@@ -18,6 +18,7 @@
 //! # let _ = event;
 //! ```
 
+use std::borrow::Cow;
 use std::fmt;
 use std::marker::PhantomData;
 use std::str::FromStr;
@@ -170,11 +171,10 @@ uuid_id!(
     version = 7
 );
 uuid_id!(
-    /// One Intake's logical work, stable across its attempts.
-    // shortcut: generated per delivery; #88 derives it from the email's identity instead.
+    /// One Intake's logical work, stable across deliveries and attempts.
     IntakeId,
     prefix = "intake",
-    version = 7
+    version = 5
 );
 uuid_id!(
     /// One immutable recorded event.
@@ -281,11 +281,185 @@ impl RunId {
     }
 }
 
+/// Fixed forever: changing this namespace renames every Intake.
+const INTAKE_NAMESPACE: Uuid = Uuid::from_u128(0x4e3aaf0e_6a7b_480a_8634_759702e2eb15);
+
 impl IntakeId {
-    /// A new Intake identity.
-    pub fn generate() -> Self {
-        Self(Uuid::now_v7())
+    /// UUIDv5 of `01 || id` when exactly one Message-ID field exists and its value is
+    /// usable. Strip one optional bracket pair and any surrounding SP/TAB and comments.
+    /// Comments must balance, may nest, and a backslash quotes the next byte. Bare IDs
+    /// allow no comments. The ID must be valid UTF-8; keep its exact bytes without
+    /// case folding or Unicode normalization. An ID ending in a domain literal
+    /// takes precedence: a nonempty left part of visible ASCII other than `<>()`
+    /// or non-ASCII characters, the first `@`, then `[` and zero or more RFC 5322
+    /// dtext ASCII bytes (0x21–0x5A or 0x5E–0x7E) or non-ASCII characters, then `]`.
+    /// Otherwise require visible ASCII other than `<>()` or non-ASCII characters,
+    /// with nonempty parts around the last `@`.
+    ///
+    /// Headers end at the first empty line. LF (with an optional preceding CR) ends a
+    /// line; SP/TAB at the start continues a field by dropping only the line end.
+    /// A field name before the first colon is ASCII case-insensitive, ignoring trailing
+    /// SP/TAB; values are trimmed of SP/TAB. Without a separator the body is empty.
+    ///
+    /// Otherwise the name is `02`, then Date, From, Subject in that order: for each,
+    /// a u32 big-endian field count followed by u32 big-endian length and trimmed value
+    /// of each occurrence in wire order. Append UUIDv5 in this namespace of the exact
+    /// body bytes. Hashing the body separately avoids copying it.
+    pub fn derive(raw: &[u8]) -> Self {
+        let mut rest = raw;
+        let mut body = &[][..];
+        let mut seen_id = false;
+        let mut message_id = None;
+        let mut fallback = [(0_u32, Vec::new()), (0, Vec::new()), (0, Vec::new())];
+        while let Some(line) = take_line(&mut rest) {
+            if line.is_empty() {
+                body = rest;
+                break;
+            }
+            if line.starts_with(b" ") || line.starts_with(b"\t") {
+                continue;
+            }
+            let Some(colon) = line.iter().position(|&b| b == b':') else {
+                continue;
+            };
+            let name = trim_blanks_end(&line[..colon]);
+            let is_id = name.eq_ignore_ascii_case(b"Message-ID");
+            let field = [b"Date".as_slice(), b"From", b"Subject"]
+                .iter()
+                .position(|candidate| name.eq_ignore_ascii_case(candidate));
+            if !is_id && field.is_none() {
+                continue;
+            }
+            let mut value = Cow::Borrowed(&line[colon + 1..]);
+            while rest.first().is_some_and(|&b| is_blank(b))
+                && let Some(line) = take_line(&mut rest)
+            {
+                value.to_mut().extend_from_slice(line);
+            }
+            if is_id {
+                message_id = if seen_id { None } else { Some(value) };
+                seen_id = true;
+            } else if let Some(field) = field {
+                let (count, fields) = &mut fallback[field];
+                *count += 1;
+                let value = trim_blanks(&value);
+                let length = u32::try_from(value.len()).expect("mail fits in a u32");
+                fields.extend_from_slice(&length.to_be_bytes());
+                fields.extend_from_slice(value);
+            }
+        }
+
+        let mut name = Vec::new();
+        if let Some(id) = message_id.as_deref().and_then(usable_message_id) {
+            name.push(1);
+            name.extend_from_slice(id);
+        } else {
+            name.push(2);
+            for (count, fields) in fallback {
+                name.extend_from_slice(&count.to_be_bytes());
+                name.extend_from_slice(&fields);
+            }
+            name.extend_from_slice(Uuid::new_v5(&INTAKE_NAMESPACE, body).as_bytes());
+        }
+        Self(Uuid::new_v5(&INTAKE_NAMESPACE, &name))
     }
+}
+
+fn take_line<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let line = rest.split_inclusive(|&b| b == b'\n').next()?;
+    *rest = &rest[line.len()..];
+    Some(
+        line.strip_suffix(b"\n")
+            .map_or(line, |line| line.strip_suffix(b"\r").unwrap_or(line)),
+    )
+}
+
+fn is_blank(b: u8) -> bool {
+    matches!(b, b' ' | b'\t')
+}
+
+fn trim_blanks(value: &[u8]) -> &[u8] {
+    let trimmed = value
+        .iter()
+        .position(|&b| !is_blank(b))
+        .map_or(&[][..], |start| &value[start..]);
+    trim_blanks_end(trimmed)
+}
+
+fn trim_blanks_end(value: &[u8]) -> &[u8] {
+    value
+        .iter()
+        .rposition(|&b| !is_blank(b))
+        .map_or(&[][..], |end| &value[..=end])
+}
+
+fn skip_id_comments(mut value: &[u8]) -> Option<&[u8]> {
+    let mut depth = 0_usize;
+    while let Some((&byte, rest)) = value.split_first() {
+        value = match byte {
+            b'(' => {
+                depth += 1;
+                rest
+            }
+            b')' if depth > 0 => {
+                depth -= 1;
+                rest
+            }
+            b'\\' if depth > 0 => rest.split_first()?.1,
+            _ if depth > 0 || is_blank(byte) => rest,
+            _ => return Some(value),
+        };
+    }
+    (depth == 0).then_some(value)
+}
+
+fn plain_id_byte(b: &u8) -> bool {
+    matches!(b, 0x21..=0x7e | 0x80..=0xff) && !b"<>()".contains(b)
+}
+
+fn domain_literal_end(id: &[u8]) -> Option<usize> {
+    let at = id.iter().position(|&b| b == b'@')?;
+    let literal = id[at + 1..].strip_prefix(b"[")?;
+    let close = literal
+        .iter()
+        .position(|b| !matches!(b, 0x21..=0x5a | 0x5e..=0x7e | 0x80..=0xff))?;
+    let end = at + close + 3;
+    (literal[close] == b']'
+        && at != 0
+        && id[..at].iter().all(plain_id_byte)
+        && std::str::from_utf8(&id[..end]).is_ok())
+    .then_some(end)
+}
+
+fn usable_message_id(value: &[u8]) -> Option<&[u8]> {
+    let value = trim_blanks(value);
+    let id = if value.starts_with(b"<") || value.starts_with(b"(") {
+        let bracketed = skip_id_comments(value)?.strip_prefix(b"<")?;
+        if let Some(end) = domain_literal_end(bracketed) {
+            if let Some(trailing) = bracketed[end..].strip_prefix(b">") {
+                return skip_id_comments(trailing)?
+                    .is_empty()
+                    .then_some(&bracketed[..end]);
+            }
+            // Never interpret a `>` inside a complete literal as the closing bracket.
+            if bracketed[..end].contains(&b'>') {
+                return None;
+            }
+        }
+        let end = bracketed.iter().position(|&b| b == b'>')?;
+        if !skip_id_comments(&bracketed[end + 1..])?.is_empty() {
+            return None;
+        }
+        &bracketed[..end]
+    } else {
+        if domain_literal_end(value) == Some(value.len()) {
+            return Some(value);
+        }
+        value
+    };
+    let at = id.iter().rposition(|&b| b == b'@')?;
+    (at > 0 && at + 1 < id.len() && id.iter().all(plain_id_byte) && std::str::from_utf8(id).is_ok())
+        .then_some(id)
 }
 
 impl EventId {

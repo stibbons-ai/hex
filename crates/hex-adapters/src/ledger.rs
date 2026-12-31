@@ -85,19 +85,17 @@ pub(crate) fn storage(during: &'static str) -> impl FnOnce(rusqlite::Error) -> L
 type SchemaUpgrade = fn(&Connection) -> Result<(), LedgerError>;
 
 /// Opens or creates the SQLite file at `path` and holds its exclusive lock for the connection's
-/// lifetime. Creates `schema` in a version-zero file with no schema entries, then applies
-/// `upgrade_v1` if supplied. The upgrade also runs on version-one files. Both creation and
-/// upgrade run inside the exclusive transaction. Refuses version-zero files with schema
-/// entries and versions other than those handled above or the expected `version`. Refusal
-/// writes no database or WAL bytes, though SQLite can roll back an interrupted rollback
-/// journal transaction while opening the file.
+/// lifetime. Creates `schema` only in a zero-byte version-zero file and applies `upgrade_v1`,
+/// if supplied, after creation or on a version-one file. Both run in the exclusive transaction.
+/// Otherwise accepts only the expected `version`. Refusal writes no database or WAL bytes,
+/// though SQLite can roll back an interrupted rollback-journal transaction while opening.
 pub(crate) fn open_exclusive(
     path: &Path,
     schema: &str,
     version: i64,
     upgrade_v1: Option<SchemaUpgrade>,
 ) -> Result<Connection, LedgerError> {
-    let mut connection = Connection::open(path).map_err(storage("open the state file"))?;
+    let connection = Connection::open(path).map_err(storage("open the state file"))?;
     // Refusing a file with an uncheckpointed WAL must not checkpoint it on close.
     // Even after a clean close, a WAL can contain committed data needed for backups.
     connection
@@ -115,38 +113,46 @@ pub(crate) fn open_exclusive(
             )
         })
         .map_err(storage("configure the state file"))?;
-    // Auto-vacuum must be enabled before creating any tables.
-    if connection
+    // Auto-vacuum must be enabled before creating any tables. SQLite sets its
+    // connection flags when preparing the pragma; stepping it can write the header.
+    let empty = connection
         .pragma_query_one::<i64>(None, "page_count")
         .map_err(storage("read the state file size"))?
-        == 0
-    {
-        connection
-            .execute_batch("PRAGMA auto_vacuum = INCREMENTAL")
-            .map_err(storage("configure the state file"))?;
-    }
+        == 0;
+    let mut auto_vacuum = empty
+        .then(|| connection.prepare("PRAGMA auto_vacuum = INCREMENTAL"))
+        .transpose()
+        .map_err(storage("configure the state file"))?;
     // A write transaction takes the exclusive lock, which then stays held.
-    let tx = connection
-        .transaction_with_behavior(TransactionBehavior::Exclusive)
+    let tx = Transaction::new_unchecked(&connection, TransactionBehavior::Exclusive)
         .map_err(storage("lock the state file"))?;
     let found: i64 = tx
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(storage("read the schema version"))?;
     if found == 0 {
-        if tx
-            .query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema)", [], |row| {
-                row.get::<_, bool>(0)
-            })
-            .map_err(storage("check for an empty schema"))?
+        // An empty schema can still have a database header; check after journal recovery.
+        if std::fs::metadata(path)
+            .map_err(|_| LedgerError::Storage {
+                during: "inspect the state file",
+                cause: StorageCause::Io,
+            })?
+            .len()
+            != 0
         {
             return Err(LedgerError::UnsupportedSchema {
                 found,
                 expected: version,
             });
         }
+        if let Some(pragma) = &mut auto_vacuum {
+            pragma
+                .execute([])
+                .map_err(storage("configure the state file"))?;
+        }
         tx.execute_batch(schema)
             .map_err(storage("create the schema"))?;
     }
+    drop(auto_vacuum);
     if let Some(upgrade) = upgrade_v1.filter(|_| matches!(found, 0 | 1)) {
         upgrade(&tx)?;
     } else if found != 0 && found != version {

@@ -256,7 +256,7 @@ mod tests {
             0
         );
 
-        let id = DocumentId::derive(IntakeId::generate(), PartPosition::new(0));
+        let id = DocumentId::derive(IntakeId::derive(b"document"), PartPosition::new(0));
         let at = OccurredAt::from_unix_millis(42);
         let document = Document {
             kind: DocumentType::Pdf,
@@ -338,7 +338,7 @@ mod tests {
         connection.execute_batch(SCHEMA).unwrap();
         upgrade_v1(&connection).unwrap();
         let store = SqliteDocumentStore { connection };
-        let id = DocumentId::derive(IntakeId::generate(), PartPosition::new(0));
+        let id = DocumentId::derive(IntakeId::derive(b"document"), PartPosition::new(0));
         let at = OccurredAt::from_unix_millis(42);
         let document = Document {
             kind: DocumentType::Pdf,

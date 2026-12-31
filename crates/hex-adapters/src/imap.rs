@@ -28,8 +28,8 @@ use crate::control::euid;
 
 /// Longest response line accepted, literals excluded.
 const MAX_LINE: usize = 1024 * 1024;
-/// Longest literal accepted outside a message body.
-const MAX_LITERAL: u64 = 64 * 1024;
+/// Extra room for the lines and bookkeeping around a fetched body.
+const BODY_OVERHEAD: u64 = 64 * 1024;
 /// Bookkeeping charged per kept line and literal on top of its bytes, so many tiny records
 /// count as the memory they take.
 const RECORD: u64 = 64;
@@ -263,17 +263,21 @@ impl<'a> ImapMailbox<'a> {
             stop: self.stop,
             _watched: watched,
             broken: false,
-            in_literal: false,
+            validity: None,
         };
-        let greeting = conn.response("connect", MAX_LITERAL, None, MAX_REPLY)?;
-        if !greeting.line.starts_with(b"* OK") {
+        let greeting = conn.response("connect", None, None, MAX_REPLY)?;
+        if greeting
+            .line
+            .strip_prefix(b"* ")
+            .and_then(|text| keyword(text, b"OK"))
+            .is_none()
+        {
             return Err(connection("connect", ConnectionCause::Protocol));
         }
         let mut session = ImapSession {
             mailbox: self,
             conn,
             tag: 0,
-            validity: None,
             idle: false,
             exists: 0,
             new_mail: false,
@@ -287,7 +291,7 @@ impl<'a> ImapMailbox<'a> {
             quoted(&self.settings.user),
             quoted(&self.password.0)
         );
-        match session.command("log in", &login, MAX_LITERAL, None)?.status {
+        match session.command("log in", &login, None)?.status {
             Status::Ok => {}
             Status::No => return Err(MailError::Authentication),
             Status::Bad => return Err(connection("log in", ConnectionCause::Protocol)),
@@ -298,15 +302,10 @@ impl<'a> ImapMailbox<'a> {
             return Err(MailError::Unsupported("MOVE"));
         }
         session.idle = capabilities.contains("IDLE");
-        let selected = session.command("select INBOX", "SELECT INBOX", MAX_LITERAL, None)?;
+        let selected = session.command("select INBOX", "SELECT INBOX", None)?;
         selected.ok("select INBOX")?;
-        session.validity = selected
-            .untagged
-            .iter()
-            .find_map(|line| response_code(line, b"* OK [UIDVALIDITY "))
-            .and_then(UidValidity::new);
-        if session.validity.is_none() {
-            return Err(connection("select INBOX", ConnectionCause::Protocol));
+        if selected.validity.is_none() {
+            return Err(session.conn.protocol("select INBOX"));
         }
         Ok(session)
     }
@@ -352,11 +351,34 @@ fn quoted(text: &str) -> String {
     out
 }
 
-/// The number in a response code such as `* OK [UIDVALIDITY 42] …`.
-fn response_code(line: &[u8], prefix: &[u8]) -> Option<u32> {
-    let rest = line.strip_prefix(prefix)?;
-    let end = rest.iter().position(|&b| b == b']')?;
-    std::str::from_utf8(&rest[..end]).ok()?.parse().ok()
+/// Only an OK status with a well-formed leading code may contain the word UIDVALIDITY
+/// or the prefix `[UIDVALIDITY`. ASCII letters, digits, `-`, `_` and `$` join words.
+/// A misspelling, including UIDVALIDITY with letters attached outside a code, can go undetected.
+fn uid_validity(line: &[u8], status: Option<&[u8]>) -> Result<Option<UidValidity>, ()> {
+    const NAME: &[u8] = b"UIDVALIDITY";
+    let parsed = (|| {
+        let code = keyword(status?, b"OK")?.strip_prefix(b"[")?;
+        let value = keyword(code, NAME)?;
+        let end = value.iter().position(|&b| b == b']')?;
+        let text = &value[end + 1..];
+        if !text.is_empty() && !text.starts_with(b" ") {
+            return None;
+        }
+        UidValidity::new(nz_number(&value[..end])?)
+    })();
+    let word_byte = |&b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'$');
+    if parsed.is_none()
+        && line.windows(NAME.len()).enumerate().any(|(start, word)| {
+            let before = line[..start].last();
+            word.eq_ignore_ascii_case(NAME)
+                && (before == Some(&b'[')
+                    || (!before.is_some_and(word_byte)
+                        && !line.get(start + NAME.len()).is_some_and(word_byte)))
+        })
+    {
+        return Err(());
+    }
+    Ok(parsed)
 }
 
 fn connection(during: &'static str, cause: ConnectionCause) -> MailError {
@@ -381,18 +403,27 @@ enum Status {
     Bad,
 }
 
-/// One untagged or continuation line with its literals in order, each with the offset in
-/// `line` just past its `{n}`.
+/// One response line, or the announcement and payload of a body FETCH.
 struct Line {
     line: Vec<u8>,
-    literals: Vec<(usize, Vec<u8>)>,
+    body: Option<Body>,
+    held: u64,
+    tagged: Option<Status>,
+    validity: Option<UidValidity>,
 }
 
-/// A command's untagged lines and tagged status.
+struct Body {
+    uid: Option<u64>,
+    bytes: Vec<u8>,
+}
+
+/// A command's untagged responses and tagged status.
 struct Reply {
     untagged: Vec<Vec<u8>>,
-    fetched: Vec<Line>,
+    fetched: Vec<Fetch>,
+    body: Option<Vec<u8>>,
     status: Status,
+    validity: Option<UidValidity>,
 }
 
 impl Reply {
@@ -447,11 +478,10 @@ struct Conn<'a> {
     budget: Budget,
     stop: &'a Stop,
     _watched: Watched<'a>,
-    /// A read was cut short; the stream position is unknown.
+    /// The connection can no longer be used.
     broken: bool,
-    /// A literal or the rest of its line is still being read: a read cut short now leaves the
-    /// stream mid-response, not merely mid-line.
-    in_literal: bool,
+    /// First value announced in the session; SELECT must itself confirm it.
+    validity: Option<UidValidity>,
 }
 
 impl Conn<'_> {
@@ -472,16 +502,16 @@ impl Conn<'_> {
         sent.map_err(|e| self.fail(during, &e))
     }
 
-    /// Reads more plaintext into the buffer within the time bounds. TLS is driven one socket
-    /// read at a time, so the bounds hold even while a single record trickles in.
-    fn fill(&mut self, during: &'static str) -> Result<(), MailError> {
+    /// Reads more plaintext within the time bounds. A probe returns false if the socket
+    /// would block. TLS is driven one read at a time, even while one record trickles in.
+    fn fill(&mut self, during: &'static str, probe: bool) -> Result<bool, MailError> {
         let mut chunk = [0u8; 16 * 1024];
         loop {
             match self.stream.conn.reader().read(&mut chunk) {
                 Ok(0) => return Err(self.closed(during)),
                 Ok(n) => {
                     self.buf.extend_from_slice(&chunk[..n]);
-                    return Ok(());
+                    return Ok(true);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(e) => return Err(self.fail(during, &e)),
@@ -496,10 +526,22 @@ impl Conn<'_> {
                 self.broken = true;
                 return Err(connection(during, ConnectionCause::TimedOut));
             }
-            let timeout = self.stream.sock.set_read_timeout(Some(remaining));
-            timeout.map_err(|e| self.fail(during, &e))?;
-            match self.stream.conn.read_tls(&mut self.stream.sock) {
+            let mode = if probe {
+                self.stream.sock.set_nonblocking(true)
+            } else {
+                self.stream.sock.set_read_timeout(Some(remaining))
+            };
+            mode.map_err(|e| self.fail(during, &e))?;
+            let read = self.stream.conn.read_tls(&mut self.stream.sock);
+            if probe {
+                self.stream
+                    .sock
+                    .set_nonblocking(false)
+                    .map_err(|e| self.fail(during, &e))?;
+            }
+            match read {
                 Ok(0) => return Err(self.closed(during)),
+                Err(e) if probe && e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
                 Ok(n) => self.budget.received(n),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(self.fail(during, &e)),
@@ -522,139 +564,188 @@ impl Conn<'_> {
         }
     }
 
-    /// One line without its CRLF.
+    /// One line without its CRLF. A bare CR or LF could hide a response, so it ends the connection.
     fn line(&mut self, during: &'static str) -> Result<Vec<u8>, MailError> {
         let mut searched = 0;
         loop {
             if let Some(end) = self.buf[searched..].windows(2).position(|w| w == b"\r\n") {
                 let end = searched + end;
+                if end > MAX_LINE || self.buf[..end].iter().any(|b| matches!(b, b'\r' | b'\n')) {
+                    self.broken = true;
+                    return Err(connection(during, ConnectionCause::Protocol));
+                }
                 let line = self.buf[..end].to_vec();
                 self.buf.drain(..end + 2);
                 return Ok(line);
             }
-            if self.buf.len() > MAX_LINE {
+            if self.buf.strip_suffix(b"\r").unwrap_or(&self.buf).len() > MAX_LINE {
                 self.broken = true;
                 return Err(connection(during, ConnectionCause::Protocol));
             }
             searched = self.buf.len().saturating_sub(1);
-            self.fill(during)?;
+            self.fill(during, false)?;
         }
     }
 
-    /// One response line with its literals, each at most `limit` bytes and all together, as
-    /// [`Line::held`], at most `room`; anything larger ends the connection unread. Only when
-    /// the larger literal is certainly the `BODY[]` of UID `body` is that
-    /// [`MailError::TooLarge`]; otherwise its framing is unexpected, which is no verdict on
-    /// any email.
+    /// One response, at most `room` bytes including bookkeeping. Only a body fetch may
+    /// read a literal, at most the requested limit. Only its known UID can yield `TooLarge`.
     fn response(
         &mut self,
         during: &'static str,
-        limit: u64,
-        body: Option<Uid>,
+        tag: Option<&str>,
+        body: Option<(Uid, u64)>,
         room: u64,
     ) -> Result<Line, MailError> {
-        let mut line = self.line(during)?;
-        let mut literals = Vec::new();
-        let mut held = RECORD + line.len() as u64;
-        loop {
-            if held > room {
-                self.broken = true;
-                return Err(connection(during, ConnectionCause::Protocol));
-            }
-            let Ok(size) = literal_size(&line) else {
-                self.broken = true;
-                return Err(connection(during, ConnectionCause::Protocol));
+        let line = self.line(during)?;
+        let (tagged, status) = if let Some(text) = line.strip_prefix(b"* ") {
+            (None, Some(text))
+        } else if line.starts_with(b"+") {
+            (None, None)
+        } else {
+            let text = tag
+                .and_then(|tag| line.strip_prefix(tag.as_bytes()))
+                .and_then(|rest| rest.strip_prefix(b" "))
+                .ok_or_else(|| self.protocol(during))?;
+            let status = if keyword(text, b"OK").is_some() {
+                Status::Ok
+            } else if keyword(text, b"NO").is_some() {
+                Status::No
+            } else if keyword(text, b"BAD").is_some() {
+                Status::Bad
+            } else {
+                return Err(self.protocol(during));
             };
-            let Some(size) = size else {
-                break;
-            };
-            literals.push((line.len(), Vec::new()));
-            held = held.saturating_add(RECORD + size);
-            if size > limit || held > room {
-                self.broken = true;
-                let partial = Line { line, literals };
-                return Err(
-                    if size > limit && body.is_some_and(|uid| partial.announces_body(uid)) {
-                        MailError::TooLarge { size }
-                    } else {
-                        connection(during, ConnectionCause::Protocol)
-                    },
-                );
-            }
-            let size = usize::try_from(size).expect("bounded by limit");
-            self.in_literal = true;
-            self.buf.reserve(size.saturating_sub(self.buf.len()));
-            while self.buf.len() < size {
-                self.fill(during)?;
-            }
-            let rest = self.buf.split_off(size);
-            let mut literal = std::mem::replace(&mut self.buf, rest);
-            // It took the buffer's whole allocation; keep only its bytes, as `held` charges.
-            literal.shrink_to_fit();
-            literals.last_mut().expect("pushed").1 = literal;
-            let more = self.line(during)?;
-            held += more.len() as u64;
-            line.extend_from_slice(&more);
-        }
-        self.in_literal = false;
-        Ok(Line { line, literals })
-    }
-}
-
-impl Line {
-    /// The memory this line is charged as: its bytes plus [`RECORD`] per line and literal.
-    fn held(&self) -> u64 {
-        self.literals
-            .iter()
-            .map(|(_, literal)| RECORD + literal.len() as u64)
-            .sum::<u64>()
-            + RECORD
-            + self.line.len() as u64
-    }
-
-    /// The index of this FETCH line's `BODY[]` literal, if the line is for `uid`.
-    fn body(&self, uid: Uid) -> Option<usize> {
-        let pairs = fetch_pairs(&self.line, &self.literals, false)?;
-        match item(&pairs, "BODY[]") {
-            Some(&Value::Literal(index))
-                if number(item(&pairs, "UID")) == Some(uid.get().into()) =>
-            {
-                Some(index)
-            }
-            _ => None,
-        }
-    }
-
-    /// Whether this FETCH line, cut at its last literal, says that literal is the `BODY[]`
-    /// of `uid`: its UID item came first.
-    fn announces_body(&self, uid: Uid) -> bool {
-        let Some(pairs) = fetch_pairs(&self.line, &self.literals, true) else {
-            return false;
+            (Some(status), Some(text))
         };
-        number(item(&pairs, "UID")) == Some(u64::from(uid.get()))
-            && pairs.last().is_some_and(|(name, value)| {
-                name.eq_ignore_ascii_case(b"BODY[]")
-                    && *value == Value::Literal(self.literals.len() - 1)
-            })
+        let validity = self.check_validity(&line, status, during)?;
+        let mut held = RECORD + line.len() as u64;
+        if held > room {
+            return Err(self.protocol(during));
+        }
+        let literal = if is_untagged_data(&line) {
+            literal_size(&line).map_err(|()| self.protocol(during))?
+        } else {
+            None
+        };
+        let Some((prefix, size)) = literal else {
+            return Ok(Line {
+                line,
+                body: None,
+                held,
+                tagged,
+                validity,
+            });
+        };
+        // A misplaced literal could swallow a UIDVALIDITY notice; a wrong size on the requested BODY[] is undetectable.
+        let (uid, limit) = body.ok_or_else(|| self.protocol(during))?;
+        let before = body_prefix(prefix).ok_or_else(|| self.protocol(during))?;
+        held = held.saturating_add(RECORD + size);
+        if size > limit || held > room {
+            return Err(
+                if size > limit && before.uid == Some(u64::from(uid.get())) {
+                    self.broken = true;
+                    MailError::TooLarge { size }
+                } else {
+                    self.protocol(during)
+                },
+            );
+        }
+        let size = usize::try_from(size).expect("bounded by limit");
+        self.buf.reserve(size.saturating_sub(self.buf.len()));
+        while self.buf.len() < size {
+            self.fill(during, false)?;
+        }
+        let rest = self.buf.split_off(size);
+        let mut bytes = std::mem::replace(&mut self.buf, rest);
+        bytes.shrink_to_fit();
+        let suffix = self.line(during)?;
+        self.check_validity(&suffix, None, during)?;
+        held = held.saturating_add(suffix.len() as u64);
+        if held > room {
+            return Err(self.protocol(during));
+        }
+        let after = if suffix == b")" {
+            Fetch::default()
+        } else {
+            let items = suffix
+                .strip_prefix(b" ")
+                .and_then(|s| s.strip_suffix(b")"))
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| self.protocol(during))?;
+            Fetch::parse(items, true).ok_or_else(|| self.protocol(during))?
+        };
+        if !before.agrees_with(&after) {
+            return Err(self.protocol(during));
+        }
+        Ok(Line {
+            line,
+            body: Some(Body {
+                uid: before.uid.or(after.uid),
+                bytes,
+            }),
+            held,
+            tagged,
+            validity,
+        })
+    }
+
+    fn check_validity(
+        &mut self,
+        line: &[u8],
+        status: Option<&[u8]>,
+        during: &'static str,
+    ) -> Result<Option<UidValidity>, MailError> {
+        let validity = uid_validity(line, status).map_err(|()| self.protocol(during))?;
+        if let Some(value) = validity
+            && *self.validity.get_or_insert(value) != value
+        {
+            return Err(self.protocol(during));
+        }
+        Ok(validity)
+    }
+
+    fn protocol(&mut self, during: &'static str) -> MailError {
+        self.broken = true;
+        connection(during, ConnectionCause::Protocol)
     }
 }
 
-/// The size of a literal announced at the end of `line` (`{n}`), if any; `Err` for a size
-/// beyond IMAP's number64 (i64::MAX), which no server may send.
-fn literal_size(line: &[u8]) -> Result<Option<u64>, ()> {
+/// Status and other non-data lines treat a trailing `{n}` as text (RFC 3501 §9).
+fn is_untagged_data(line: &[u8]) -> bool {
+    let Some(rest) = line.strip_prefix(b"*") else {
+        return false;
+    };
+    let start = rest.iter().position(|b| !matches!(b, b' ' | b'\t'));
+    let word = &rest[start.unwrap_or(rest.len())..];
+    let end = word.iter().position(|b| !b.is_ascii_alphanumeric());
+    let word = &word[..end.unwrap_or(word.len())];
+    !word.is_empty()
+        && ![&b"OK"[..], b"NO", b"BAD", b"BYE", b"PREAUTH"]
+            .iter()
+            .any(|status| word.eq_ignore_ascii_case(status))
+}
+
+/// The prefix and size of a trailing `{n}`; rejects `{n+}`, `{n-}` and sizes beyond number64.
+fn literal_size(line: &[u8]) -> Result<Option<(&[u8], u64)>, ()> {
     let Some(open) = line.strip_suffix(b"}") else {
         return Ok(None);
     };
     let Some(start) = open.iter().rposition(|&b| b == b'{') else {
         return Ok(None);
     };
-    let digits = &open[start + 1..];
+    let (digits, nonsync) = match &open[start + 1..] {
+        [digits @ .., b'+' | b'-'] => (digits, true),
+        digits => (digits, false),
+    };
     if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
         return Ok(None);
     }
+    if nonsync {
+        return Err(());
+    }
     let size = std::str::from_utf8(digits).map_err(drop)?;
     size.parse::<i64>()
-        .map(|size| Some(size.unsigned_abs()))
+        .map(|size| Some((&line[..start], size.unsigned_abs())))
         .map_err(drop)
 }
 
@@ -663,7 +754,6 @@ pub struct ImapSession<'a> {
     mailbox: &'a ImapMailbox<'a>,
     conn: Conn<'a>,
     tag: u32,
-    validity: Option<UidValidity>,
     idle: bool,
     /// INBOX's message count as last announced, less expunges since.
     exists: u32,
@@ -672,17 +762,15 @@ pub struct ImapSession<'a> {
 }
 
 impl ImapSession<'_> {
-    /// Sends `command` and collects the reply, all within the time bounds; `limit` and `body`
-    /// as for [`Conn::response`].
+    /// Sends `command` and collects the reply, all within the time bounds.
     fn command(
         &mut self,
         during: &'static str,
         command: &str,
-        limit: u64,
-        body: Option<Uid>,
+        body: Option<(Uid, u64)>,
     ) -> Result<Reply, MailError> {
         let tag = self.begin(during, command)?;
-        self.finish(during, &tag, limit, body)
+        self.finish(during, &tag, body)
     }
 
     /// Sends `command` under a fresh tag, which it returns, and starts its time bounds.
@@ -690,23 +778,25 @@ impl ImapSession<'_> {
         if self.conn.broken {
             return Err(connection(during, ConnectionCause::Closed));
         }
+        let settings = self.mailbox.settings;
+        // Handle UIDVALIDITY behind the last reply; bytes still in flight cannot be seen.
+        self.conn.budget = Budget::new(Instant::now(), settings.timeout, 0);
+        while !self.conn.buf.is_empty() || self.conn.fill(during, true)? {
+            let response = self.conn.response(during, None, None, MAX_REPLY)?;
+            self.notice(&response.line, during)?;
+        }
         self.tag += 1;
         let tag = format!("h{}", self.tag);
-        let settings = self.mailbox.settings;
         self.conn.budget = Budget::new(Instant::now(), settings.timeout, settings.max_bytes);
         self.conn
             .send(during, format!("{tag} {command}\r\n").as_bytes())?;
         Ok(tag)
     }
 
-    /// Notes an untagged line, whenever the server sends it: a growth of INBOX, or a new
-    /// UIDVALIDITY, which voids the selected UIDs and so ends the session.
-    fn notice(&mut self, line: &[u8], during: &'static str) -> Result<(), MailError> {
-        if let Some(validity) = response_code(line, b"* OK [UIDVALIDITY ")
-            && self.validity.is_some_and(|v| v.get() != validity)
-        {
-            self.conn.broken = true;
-            return Err(connection(during, ConnectionCause::Protocol));
+    /// Notes an untagged line and returns any parsed FETCH metadata.
+    fn notice(&mut self, line: &[u8], during: &'static str) -> Result<Option<Fetch>, MailError> {
+        if line.starts_with(b"* BYE") {
+            return Err(self.conn.closed(during));
         }
         if let Some(count) = untagged_count(line, b"EXISTS") {
             self.new_mail |= count > self.exists;
@@ -714,69 +804,79 @@ impl ImapSession<'_> {
         } else if untagged_count(line, b"EXPUNGE").is_some() {
             self.exists = self.exists.saturating_sub(1);
         }
-        Ok(())
+        if let Some(fetch) = fetch_items(line, false).and_then(|items| Fetch::parse(items, false)) {
+            Ok(Some(fetch))
+        } else if is_fetch_response(line) {
+            Err(self.conn.protocol(during))
+        } else {
+            Ok(None)
+        }
     }
 
-    /// Reads until the tagged status of `tag`, keeping the untagged lines, together at most
-    /// [`MAX_REPLY`]; for the body fetch of UID `body`, only its first `BODY[]`, at most
-    /// `limit + MAX_LITERAL`. Exceeding that ends the connection as unexpected.
+    /// Keeps the untagged lines or the requested body until tagged completion.
+    /// Each response must fit in the remaining room, including ones we do not keep.
     fn finish(
         &mut self,
         during: &'static str,
         tag: &str,
-        limit: u64,
-        body: Option<Uid>,
+        body: Option<(Uid, u64)>,
     ) -> Result<Reply, MailError> {
         let mut reply = Reply {
             untagged: Vec::new(),
             fetched: Vec::new(),
+            body: None,
             status: Status::Ok,
+            validity: None,
         };
         let mut room = match body {
-            Some(_) => limit.saturating_add(MAX_LITERAL),
+            Some((_, limit)) => limit.saturating_add(BODY_OVERHEAD),
             None => MAX_REPLY,
         };
         loop {
-            let response = self.conn.response(during, limit, body, room)?;
-            let line = &response.line;
-            if let Some(rest) = line
-                .strip_prefix(tag.as_bytes())
-                .and_then(|rest| rest.strip_prefix(b" "))
-            {
-                reply.status = if rest.starts_with(b"OK") {
-                    Status::Ok
-                } else if rest.starts_with(b"NO") {
-                    Status::No
-                } else if rest.starts_with(b"BAD") {
-                    Status::Bad
-                } else {
-                    self.conn.broken = true;
-                    return Err(connection(during, ConnectionCause::Protocol));
-                };
+            let response = match self.conn.response(during, Some(tag), body, room) {
+                // A larger body contradicts the one already received; it cannot justify a refusal.
+                Err(MailError::TooLarge { .. }) if reply.body.is_some() => {
+                    return Err(self.conn.protocol(during));
+                }
+                result => result?,
+            };
+            reply.validity = response.validity.or(reply.validity);
+            if let Some(status) = response.tagged {
+                reply.status = status;
                 return Ok(reply);
             }
-            if line.starts_with(b"* BYE") {
-                self.conn.broken = true;
-                return Err(connection(during, ConnectionCause::Closed));
-            }
-            self.notice(line, during)?;
-            match body {
-                Some(uid) if !reply.fetched.is_empty() || response.body(uid).is_none() => {}
-                _ => {
-                    // `response` fit in `room`.
-                    room -= response.held();
-                    if fetch_items(line).is_some() {
-                        reply.fetched.push(response);
+            // The literal's announcement and continuation were already checked together.
+            let metadata = if response.body.is_some() {
+                None
+            } else {
+                self.notice(&response.line, during)?
+            };
+            if let Some((uid, _)) = body {
+                if let Some(found) = response.body
+                    && found.uid == Some(u64::from(uid.get()))
+                {
+                    if let Some(previous) = &reply.body {
+                        if *previous != found.bytes {
+                            return Err(self.conn.protocol(during));
+                        }
                     } else {
-                        reply.untagged.push(response.line);
+                        room -= response.held;
+                        reply.body = Some(found.bytes);
                     }
+                }
+            } else {
+                room -= response.held;
+                if let Some(fetch) = metadata {
+                    reply.fetched.push(fetch);
+                } else {
+                    reply.untagged.push(response.line);
                 }
             }
         }
     }
 
     fn capabilities(&mut self) -> Result<HashSet<String>, MailError> {
-        let reply = self.command("read capabilities", "CAPABILITY", MAX_LITERAL, None)?;
+        let reply = self.command("read capabilities", "CAPABILITY", None)?;
         reply.ok("read capabilities")?;
         Ok(reply
             .untagged
@@ -796,7 +896,7 @@ impl ImapSession<'_> {
     }
 
     fn selected(&self, delivery: MailDelivery, during: &'static str) -> Result<(), MailError> {
-        if self.validity == Some(delivery.validity) {
+        if self.conn.validity == Some(delivery.validity) {
             Ok(())
         } else {
             Err(MailError::Refused { during })
@@ -804,12 +904,47 @@ impl ImapSession<'_> {
     }
 }
 
+/// Recognize FETCH even with malformed separators or a missing item list.
+fn is_fetch_response(line: &[u8]) -> bool {
+    let mut words = line.split(|&b| matches!(b, b' ' | b'\t'));
+    if words.next() != Some(b"*") {
+        return false;
+    }
+    let mut words = words.filter(|word| !word.is_empty());
+    words
+        .next()
+        .is_some_and(|word| word.iter().all(u8::is_ascii_digit))
+        && words
+            .next()
+            .and_then(|word| word.split(|b: &u8| !b.is_ascii_alphanumeric()).next())
+            .is_some_and(|word| word.eq_ignore_ascii_case(b"FETCH"))
+}
+
 /// The `FETCH (…)` item list of `* <n> FETCH (…)`.
-fn fetch_items(line: &[u8]) -> Option<&[u8]> {
+fn fetch_items(line: &[u8], strict: bool) -> Option<&[u8]> {
     let rest = line.strip_prefix(b"* ")?;
     let space = rest.iter().position(|&b| b == b' ')?;
-    rest[..space].iter().all(u8::is_ascii_digit).then_some(())?;
+    let sequence = &rest[..space];
+    if strict {
+        nz_number(sequence)?;
+    } else if sequence.is_empty() || !sequence.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
     keyword(&rest[space + 1..], b"FETCH")?.strip_prefix(b"(")
+}
+
+fn body_prefix(prefix: &[u8]) -> Option<Fetch> {
+    let items = fetch_items(prefix.strip_suffix(b" ")?, true)?;
+    let mut parts = items.rsplitn(2, |&b| b == b' ');
+    parts
+        .next()?
+        .eq_ignore_ascii_case(b"BODY[]")
+        .then_some(())?;
+    match parts.next() {
+        Some([]) => None,
+        Some(items) => Fetch::parse(items, true),
+        None => Some(Fetch::default()),
+    }
 }
 
 /// What follows `keyword` at the start of `line`, matched case-insensitively (RFC 3501 §9)
@@ -835,107 +970,189 @@ fn untagged_count(line: &[u8], kind: &[u8]) -> Option<u32> {
     std::str::from_utf8(count).ok()?.parse().ok()
 }
 
-/// A FETCH item value: an atom or number, a literal (by index), or a parenthesized list.
-#[derive(Debug, PartialEq)]
-enum Value<'a> {
-    Atom(&'a [u8]),
-    Literal(usize),
-    List,
+#[derive(Default)]
+struct Fetch {
+    uid: Option<u64>,
+    size: Option<u64>,
 }
 
-/// The FETCH items of `line` as `(name, value)` pairs. A value is a literal only where
-/// `literals` places one, so a `{…}` atom or a literal inside a list never shifts the others.
-/// Quoted strings are not expected in the items hex requests and end the parse. With `open`,
-/// the line may end after any whole pair instead of with `)`.
-fn fetch_pairs<'a>(
-    line: &'a [u8],
-    literals: &[(usize, Vec<u8>)],
-    open: bool,
-) -> Option<Vec<(&'a [u8], Value<'a>)>> {
-    let items = fetch_items(line)?;
-    let base = line.len() - items.len();
-    let mut pairs = Vec::new();
-    let mut i = 0;
-    let token = |i: &mut usize| -> Option<&[u8]> {
-        while items.get(*i) == Some(&b' ') {
-            *i += 1;
-        }
-        let start = *i;
-        let mut depth = 0;
-        while let Some(&b) = items.get(*i) {
-            match b {
-                b'[' => depth += 1,
-                b']' => depth -= 1,
-                b' ' | b')' | b'(' if depth == 0 => break,
-                _ => {}
-            }
-            *i += 1;
-        }
-        (*i > start).then(|| &items[start..*i])
-    };
-    loop {
-        while items.get(i) == Some(&b' ') {
-            i += 1;
-        }
-        if items.get(i) == Some(&b')') || (open && i == items.len()) {
-            return Some(pairs);
-        }
-        let name = token(&mut i)?;
-        while items.get(i) == Some(&b' ') {
-            i += 1;
-        }
-        let value = match items.get(i)? {
-            b'(' => {
-                let mut depth = 0;
-                loop {
-                    match items.get(i)? {
-                        b'(' => depth += 1,
-                        b')' => depth -= 1,
-                        b'"' => return None,
-                        _ => {}
-                    }
-                    i += 1;
-                    if depth == 0 {
-                        break;
-                    }
+impl Fetch {
+    /// Literal framing requires strict RFC 3501 spacing and only known items.
+    /// Without literals, read through unneeded values to check all the metadata.
+    fn parse(mut items: &[u8], strict: bool) -> Option<Self> {
+        let mut uid = None;
+        let mut size = None;
+        loop {
+            if strict {
+                if items.is_empty() {
+                    break;
                 }
-                Value::List
-            }
-            b'"' => return None,
-            _ => {
-                let atom = token(&mut i)?;
-                match literals.iter().position(|&(end, _)| end == base + i) {
-                    Some(index) => Value::Literal(index),
-                    None => Value::Atom(atom),
+            } else {
+                items = trim_spaces(items);
+                if let Some(tail) = items.strip_prefix(b")") {
+                    if !trim_spaces(tail).is_empty() {
+                        return None;
+                    }
+                    break;
                 }
             }
+            let name = fetch_token(&mut items, strict)?;
+            items = items.strip_prefix(b" ")?;
+            if !strict {
+                items = trim_spaces(items);
+            }
+            let start = items;
+            let value = match items {
+                [b'(', rest @ ..] => {
+                    items = after_fetch_list(rest, strict)?;
+                    &start[..start.len() - items.len()]
+                }
+                [b'"', rest @ ..] if !strict => {
+                    items = after_fetch_quote(rest)?;
+                    &start[..start.len() - items.len()]
+                }
+                [b'"', ..] => return None,
+                _ => fetch_token(&mut items, strict)?,
+            };
+            let is_uid = name.eq_ignore_ascii_case(b"UID");
+            if is_uid || name.eq_ignore_ascii_case(b"RFC822.SIZE") {
+                let slot = if is_uid { &mut uid } else { &mut size };
+                let number = if strict {
+                    Some(u64::from(if is_uid {
+                        nz_number(value)?
+                    } else {
+                        decimal_u32(value)?
+                    }))
+                } else {
+                    std::str::from_utf8(value)
+                        .ok()
+                        .filter(|value| value.bytes().all(|b| b.is_ascii_digit()))
+                        .and_then(|value| value.parse().ok())
+                };
+                if *slot.get_or_insert(number) != number {
+                    return None;
+                }
+            } else if strict && !(name.eq_ignore_ascii_case(b"FLAGS") && valid_flags(value)) {
+                return None;
+            }
+            if strict && items.is_empty() {
+                break;
+            }
+            if strict || !items.starts_with(b")") {
+                items = items.strip_prefix(b" ")?;
+                if items.is_empty() {
+                    return None;
+                }
+            }
+        }
+        Some(Self {
+            uid: uid.flatten(),
+            size: size.flatten(),
+        })
+    }
+
+    fn agrees_with(&self, other: &Self) -> bool {
+        self.uid.zip(other.uid).is_none_or(|(a, b)| a == b)
+            && self.size.zip(other.size).is_none_or(|(a, b)| a == b)
+    }
+}
+
+fn trim_spaces(items: &[u8]) -> &[u8] {
+    &items[items.iter().take_while(|&&b| b == b' ').count()..]
+}
+
+/// Scan from just after an opening quote; an escape consumes the next byte.
+fn after_fetch_quote(mut bytes: &[u8]) -> Option<&[u8]> {
+    while let Some((&byte, rest)) = bytes.split_first() {
+        bytes = match byte {
+            b'"' => return Some(rest),
+            b'\\' => rest.get(1..)?,
+            _ => rest,
         };
-        pairs.push((name, value));
     }
+    None
 }
 
-/// The value of the item named `name`, case-insensitively.
-fn item<'a>(pairs: &'a [(&[u8], Value<'_>)], name: &str) -> Option<&'a Value<'a>> {
-    pairs
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name.as_bytes()))
-        .map(|(_, value)| value)
+/// Scan from just after the opening parenthesis. Brackets in values are ordinary bytes.
+fn after_fetch_list(mut bytes: &[u8], strict: bool) -> Option<&[u8]> {
+    let mut depth = 1;
+    while let Some((&byte, rest)) = bytes.split_first() {
+        bytes = match byte {
+            b'(' => {
+                depth += 1;
+                rest
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(rest);
+                }
+                rest
+            }
+            b'"' if strict => return None,
+            b'"' => after_fetch_quote(rest)?,
+            _ => rest,
+        };
+    }
+    None
 }
 
-fn number(value: Option<&Value<'_>>) -> Option<u64> {
-    match value? {
-        Value::Atom(atom) => std::str::from_utf8(atom).ok()?.parse().ok(),
-        _ => None,
+fn fetch_token<'a>(items: &mut &'a [u8], strict: bool) -> Option<&'a [u8]> {
+    let mut depth = 0usize;
+    let mut bytes = *items;
+    while let Some((&byte, rest)) = bytes.split_first() {
+        bytes = match byte {
+            b'[' if !strict => {
+                depth += 1;
+                rest
+            }
+            b']' if !strict => {
+                depth = depth.checked_sub(1)?;
+                rest
+            }
+            b'(' if depth != 0 => after_fetch_list(rest, strict)?,
+            b'"' if depth != 0 => after_fetch_quote(rest)?,
+            b'"' | b'\t' if !strict && depth == 0 => return None,
+            b' ' | b')' | b'(' if depth == 0 => break,
+            _ => rest,
+        };
     }
+    let token = &items[..items.len() - bytes.len()];
+    *items = bytes;
+    (depth == 0 && !token.is_empty()).then_some(token)
+}
+
+fn decimal_u32(bytes: &[u8]) -> Option<u32> {
+    bytes.iter().all(u8::is_ascii_digit).then_some(())?;
+    std::str::from_utf8(bytes).ok()?.parse().ok()
+}
+
+fn nz_number(bytes: &[u8]) -> Option<u32> {
+    (!bytes.starts_with(b"0")).then_some(())?;
+    decimal_u32(bytes)
+}
+
+fn valid_flags(value: &[u8]) -> bool {
+    let Some(flags) = value.strip_prefix(b"(").and_then(|s| s.strip_suffix(b")")) else {
+        return false;
+    };
+    flags.is_empty()
+        || flags.split(|&b| b == b' ').all(|flag| {
+            let atom = flag.strip_prefix(b"\\").unwrap_or(flag);
+            !atom.is_empty()
+                && atom
+                    .iter()
+                    .all(|b| (0x21..=0x7e).contains(b) && !b"(){%*\"\\]".contains(b))
+        })
 }
 
 impl InboxSession for ImapSession<'_> {
     fn list(&mut self) -> Result<Vec<Listed>, MailError> {
         let during = "list INBOX";
-        let validity = self.validity.expect("selected on open");
+        let validity = self.conn.validity.expect("selected on open");
         // This scan covers any mail announced so far.
         self.new_mail = false;
-        let search = self.command(during, "UID SEARCH ALL", MAX_LITERAL, None)?;
+        let search = self.command(during, "UID SEARCH ALL", None)?;
         search.ok(during)?;
         // `UID FETCH 1:*` on an empty INBOX is an error on some servers.
         let empty = !search
@@ -946,25 +1163,27 @@ impl InboxSession for ImapSession<'_> {
         if empty {
             return Ok(Vec::new());
         }
-        let sizes = self.command(during, "UID FETCH 1:* (UID RFC822.SIZE)", MAX_LITERAL, None)?;
-        sizes.ok(during)?;
-        let mut listed: Vec<Listed> = sizes
-            .fetched
-            .iter()
-            .filter_map(|response| {
-                let pairs = fetch_pairs(&response.line, &response.literals, false)?;
-                let uid = u32::try_from(number(item(&pairs, "UID"))?).ok()?;
-                let size = number(item(&pairs, "RFC822.SIZE"))?;
-                Some(Listed {
-                    delivery: MailDelivery {
-                        validity,
-                        uid: Uid::new(uid)?,
-                    },
+        let sizes = self.command(during, "UID FETCH 1:* (UID RFC822.SIZE)", None)?;
+        let mut listed = Vec::new();
+        for fetch in &sizes.fetched {
+            let uid = fetch
+                .uid
+                .and_then(|uid| u32::try_from(uid).ok())
+                .and_then(Uid::new);
+            if let (Some(uid), Some(size)) = (uid, fetch.size) {
+                listed.push(Listed {
+                    delivery: MailDelivery { validity, uid },
                     size,
-                })
-            })
-            .collect();
+                });
+            }
+        }
         listed.sort_by_key(|listed| listed.delivery.uid);
+        if listed.windows(2).any(|pair| {
+            pair[0].delivery.uid == pair[1].delivery.uid && pair[0].size != pair[1].size
+        }) {
+            return Err(self.conn.protocol(during));
+        }
+        sizes.ok(during)?;
         listed.dedup_by_key(|listed| listed.delivery.uid);
         Ok(listed)
     }
@@ -973,18 +1192,10 @@ impl InboxSession for ImapSession<'_> {
         let during = "fetch the email";
         self.selected(delivery, during)?;
         let command = format!("UID FETCH {} (UID BODY.PEEK[])", delivery.uid);
-        let reply = self.command(during, &command, limit, Some(delivery.uid))?;
+        let reply = self.command(during, &command, Some((delivery.uid, limit)))?;
         reply.ok(during)?;
         // Expunged meanwhile, or the server answered without the body.
-        let mut response = reply
-            .fetched
-            .into_iter()
-            .next()
-            .ok_or(MailError::Refused { during })?;
-        let index = response
-            .body(delivery.uid)
-            .expect("kept only with its body");
-        Ok(std::mem::take(&mut response.literals[index].1))
+        reply.body.ok_or(MailError::Refused { during })
     }
 
     fn move_to(&mut self, delivery: MailDelivery, placement: Placement) -> Result<(), MailError> {
@@ -995,8 +1206,7 @@ impl InboxSession for ImapSession<'_> {
             Placement::Failed => &self.mailbox.settings.failed,
         };
         let command = format!("UID MOVE {} {}", delivery.uid, quoted(folder));
-        self.command(during, &command, MAX_LITERAL, None)?
-            .ok(during)
+        self.command(during, &command, None)?.ok(during)
     }
 
     fn wait(&mut self) -> Result<(), MailError> {
@@ -1013,30 +1223,27 @@ impl InboxSession for ImapSession<'_> {
         let renewal = self.mailbox.idle_renewal;
         self.conn.budget = Budget::new(Instant::now(), renewal, 0);
         loop {
-            let line = match self.conn.response(during, MAX_LITERAL, None, MAX_REPLY) {
-                Ok(response) => response.line,
-                // Renewal is due: end this IDLE and rescan. Cut inside a literal, the stream
-                // is out of step, so the session ends instead.
+            let response = match self.conn.response(during, Some(&tag), None, MAX_REPLY) {
+                Ok(response) => response,
+                // Renewal is due: end this IDLE and rescan.
                 Err(MailError::Connection {
                     cause: ConnectionCause::TimedOut,
                     ..
-                }) if started && !self.conn.in_literal => break,
+                }) if started => break,
                 Err(e) => return Err(e),
             };
-            self.notice(&line, during)?;
-            if line.starts_with(b"+") {
+            if response.tagged.is_some() {
+                // The server ended or refused the IDLE; poll rather than rescan at once.
+                return self.poll();
+            }
+            self.notice(&response.line, during)?;
+            if response.line.starts_with(b"+") {
                 started = true;
                 // Mail announced before the continuation ends the IDLE at once.
                 if self.new_mail {
                     break;
                 }
                 self.conn.budget = Budget::new(Instant::now(), renewal, 0);
-            } else if line.starts_with(tag.as_bytes()) {
-                // The server ended or refused the IDLE; poll rather than rescan at once.
-                return self.poll();
-            } else if line.starts_with(b"* BYE") {
-                self.conn.broken = true;
-                return Err(connection(during, ConnectionCause::Closed));
             } else if started && self.new_mail {
                 break;
             }
@@ -1046,7 +1253,7 @@ impl InboxSession for ImapSession<'_> {
         self.conn.broken = false;
         self.conn.budget = Budget::new(Instant::now(), self.mailbox.settings.timeout, 0);
         self.conn.send(during, b"DONE\r\n")?;
-        self.finish(during, &tag, MAX_LITERAL, None)?.ok(during)
+        self.finish(during, &tag, None)?.ok(during)
     }
 }
 
@@ -1056,77 +1263,236 @@ mod tests {
     use hex_application::InboxSession;
     use std::fs;
 
-    /// A line as [`Conn::response`] joins it: `parts` are the line's pieces, each but the last
-    /// ending in a literal, here `literal`.
-    fn joined(parts: &[&[u8]]) -> Line {
-        let mut line = Vec::new();
-        let mut literals = Vec::new();
-        for (i, part) in parts.iter().enumerate() {
-            line.extend_from_slice(part);
-            if i + 1 < parts.len() {
-                literals.push((line.len(), format!("literal {i}").into_bytes()));
-            }
-        }
-        Line { line, literals }
+    #[test]
+    fn size_fetch_items_are_read_by_name_without_literal_framing_rules() {
+        let line = b"* 03 FETCH (FLAGS (\\Seen $a[) X[TEXT] token  UID 017 RFC822.SIZE 42)  ";
+        let fetch = Fetch::parse(fetch_items(line, false).unwrap(), false).unwrap();
+        assert_eq!(fetch.uid, Some(17));
+        assert_eq!(fetch.size, Some(42));
+        assert!(fetch_items(b"* OK [UIDVALIDITY 3] ok", false).is_none());
     }
 
     #[test]
-    fn fetch_items_are_read_by_name() {
-        let line = joined(&[
-            b"* 3 FETCH (UID 17 FLAGS (\\Seen \\Flagged) RFC822.SIZE 42 BODY[] {5}",
-            b")",
-        ]);
-        let pairs = fetch_pairs(&line.line, &line.literals, false).unwrap();
-        assert_eq!(number(item(&pairs, "UID")), Some(17));
-        assert_eq!(number(item(&pairs, "RFC822.SIZE")), Some(42));
-        assert_eq!(item(&pairs, "FLAGS"), Some(&Value::List));
-        assert_eq!(item(&pairs, "BODY[]"), Some(&Value::Literal(0)));
-        assert!(fetch_items(b"* OK [UIDVALIDITY 3] ok").is_none());
-        assert_eq!(literal_size(b"* 1 FETCH (BODY[] {123}"), Ok(Some(123)));
+    fn numeric_fetch_items_must_agree() {
+        for strict in [true, false] {
+            for items in [
+                &b"UID 7 UID 8"[..],
+                b"UID 8 UID 7",
+                b"RFC822.SIZE 22 RFC822.SIZE 23",
+            ] {
+                let terminated = [items, b")"].concat();
+                let input = if strict { items } else { &terminated };
+                assert!(Fetch::parse(input, strict).is_none(), "{input:?}");
+            }
+        }
+        for items in [
+            &b"UID 7 UID x)"[..],
+            b"UID x UID 7)",
+            b"RFC822.SIZE x RFC822.SIZE 22)",
+        ] {
+            assert!(Fetch::parse(items, false).is_none(), "{items:?}");
+        }
+        assert_eq!(Fetch::parse(b"UID x)", false).unwrap().uid, None);
+    }
+
+    #[test]
+    fn quoted_fetch_values_and_header_lists_do_not_hide_later_items() {
+        let mut failures = Vec::new();
+        for value in [
+            r#"X "escaped \" quote""#,
+            r#"X "escaped backslash\\""#,
+            r#"X (("))"))"#,
+            r#"X ("(")"#,
+            r#"BODY[HEADER.FIELDS ("X]Y")] NIL"#,
+            "BODY[HEADER.FIELDS (X[)] NIL",
+            "BODY[HEADER.FIELDS (X])] NIL",
+            r#"BODY[HEADER.FIELDS (X[ "Y]Z)" W])] NIL"#,
+        ] {
+            let items = format!("{value} UID 7 RFC822.SIZE 22)");
+            let actual = Fetch::parse(items.as_bytes(), false).map(|fetch| (fetch.uid, fetch.size));
+            if actual != Some((Some(7), Some(22))) {
+                failures.push(format!(
+                    "{items}: expected UID 7 and size 22, got {actual:?}"
+                ));
+            }
+            let items = format!("UID 7 {value} UID 8)");
+            if Fetch::parse(items.as_bytes(), false).is_some() {
+                failures.push(format!("{items}: accepted conflicting UIDs"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn equal_repeated_metadata_in_a_size_listing_is_listed() {
+        let (port, _) = peer(|tag, command| match command {
+            "UID SEARCH ALL" => format!("* SEARCH 4\r\n{tag} OK\r\n"),
+            "UID FETCH 1:* (UID RFC822.SIZE)" => {
+                format!(
+                    "* 1 FETCH (UID 4 RFC822.SIZE 22 UID 4 RFC822.SIZE 22)\r\n\
+                     * 1 FETCH (UID 4 RFC822.SIZE 22)\r\n{tag} OK\r\n"
+                )
+            }
+            _ => session(tag, command),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(port, dir.path());
+        let stop = Stop::new();
+        let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+        let mut session = mailbox.open().unwrap();
+        let listed = session.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].delivery, body_delivery());
+        assert_eq!(listed[0].size, 22);
+    }
+
+    #[test]
+    fn valid_mail_is_listed_past_invalid_size_and_uid_entries() {
+        let (port, received) = peer(|tag, command| match command {
+            "UID SEARCH ALL" => format!("* SEARCH 1 2 3 4 5 6 7 8 9\r\n{tag} OK\r\n"),
+            "UID FETCH 1:* (UID RFC822.SIZE)" => format!(
+                "* 1 FETCH (UID 1)\r\n\
+                 * 2 FETCH (UID 2 RFC822.SIZE -1)\r\n\
+                 * 3 FETCH (UID 3 RFC822.SIZE 18446744073709551616)\r\n\
+                 * 4 FETCH (UID 4 RFC822.SIZE 22)\r\n\
+                 * 5 FETCH (RFC822.SIZE 25)\r\n\
+                 * 6 FETCH (UID 0 RFC822.SIZE 26)\r\n\
+                 * 7 FETCH (UID 4294967296 RFC822.SIZE 27)\r\n\
+                 * 8 FETCH (UID +8 RFC822.SIZE 28)\r\n\
+                 * 9 FETCH (UID 9 RFC822.SIZE +29)\r\n{tag} OK\r\n"
+            ),
+            _ => session(tag, command),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(port, dir.path());
+        let stop = Stop::new();
+        let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+        let mut session = mailbox.open().unwrap();
+        for _ in 0..2 {
+            let listed = session.list().unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].delivery, body_delivery());
+            assert_eq!(listed[0].size, 22);
+        }
+        let received = received.lock().unwrap();
+        assert_eq!(received.iter().filter(|l| l.contains(" LOGIN ")).count(), 1);
+    }
+
+    #[test]
+    fn conflicting_listing_metadata_is_a_protocol_error_even_on_refusal() {
+        for listing in [
+            "* 1 FETCH (UID 4 RFC822.SIZE 22 RFC822.SIZE 23)\r\n",
+            "* 1 FETCH (UID 4 RFC822.SIZE 22)\r\n* 1 FETCH (UID 4 RFC822.SIZE 23)\r\n",
+        ] {
+            let (port, _) = peer(move |tag, command| match command {
+                "UID SEARCH ALL" => format!("* SEARCH 4\r\n{tag} OK\r\n"),
+                "UID FETCH 1:* (UID RFC822.SIZE)" => format!("{listing}{tag} NO\r\n"),
+                _ => session(tag, command),
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let settings = settings(port, dir.path());
+            let stop = Stop::new();
+            let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+            let mut session = mailbox.open().unwrap();
+            assert!(
+                matches!(
+                    session.list(),
+                    Err(MailError::Connection {
+                        during: "list INBOX",
+                        cause: ConnectionCause::Protocol,
+                    })
+                ),
+                "{listing:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fetch_metadata_across_segments_must_agree() {
+        let parse = |items| Fetch::parse(items, true).unwrap();
+        let before = parse(b"UID 7 RFC822.SIZE 22");
+        assert!(before.agrees_with(&parse(b"UID 7 RFC822.SIZE 22")));
+        assert!(before.agrees_with(&parse(b"FLAGS ()")));
+        assert!(!before.agrees_with(&parse(b"UID 8 RFC822.SIZE 22")));
+        assert!(!before.agrees_with(&parse(b"UID 7 RFC822.SIZE 23")));
+    }
+
+    #[test]
+    fn literal_markers_have_a_bounded_decimal_size() {
+        assert_eq!(
+            literal_size(b"* 1 FETCH (BODY[] {123}"),
+            Ok(Some((b"* 1 FETCH (BODY[] ".as_slice(), 123)))
+        );
         assert_eq!(literal_size(b"* OK done"), Ok(None));
         assert_eq!(literal_size(b"* OK {foo}"), Ok(None));
         // IMAP's number64 ends at i64::MAX; a larger size is no literal hex can read.
         assert_eq!(
             literal_size(b"* 1 FETCH (BODY[] {9223372036854775807}"),
-            Ok(Some(i64::MAX as u64))
+            Ok(Some((b"* 1 FETCH (BODY[] ".as_slice(), i64::MAX as u64)))
         );
         for line in [
             &b"* 1 FETCH (BODY[] {9223372036854775808}"[..],
             b"* 1 FETCH (BODY[] {18446744073709551616}",
+            b"* LIST () \"/\" {5+}",
+            b"* LIST () \"/\" {5-}",
+            b"* LIST () \"/\" {18446744073709551616+}",
         ] {
             assert_eq!(literal_size(line), Err(()), "{line:?}");
         }
     }
 
     #[test]
-    fn only_a_real_literal_is_a_literal_wherever_others_appear() {
-        // A `{…}` atom that is no literal: BODY[] is still the only literal.
-        let atom = joined(&[b"* 1 FETCH (UID 7 X {foo} BODY[] {5}", b")"]);
-        let pairs = fetch_pairs(&atom.line, &atom.literals, false).unwrap();
-        assert_eq!(item(&pairs, "X"), Some(&Value::Atom(b"{foo}")));
-        assert_eq!(item(&pairs, "BODY[]"), Some(&Value::Literal(0)));
-        // A literal inside a list comes first, yet BODY[] keeps its own.
-        let nested = joined(&[b"* 1 FETCH (UID 7 X ({3}", b") BODY[] {5}", b")"]);
-        let pairs = fetch_pairs(&nested.line, &nested.literals, false).unwrap();
-        assert_eq!(item(&pairs, "X"), Some(&Value::List));
-        assert_eq!(item(&pairs, "BODY[]"), Some(&Value::Literal(1)));
-        assert_eq!(nested.literals[1].1, b"literal 1");
-        // `{5}` mid-line is no literal, so BODY[] has none.
-        let inline = joined(&[b"* 1 FETCH (UID 7 BODY[] {5} X {3}", b")"]);
-        let pairs = fetch_pairs(&inline.line, &inline.literals, false).unwrap();
-        assert_eq!(item(&pairs, "BODY[]"), Some(&Value::Atom(b"{5}")));
-        assert_eq!(item(&pairs, "X"), Some(&Value::Literal(0)));
+    fn status_and_non_data_lines_treat_literal_markers_as_text() {
+        for line in [
+            &b"* OK progress {1}"[..],
+            b"* NO progress {1}",
+            b"* BAD progress {1}",
+            b"* BYE progress {1}",
+            b"* PREAUTH progress {1}",
+            b"* ok progress {1}",
+            b"* PreAuth progress {1}",
+            b"*OK progress {1}",
+            b"* \t OK\tprogress {1}",
+            b"* OK[X] {1}",
+            b"* [X] {1}",
+            b"* {1}",
+            b"*",
+            b"h1 OK done {1}",
+            b"h1 FETCH {1}",
+            b"+ idling {1}",
+            b"",
+        ] {
+            assert!(
+                !is_untagged_data(line),
+                "{:?}",
+                String::from_utf8_lossy(line)
+            );
+        }
+        for line in [
+            &b"* 1 FETCH (BODY[] {1}"[..],
+            b"* LIST () \"/\" {1}",
+            b"* \t list () \"/\" {1}",
+            b"* OKAY {1}",
+        ] {
+            assert!(
+                is_untagged_data(line),
+                "{:?}",
+                String::from_utf8_lossy(line)
+            );
+        }
     }
 
     #[test]
     fn only_the_announced_body_of_the_fetched_uid_is_too_large() {
-        let uid = Uid::new(7).unwrap();
-        let cut = |line: &[u8]| Line {
-            line: line.to_vec(),
-            literals: vec![(line.len(), Vec::new())],
+        let announced_uid = |line: &[u8]| {
+            let (prefix, _) = literal_size(line).unwrap().unwrap();
+            body_prefix(prefix).and_then(|fetch| fetch.uid)
         };
-        assert!(cut(b"* 1 FETCH (UID 7 BODY[] {9999}").announces_body(uid));
-        assert!(cut(b"* 1 FETCH (uid 7 FLAGS (\\Seen) body[] {9999}").announces_body(uid));
+        assert_eq!(announced_uid(b"* 1 FETCH (UID 7 BODY[] {9999}"), Some(7));
+        assert_eq!(
+            announced_uid(b"* 1 FETCH (uid 7 FLAGS (\\Seen) body[] {9999}"),
+            Some(7)
+        );
         // Another UID, no UID yet, another item or no FETCH: nothing is known of UID 7.
         for line in [
             &b"* 2 FETCH (UID 8 BODY[] {9999}"[..],
@@ -1135,7 +1501,7 @@ mod tests {
             b"* 1 FETCH (UID 7 X ({9999}",
             b"* OK [ALERT] {9999}",
         ] {
-            assert!(!cut(line).announces_body(uid), "{line:?}");
+            assert_ne!(announced_uid(line), Some(7), "{line:?}");
         }
     }
 
@@ -1184,7 +1550,17 @@ mod tests {
 
     /// A one-connection IMAP server over TLS on loopback. It greets, then sends what `answer`
     /// returns for each `(tag, command)`; `DONE` comes with the tag of the IDLE it ends.
-    fn peer(mut answer: impl FnMut(&str, &str) -> String + Send + 'static) -> (u16, Received) {
+    fn peer(answer: impl FnMut(&str, &str) -> String + Send + 'static) -> (u16, Received) {
+        let (port, received, _) = peer_with_write_hook(answer, |_, _| {});
+        (port, received)
+    }
+
+    fn peer_with_write_hook(
+        mut answer: impl FnMut(&str, &str) -> String + Send + 'static,
+        mut written: impl FnMut(&str, &mut StreamOwned<rustls::ServerConnection, TcpStream>)
+        + Send
+        + 'static,
+    ) -> (u16, Received, std::thread::JoinHandle<()>) {
         use rustls::pki_types::PrivateKeyDer;
         let fixtures =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../hex-server/tests/fixtures/tls");
@@ -1205,8 +1581,9 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let received = Received::default();
         let log = received.clone();
-        std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || {
             let socket = listener.accept().unwrap().0;
+            socket.set_nodelay(true).unwrap();
             let conn = rustls::ServerConnection::new(Arc::new(tls)).unwrap();
             let mut stream = StreamOwned::new(conn, socket);
             let (mut buf, mut tag) = (Vec::new(), String::new());
@@ -1224,7 +1601,9 @@ mod tests {
                         }
                         None => line,
                     };
-                    let _ = stream.write_all(answer(&tag, command).as_bytes());
+                    if stream.write_all(answer(&tag, command).as_bytes()).is_ok() {
+                        written(command, &mut stream);
+                    }
                 }
                 match stream.read(&mut chunk) {
                     Ok(0) | Err(_) => {
@@ -1235,7 +1614,7 @@ mod tests {
                 }
             }
         });
-        (port, received)
+        (port, received, thread)
     }
 
     /// Logged by a [`peer`] once the client closed the connection.
@@ -1288,6 +1667,48 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_delivery_is_refused_before_any_uid_command() {
+        let (port, received) = peer(session);
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(port, dir.path());
+        let stop = Stop::new();
+        let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+        let mut inbox = mailbox.open().unwrap();
+        let delivery = MailDelivery {
+            validity: UidValidity::new(2).unwrap(),
+            uid: Uid::new(4).unwrap(),
+        };
+
+        let fetch = inbox.fetch(delivery, settings.max_bytes);
+        let moved = inbox.move_to(delivery, Placement::Accepted);
+        drop(inbox);
+        assert!(closed(&received), "peer did not see the connection close");
+        assert!(
+            matches!(
+                fetch,
+                Err(MailError::Refused {
+                    during: "fetch the email"
+                })
+            ),
+            "{fetch:?}"
+        );
+        assert!(
+            matches!(
+                moved,
+                Err(MailError::Refused {
+                    during: "move the email"
+                })
+            ),
+            "{moved:?}"
+        );
+        let received = received.lock().unwrap();
+        assert!(
+            !received.iter().any(|line| line.contains(" UID ")),
+            "{received:?}"
+        );
+    }
+
+    #[test]
     fn only_a_private_regular_file_of_this_account_holds_the_password() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -1326,6 +1747,189 @@ mod tests {
         ));
     }
 
+    fn responses_behind_completion(tail: String, expected: Option<ConnectionCause>) {
+        use std::os::fd::AsRawFd;
+
+        let (listed, send_tail) = std::sync::mpsc::channel();
+        let (sent, written) = std::sync::mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        let (port, received, thread) = peer_with_write_hook(
+            |tag, command| match command {
+                "SELECT INBOX" => format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n{tag} OK\r\n"),
+                _ => session(tag, command),
+            },
+            move |command, stream| {
+                if command == "UID SEARCH ALL" {
+                    stream.flush().unwrap();
+                    send_tail
+                        .recv_timeout(timeout)
+                        .expect("list did not finish");
+                    stream.conn.writer().write_all(tail.as_bytes()).unwrap();
+                    let mut wire = Vec::new();
+                    while stream.conn.wants_write() {
+                        stream.conn.write_tls(&mut wire).unwrap();
+                    }
+                    stream.sock.write_all(&wire).unwrap();
+                    sent.send(wire.len()).unwrap();
+                }
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = settings(port, dir.path());
+        settings.timeout = Duration::from_secs(1);
+        settings.poll = Duration::ZERO;
+        let stop = Stop::new();
+        let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+        let mut session = mailbox.open().unwrap();
+        session.list().unwrap();
+        listed.send(()).unwrap();
+        let wire_len = written
+            .recv_timeout(timeout)
+            .expect("peer did not send tail");
+        let socket = &session.conn.stream.sock;
+        let mut peek = vec![0u8; wire_len];
+        let deadline = Instant::now() + timeout;
+        // A peer flush only queues bytes for sending; wait for the full tail at the client.
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "client did not receive the full tail"
+            );
+            // SAFETY: socket owns the fd and peek is writable for its full length.
+            let n = unsafe {
+                libc::recv(
+                    socket.as_raw_fd(),
+                    peek.as_mut_ptr().cast(),
+                    peek.len(),
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if n == wire_len as isize {
+                break;
+            }
+            if n < 0 {
+                let error = io::Error::last_os_error();
+                assert!(
+                    matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ),
+                    "peeking for peer tail: {error}"
+                );
+            } else {
+                assert!(n > 0, "peer closed before sending the full tail");
+            }
+            std::thread::yield_now();
+        }
+        let result = session
+            .command("probe", "NOOP", None)
+            .and_then(|reply| reply.ok("probe"));
+        if result.is_ok() && expected.is_none() {
+            session.wait().unwrap();
+        }
+        drop(session);
+        thread.join().unwrap();
+        let received = received.lock().unwrap();
+        assert_eq!(
+            received.iter().any(|line| line.ends_with(" NOOP")),
+            expected.is_none(),
+            "{result:?}"
+        );
+        assert!(!received.iter().any(|line| line.ends_with(" IDLE")));
+        if let Some(cause) = expected {
+            assert!(
+                matches!(result, Err(MailError::Connection { during: "probe", cause: actual }) if actual == cause),
+                "{result:?}"
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+
+    #[test]
+    fn uidvalidity_behind_completion_is_read_from_the_socket_before_sending() {
+        let mut tail = "* OK harmless progress\r\n".repeat(1024);
+        tail.push_str("* OK [UIDVALIDITY 2] recreated\r\n");
+        responses_behind_completion(tail, Some(ConnectionCause::Protocol));
+    }
+
+    #[test]
+    fn a_stray_tag_behind_completion_ends_the_session_before_sending() {
+        responses_behind_completion(
+            "h6 NO stray\r\n".to_owned(),
+            Some(ConnectionCause::Protocol),
+        );
+    }
+
+    #[test]
+    fn conflicting_uids_behind_completion_end_the_session_before_sending() {
+        responses_behind_completion(
+            "* 1 FETCH (UID 1 UID 2)\r\n".to_owned(),
+            Some(ConnectionCause::Protocol),
+        );
+    }
+
+    #[test]
+    fn unreadable_fetches_behind_completion_end_the_session_before_sending() {
+        for line in [
+            "* 1 FETCH (UID 1) ignored",
+            "* 1 FeTcH(UID 1)",
+            "*  1 FETCH (UID 1)",
+            "* 1\tFETCH (UID 1)",
+            "* 1 FETCH (UID 1 X \"open UID 2)",
+            "* 1 FETCH (UID 1 X (open UID 2",
+            "* 1 FETCH (UID 1 X[open UID 2)",
+            "* 1 FETCH (UID 1 BODY[HEADER.FIELDS (X[] NIL)",
+            "* 1 FETCH (UID 1 X] NIL)",
+            "* 1 FETCH (UID 1 X bogus\tUID\t2)",
+            "* 1 FETCH (UID 1 X a\"b)",
+        ] {
+            responses_behind_completion(format!("{line}\r\n"), Some(ConnectionCause::Protocol));
+        }
+    }
+
+    #[test]
+    fn conflicting_sizes_behind_completion_end_the_session_before_sending() {
+        responses_behind_completion(
+            "* 1 FETCH (RFC822.SIZE 5 RFC822.SIZE 6)\r\n".to_owned(),
+            Some(ConnectionCause::Protocol),
+        );
+    }
+
+    #[test]
+    fn harmless_responses_behind_completion_keep_the_session_and_announce_mail() {
+        let mut tail = "* OK harmless progress\r\n".repeat(1024);
+        // EXISTS only grows the known count if EXPUNGE was handled.
+        tail.push_str(
+            "* 1 EXPUNGE\r\n* 1 EXISTS\r\n+ stray {5-}\r\n\
+             * OK progress {5+}\r\n* OK progress {5-}\r\n* OK progress {18446744073709551616+}\r\n\
+             * 99 FETCH (UID 999 X NIL FLAGS ($a[) BODY[] \"\" MODSEQ (12) EXT ((\"((]\")))\r\n\
+             * 1 FETCH (UID 1 INTERNALDATE \"17-Jul-1996 02:44:25 -0700\")\r\n\
+             * 2 FETCH (UID 9 BODY[HEADER.FIELDS (X[)] NIL)\r\n\
+             * 2 FETCH (UID 9 BODY[HEADER.FIELDS (X])] NIL)\r\n\
+             * 2 FETCH (UID 9 BODY[HEADER.FIELDS (X[ \"Y]Z)\" W])] NIL)\r\n\
+             * 1 FETCH (UID x)\r\n\
+             * 1 FETCHX (UID 1 UID 2)\r\n",
+        );
+        responses_behind_completion(tail, None);
+    }
+
+    #[test]
+    fn an_incomplete_response_behind_completion_times_out_before_sending() {
+        responses_behind_completion(
+            "* OK never finished".to_owned(),
+            Some(ConnectionCause::TimedOut),
+        );
+    }
+
+    #[test]
+    fn a_bye_behind_completion_closes_the_session_before_sending() {
+        responses_behind_completion(
+            "* BYE closing\r\n".to_owned(),
+            Some(ConnectionCause::Closed),
+        );
+    }
+
     #[test]
     fn search_and_fetch_replies_are_read_in_any_letter_case() {
         let (port, received) = peer(|tag, command| match command {
@@ -1362,8 +1966,8 @@ mod tests {
         assert_eq!(keyword(b"SEARCH", b"SEARCH"), Some(&b""[..]));
         assert_eq!(keyword(b"search 1 2", b"SEARCH"), Some(&b"1 2"[..]));
         assert_eq!(keyword(b"SEARCHES 1", b"SEARCH"), None);
-        assert!(fetch_items(b"* 1 FETCHX (UID 1)").is_none());
-        assert!(fetch_items(b"* 1 fetch (UID 1)").is_some());
+        assert!(fetch_items(b"* 1 FETCHX (UID 1)", false).is_none());
+        assert!(fetch_items(b"* 1 fetch (UID 1)", false).is_some());
     }
 
     #[test]
@@ -1410,12 +2014,430 @@ mod tests {
     }
 
     #[test]
-    fn kept_literals_hold_only_their_own_bytes() {
-        // Many FETCH lines with 1-byte literals arrive together, so each literal is cut from
-        // a buffer holding far more.
-        let flood = "* 1 FETCH (UID 1 X {1}\r\na)\r\n".repeat(2000);
+    fn response_line_limit_includes_a_split_terminator() {
+        for (len, split, accepted) in [
+            (MAX_LINE + 1, false, false),
+            (MAX_LINE, false, true),
+            (MAX_LINE, true, true),
+        ] {
+            let (port, _) = peer(|tag, command| match tag {
+                "h99" => "\n".to_owned(),
+                _ => session(tag, command),
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let settings = settings(port, dir.path());
+            let stop = Stop::new();
+            let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+            let mut session = mailbox.open().unwrap();
+            if split {
+                session
+                    .conn
+                    .send("test", b"h99 UID SEARCH ALL\r\n")
+                    .unwrap();
+            }
+            session.conn.buf.resize(len, b'x');
+            session.conn.buf.push(b'\r');
+            if !split {
+                session.conn.buf.push(b'\n');
+            }
+            let result = session.conn.line("test");
+            if accepted {
+                assert_eq!(result.unwrap().len(), len);
+                session.list().unwrap();
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(MailError::Connection {
+                        cause: ConnectionCause::Protocol,
+                        ..
+                    })
+                ));
+                assert!(session.list().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_response_starts_in_command_replies_end_the_session() {
+        let failures: Vec<_> = [
+            "",
+            " * SEARCH",
+            "**",
+            "*",
+            "*\tSEARCH",
+            "\0* SEARCH",
+            "\u{feff}* SEARCH",
+            "h5OK done",
+            "h5 OKAY done",
+        ]
+        .into_iter()
+        .filter_map(|line| rejected_response("UID SEARCH ALL", &format!("{line}\r\nh5 OK\r\n")))
+        .collect();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn a_tag_sharing_the_current_prefix_ends_the_session() {
+        for command in ["CAPABILITY", "IDLE"] {
+            let (port, _) = peer(move |tag, request| {
+                if request == command {
+                    assert_eq!(tag, "h1");
+                    "+ ready\r\nh10 OK wrong tag\r\nh1 OK\r\n".to_owned()
+                } else {
+                    session(tag, request)
+                }
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let mut settings = settings(port, dir.path());
+            settings.poll = Duration::ZERO;
+            let stop = Stop::new();
+            let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+            let result = mailbox.open().and_then(|mut session| {
+                session.tag = 0;
+                session.wait()
+            });
+            assert!(
+                matches!(
+                    result,
+                    Err(MailError::Connection {
+                        cause: ConnectionCause::Protocol,
+                        ..
+                    })
+                ),
+                "{command}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_matching_well_formed_uidvalidity_may_complete_a_command() {
+        for (command, code, accepted) in [
+            (
+                "UID SEARCH ALL",
+                "ok [UidValidity 1] UIDVALIDITY stays the same",
+                true,
+            ),
+            ("UID SEARCH ALL", "OK [UIDVALIDITY 2] changed", false),
+            ("UID SEARCH ALL", "OK [UIDVALIDITY 01] malformed", false),
+            ("IDLE", "OK [UIDVALIDITY 1] unchanged", true),
+            ("IDLE", "OK [UIDVALIDITY 2] changed", false),
+            ("DONE", "OK [UIDVALIDITY 1] unchanged {5+}", true),
+            ("DONE", "OK [UIDVALIDITY 2] changed", false),
+        ] {
+            let (port, _) = peer(move |tag, request| {
+                if request == command {
+                    format!("{tag} {code}\r\n")
+                } else if request == "IDLE" {
+                    "* 1 EXISTS\r\n+ ready\r\n".to_owned()
+                } else {
+                    session(tag, request)
+                }
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let mut settings = settings(port, dir.path());
+            settings.poll = Duration::ZERO;
+            let stop = Stop::new();
+            let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+            let mut session = mailbox.open().unwrap();
+            let result = if command == "UID SEARCH ALL" {
+                session.list().map(drop)
+            } else {
+                session.wait()
+            };
+            if accepted {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(MailError::Connection {
+                            cause: ConnectionCause::Protocol,
+                            ..
+                        })
+                    ),
+                    "{command} {code}: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn select_must_state_a_value_matching_every_announcement() {
+        for (earlier, untagged, tagged, accepted) in [
+            ("", "", "OK [UIDVALIDITY 1] selected", true),
+            ("", "* OK [UIDVALIDITY 1]\r\n", "OK [UIDVALIDITY 2]", false),
+            ("* OK [UIDVALIDITY 2]\r\n", "", "OK [UIDVALIDITY 1]", false),
+            ("* OK [UIDVALIDITY 1]\r\n", "", "OK selected", false),
+            ("* OK [UIDVALIDITY 1]\r\n", "", "OK [UIDVALIDITY 1]", true),
+        ] {
+            let (port, _) = peer(move |tag, command| match command {
+                "CAPABILITY" => format!("{earlier}{}", session(tag, command)),
+                "SELECT INBOX" => format!("{untagged}{tag} {tagged}\r\n"),
+                "UID FETCH 4 (UID BODY.PEEK[])" => {
+                    format!("* 1 FETCH (UID 4 BODY[] {{1}}\r\nx)\r\n{tag} OK\r\n")
+                }
+                _ => session(tag, command),
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let settings = settings(port, dir.path());
+            let stop = Stop::new();
+            let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+            let result = mailbox.open();
+            if accepted {
+                assert_eq!(result.unwrap().fetch(body_delivery(), 1024).unwrap(), b"x");
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(MailError::Connection {
+                            during: "select INBOX",
+                            cause: ConnectionCause::Protocol,
+                        })
+                    ),
+                    "{earlier:?} {untagged:?} {tagged:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn uidvalidity_outside_a_status_code_ends_the_session() {
+        let mut failures = Vec::new();
+        for line in [
+            "+ [UIDVALIDITY 1] ready",
+            "* STATUS INBOX (UIDVALIDITY 1)",
+            "* OK text mentions UIDVALIDITY",
+            "* 1 FETCH (FLAGS (uidvalidity))",
+        ] {
+            failures.extend(rejected_response(
+                "UID SEARCH ALL",
+                &format!("{line}\r\nh5 OK\r\n"),
+            ));
+        }
+        for response in [
+            "* 1 FETCH (UID 4 FLAGS (UIDVALIDITY) BODY[] {1}\r\nx)\r\nh5 OK\r\n",
+            "* 1 FETCH (UID 4 BODY[] {1}\r\nx FLAGS (UIDVALIDITY))\r\nh5 OK\r\n",
+            "* 1 FETCH (UID 4 FLAGS (UIDVALIDITY) BODY[] {1025}\r\n",
+        ] {
+            failures.extend(rejected_response("UID FETCH 4 (UID BODY.PEEK[])", response));
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn nonsync_literals_on_data_lines_end_the_session_before_reading_them() {
+        let failures: Vec<_> = ["5+", "5-", "18446744073709551616+"]
+            .into_iter()
+            .filter_map(|size| {
+                rejected_response(
+                    "UID SEARCH ALL",
+                    &format!("* LIST () \"/\" {{{size}}}\r\nh5 OK\r\n"),
+                )
+            })
+            .collect();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    fn rejected_response(command: &'static str, response: &str) -> Option<String> {
+        let wire = if command == "IDLE" {
+            format!("+ idling\r\n{response}")
+        } else {
+            response.to_owned()
+        };
+        let (port, received, peer) = peer_with_write_hook(
+            move |tag, request| {
+                if request == command {
+                    wire.clone()
+                } else {
+                    session(tag, request)
+                }
+            },
+            |_, _| {},
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = settings(port, dir.path());
+        settings.timeout = Duration::from_millis(300);
+        let stop = Stop::new();
+        let mut mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+        mailbox.idle_renewal = settings.timeout;
+        let result = mailbox.open().and_then(|mut session| {
+            let result = match command {
+                "UID SEARCH ALL" => session.list().map(drop),
+                "UID FETCH 4 (UID BODY.PEEK[])" => session.fetch(body_delivery(), 1024).map(drop),
+                "IDLE" => session.wait(),
+                _ => panic!("unexpected command: {command}"),
+            };
+            let _ = session.list();
+            result
+        });
+        peer.join().unwrap();
+        let received = received.lock().unwrap();
+        let sent = received
+            .iter()
+            .position(|line| {
+                line.split_once(' ')
+                    .is_some_and(|(_, rest)| rest == command)
+            })
+            .unwrap();
+        if matches!(
+            result,
+            Err(MailError::Connection {
+                cause: ConnectionCause::Protocol,
+                ..
+            })
+        ) && received[sent + 1..] == [CLOSED]
+        {
+            None
+        } else {
+            Some(format!(
+                "{command}: {response:?}: {result:?}; next: {:?}",
+                &received[sent + 1..]
+            ))
+        }
+    }
+
+    fn body_delivery() -> MailDelivery {
+        MailDelivery {
+            validity: UidValidity::new(1).unwrap(),
+            uid: Uid::new(4).unwrap(),
+        }
+    }
+
+    #[test]
+    fn malformed_literal_responses_end_the_session_at_the_announcement() {
+        let mut failures = Vec::new();
+        for (command, rows) in [
+            (
+                "UID SEARCH ALL",
+                [
+                    "* 1 EXISTS {1}",
+                    "* 1 RECENT {1}",
+                    "* 1 EXPUNGE {1}",
+                    "* SEARCH 1 {1}",
+                    "* CAPABILITY X {1}",
+                    "* FLAGS () {1}",
+                    "* XFOO {1}",
+                    "* LIST (invalid) \"/\" {1}",
+                    "* LIST () \"/\" {1}",
+                    "* LIST () \"ab\" {1}",
+                    "* LIST () \"/\" foo {1}",
+                    "* 1 FETCH (BODY[BOGUS] {1}",
+                    "* 1 FETCH (UID 1 BODY[] {1}",
+                ]
+                .as_slice(),
+            ),
+            ("SELECT INBOX", ["* 1 FETCH (BODY[] {1}"].as_slice()),
+            ("IDLE", ["* 1 FETCH (BODY[] {1}"].as_slice()),
+            (
+                "UID FETCH 4 (UID BODY.PEEK[])",
+                [
+                    "* 0 FETCH (BODY[] {1}",
+                    "* 01 FETCH (BODY[] {1}",
+                    "* 4294967296 FETCH (BODY[] {1}",
+                    "* 1 FETCH (BODY[BOGUS] {1}",
+                    "* 1 FETCH (BODY[TEXT] {1}",
+                    "* 1 FETCH (BODY[ {1}",
+                    "* 1 FETCH (BODY] {1}",
+                    "* 1 FETCH (BODY[[]] {1}",
+                    "* 1 FETCH (BODY[]] {1}",
+                    "* 1 FETCH (BODY[]<0> {1}",
+                    "* 1 FETCH (UID 0 BODY[] {1}",
+                    "* 1 FETCH (UID 01 BODY[] {1}",
+                    "* 1 FETCH (UID x BODY[] {1}",
+                    "* 1 FETCH (UID \"4\" BODY[] {1}",
+                    "* 1 FETCH (RFC822.SIZE +1 BODY[] {1}",
+                    "* 1 FETCH (RFC822.SIZE 4294967296 BODY[] {1}",
+                    "* 1 FETCH (FLAGS (a(b)) BODY[] {1}",
+                    "* 1 FETCH (FLAGS (\"a\") BODY[] {1}",
+                    "* 1 FETCH (FLAGS (a\x7f) BODY[] {1}",
+                    "* 1 FETCH (FLAGS (\\) BODY[] {1}",
+                    "* 1 FETCH (FLAGS (a  b) BODY[] {1}",
+                    "* 1 FETCH (FLAGS a BODY[] {1}",
+                    "* 1 FETCH (X 1 BODY[] {1}",
+                    "* 1 FETCH (UID 4 X {foo} BODY[] {1}",
+                    "* 1 FETCH (UID 4 BODY[] {5} BODY[TEXT] {1}",
+                    "* 1 FETCH (UID 1BODY[] {1}",
+                    "* 1 FETCH ( BODY[] {1}",
+                    "* 1 FETCH (FLAGS() BODY[] {1}",
+                    "* 1 FETCH (FLAGS ()UID 4 BODY[] {1}",
+                    "* 1 FETCH (FLAGS ()BODY[] {1}",
+                    "* 1 FETCH (BODY[]{1}",
+                    "* 1 FETCH (UID 1  BODY[] {1}",
+                    "* 1 FETCH (UID  4 BODY[] {1}",
+                    "* 1 FETCH (UID 4  FLAGS () BODY[] {1}",
+                    "* 1 FETCH (FLAGS () {1}",
+                    "* 1 FETCH (UID {1}",
+                    "* 1 FETCH (X {1}",
+                    "* 1 FETCH (X ({1}",
+                    "* 1 FETCH (FLAGS ({1}",
+                    "* 1 FETCH ({1}",
+                    "* 1 FETCH (UID 1) {1}",
+                    "* LIST () \"/\" {1}",
+                ]
+                .as_slice(),
+            ),
+        ] {
+            for row in rows {
+                // No payload or completion: trying to read the literal times out.
+                failures.extend(rejected_response(command, &format!("{row}\r\n")));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn a_literal_behind_completion_ends_the_session_before_sending() {
+        responses_behind_completion(
+            "* 1 FETCH (BODY[] {1}\r\n".to_owned(),
+            Some(ConnectionCause::Protocol),
+        );
+    }
+
+    #[test]
+    fn malformed_literal_responses_end_the_session_after_the_literal() {
+        let failures: Vec<_> = [
+            "",
+            "UID 1)",
+            " )",
+            ") extra",
+            " X 1)",
+            " UID)",
+            " BODY[] {1}",
+        ]
+        .into_iter()
+        .filter_map(|rest| {
+            rejected_response(
+                "UID FETCH 4 (UID BODY.PEEK[])",
+                &format!("* 1 FETCH (UID 4 BODY[] {{1}}\r\nx{rest}\r\n"),
+            )
+        })
+        .collect();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn valid_literal_responses_keep_the_session() {
+        let status_text = "* OK [UIDVALIDITY 2] x\r\n";
+        let mut rows = [
+            ("* 1 FETCH (UID 4 BODY[]", "hello", ")"),
+            ("* 1 FETCH (UID 4 UID 4 BODY[]", "hello", " UID 4)"),
+            (
+                "* 1 FETCH (FLAGS (\\Seen $Label) UID 4 RFC822.SIZE 5 BODY[]",
+                "hello",
+                ")",
+            ),
+            ("* 1 FETCH (BODY[]", "hello", " UID 4 FLAGS ())"),
+            ("* 1 fetch (uid 4 body[]", status_text, ")"),
+        ]
+        .into_iter();
         let (port, _) = peer(move |tag, command| match command {
-            "UID SEARCH ALL" => format!("{flood}* SEARCH\r\n{tag} OK\r\n"),
+            "UID FETCH 4 (UID BODY.PEEK[])" => {
+                let (prefix, body, suffix) = rows.next().unwrap();
+                format!(
+                    "{prefix} {{{}}}\r\n{body}{suffix}\r\n{tag} OK\r\n",
+                    body.len()
+                )
+            }
             _ => session(tag, command),
         });
         let dir = tempfile::tempdir().unwrap();
@@ -1423,28 +2445,150 @@ mod tests {
         let stop = Stop::new();
         let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
         let mut session = mailbox.open().unwrap();
-        let reply = session
-            .command("list INBOX", "UID SEARCH ALL", MAX_LITERAL, None)
-            .unwrap();
-        assert_eq!(reply.fetched.len(), 2000);
-        for line in &reply.fetched {
-            let literal = &line.literals[0].1;
-            assert_eq!(literal, b"a");
-            // Within the bookkeeping `held` charges for it.
-            assert!(
-                literal.capacity() as u64 <= RECORD,
-                "{}",
-                literal.capacity()
+        for body in ["hello", "hello", "hello", "hello", status_text] {
+            assert_eq!(
+                session.fetch(body_delivery(), 1024).unwrap(),
+                body.as_bytes()
             );
+            assert!(session.list().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn a_second_body_of_the_requested_uid_must_match_the_first() {
+        for (size, second, equal) in [(5, "first", true), (5, "other", false), (1025, "", false)] {
+            let (port, _) = peer(move |tag, command| match command {
+                "UID FETCH 4 (UID BODY.PEEK[])" => format!(
+                    "* 1 FETCH (UID 4 BODY[] {{5}}\r\nfirst)\r\n\
+                     * 1 FETCH (UID 4 BODY[] {{{size}}}\r\n{second})\r\n{tag} OK\r\n"
+                ),
+                _ => session(tag, command),
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let settings = settings(port, dir.path());
+            let stop = Stop::new();
+            let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+            let mut session = mailbox.open().unwrap();
+            let result = session.fetch(body_delivery(), 1024);
+            if equal {
+                assert_eq!(result.unwrap(), b"first");
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(MailError::Connection {
+                            cause: ConnectionCause::Protocol,
+                            ..
+                        })
+                    ),
+                    "{size} {second:?}: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_kept_literal_holds_only_its_own_bytes() {
+        // The small body shares a read buffer with many following responses.
+        let flood = "* OK still here\r\n".repeat(2000);
+        let (port, _) = peer(move |tag, command| match command {
+            "UID FETCH 4 (UID BODY.PEEK[])" => {
+                format!("* 1 FETCH (UID 4 BODY[] {{1}}\r\na)\r\n{flood}{tag} OK\r\n")
+            }
+            _ => session(tag, command),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(port, dir.path());
+        let stop = Stop::new();
+        let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+        let mut session = mailbox.open().unwrap();
+        let body = session.fetch(body_delivery(), 1024).unwrap();
+        assert_eq!(body, b"a");
+        assert!(body.capacity() as u64 <= RECORD, "{}", body.capacity());
+    }
+
+    #[test]
+    fn a_body_literal_leaves_the_next_response_intact() {
+        let (port, received) = peer(|tag, command| match command {
+            "UID FETCH 4 (UID BODY.PEEK[])" => {
+                format!("* 1 FETCH (UID 4 BODY[] {{1}}\r\na)\r\n* 1 EXISTS\r\n{tag} OK\r\n")
+            }
+            _ => session(tag, command),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = settings(port, dir.path());
+        settings.poll = Duration::ZERO;
+        let stop = Stop::new();
+        let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+        let mut session = mailbox.open().unwrap();
+        assert_eq!(session.fetch(body_delivery(), 1024).unwrap(), b"a");
+        session.wait().unwrap();
+        session.list().unwrap();
+        // EXISTS after the literal causes an immediate rescan without IDLE.
+        assert!(
+            !received
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.ends_with(" IDLE"))
+        );
+    }
+
+    #[test]
+    fn an_unreadable_fetch_during_idle_ends_the_session() {
+        let (port, _) = peer(|tag, command| match command {
+            "IDLE" => format!("+ idling\r\n* 1 FETCH (UID 1 X \"open UID 2)\r\n{tag} OK\r\n"),
+            _ => session(tag, command),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = settings(port, dir.path());
+        settings.poll = Duration::ZERO;
+        let stop = Stop::new();
+        let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+        let mut session = mailbox.open().unwrap();
+        assert!(matches!(
+            session.wait(),
+            Err(MailError::Connection {
+                during: "wait for new mail",
+                cause: ConnectionCause::Protocol,
+            })
+        ));
+        assert!(matches!(
+            session.list(),
+            Err(MailError::Connection {
+                cause: ConnectionCause::Closed,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_quoted_empty_body_is_refused_without_ending_the_session() {
+        let (port, _) = peer(|tag, command| match command {
+            "UID FETCH 4 (UID BODY.PEEK[])" => {
+                format!("* 1 FETCH (UID 4 BODY[] \"\")\r\n{tag} OK\r\n")
+            }
+            _ => session(tag, command),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(port, dir.path());
+        let stop = Stop::new();
+        let mailbox = ImapMailbox::new(&settings, &stop).unwrap();
+        let mut session = mailbox.open().unwrap();
+        assert!(matches!(
+            session.fetch(body_delivery(), 1024),
+            Err(MailError::Refused {
+                during: "fetch the email"
+            })
+        ));
+        assert!(session.list().unwrap().is_empty());
     }
 
     #[test]
     fn a_due_idle_renewal_ends_the_idle_and_rescans_in_the_same_session() {
         let (port, received) = peer(|tag, command| match command {
-            // A complete literal read before the IDLE must not count as one cut short.
-            "UID SEARCH ALL" => {
-                format!("* 1 FETCH (UID 1 X {{1}}\r\na)\r\n* SEARCH\r\n{tag} OK\r\n")
+            "UID FETCH 4 (UID BODY.PEEK[])" => {
+                format!("* 1 FETCH (UID 4 BODY[] {{1}}\r\na)\r\n{tag} OK\r\n")
             }
             "IDLE" => "+ idling\r\n".to_owned(),
             "DONE" => format!("{tag} OK idle done\r\n"),
@@ -1456,6 +2600,7 @@ mod tests {
         let mut mailbox = ImapMailbox::new(&settings, &stop).unwrap();
         mailbox.idle_renewal = Duration::from_millis(300);
         let mut session = mailbox.open().unwrap();
+        assert_eq!(session.fetch(body_delivery(), 1024).unwrap(), b"a");
         session.list().unwrap();
         let started = Instant::now();
         session.wait().unwrap();
@@ -1472,45 +2617,83 @@ mod tests {
     }
 
     #[test]
-    fn a_renewal_due_inside_a_literal_ends_the_session_without_done() {
-        // Cut inside the literal, then inside the rest of its line.
-        for during in ["* 1 FETCH (X {10}\r\nabc", "* 1 FETCH (X {3}\r\nabc"] {
-            let (port, received) = peer(move |tag, command| match command {
-                "IDLE" => format!("+ idling\r\n{during}"),
-                _ => session(tag, command),
-            });
-            let dir = tempfile::tempdir().unwrap();
-            let settings = settings(port, dir.path());
-            let stop = Stop::new();
-            let mut mailbox = ImapMailbox::new(&settings, &stop).unwrap();
-            mailbox.idle_renewal = Duration::from_millis(300);
-            let mut session = mailbox.open().unwrap();
-            session.list().unwrap();
-            let ended = session.wait().unwrap_err();
-            assert!(
-                matches!(
-                    ended,
-                    MailError::Connection {
-                        cause: ConnectionCause::TimedOut,
-                        ..
-                    }
-                ),
-                "{ended:?}"
-            );
-            assert!(session.list().is_err());
-            assert!(!received.lock().unwrap().iter().any(|l| l == "DONE"));
-        }
+    fn quoted_strings_escape_quotes_and_backslashes() {
+        assert_eq!(quoted(r#"a"b\c"#), r#""a\"b\\c""#);
     }
 
     #[test]
-    fn quoted_strings_escape_quotes_and_backslashes() {
-        assert_eq!(quoted(r#"a"b\c"#), r#""a\"b\\c""#);
-        assert_eq!(
-            response_code(
-                b"* OK [UIDVALIDITY 3857529045] UIDs valid",
-                b"* OK [UIDVALIDITY "
+    fn uidvalidity_distinguishes_invalid_codes_from_other_responses() {
+        let cases: &[(&[u8], _)] = &[
+            (
+                b"* ok [UidValidity 3857529045] UIDs valid",
+                Ok(Some(3_857_529_045)),
             ),
-            Some(3_857_529_045)
-        );
+            (b"* OK [UIDVALIDITY 1]", Ok(Some(1))),
+            (b"* OK [UIDVALIDITY 4294967295]", Ok(Some(u32::MAX))),
+            (b"* OK [UIDVALIDITY]", Err(())),
+            (b"* OK [UIDVALIDITY ]", Err(())),
+            (b"* OK [UIDVALIDITY 0]", Err(())),
+            (b"* OK [UIDVALIDITY 05]", Err(())),
+            (b"* OK [UIDVALIDITY 4294967296]", Err(())),
+            (b"* OK [UIDVALIDITY +5]", Err(())),
+            (b"* OK [UIDVALIDITY -5]", Err(())),
+            (b"* OK [UIDVALIDITY 5 ]", Err(())),
+            (b"* OK [UIDVALIDITY  5]", Err(())),
+            (b"* OK  [UIDVALIDITY 5]", Err(())),
+            (b"* OK\t[UIDVALIDITY 5]", Err(())),
+            (b"* OK [UIDVALIDITY\t5]", Err(())),
+            (b"* OK [UIDVALIDITY bogus]", Err(())),
+            (b"* OK [UIDVALIDITY \xff]", Err(())),
+            (b"* OK [UIDVALIDITY", Err(())),
+            (b"* OK [UIDVALIDITY 5", Err(())),
+            (b"* OK [UIDVALIDITY 5]text", Err(())),
+            (b"* NO [UIDVALIDITY 5]", Err(())),
+            (b"* BAD [UIDVALIDITY 5]", Err(())),
+            (b"* BYE [UIDVALIDITY 5]", Err(())),
+            (b"* PREAUTH [UIDVALIDITY 5]", Err(())),
+            (b"* OTHER [UIDVALIDITY 5]", Err(())),
+            (b"* OK [UIDVALIDITYX 1]", Err(())),
+            (b"* OK [UIDVALIDITY-OTHER 1]", Err(())),
+            (b"* OK [UIDVALIDITY\" 5]", Err(())),
+            (b"* OK [UIDVALIDITY\\ 5]", Err(())),
+            (b"*  OK [UIDVALIDITY 5]", Err(())),
+            (b"* [UIDVALIDITY 5]", Err(())),
+            (b"* OK[UIDVALIDITY 5]", Err(())),
+            (b"* OK [UIDNEXT 4]", Ok(None)),
+            (b"* OK see [UIDVALIDITY 5]", Err(())),
+            (b"* 1 EXISTS", Ok(None)),
+            (
+                b"* 1 FETCH (FLAGS (OldUidValidityBackup UIDVALIDITY))",
+                Err(()),
+            ),
+            (b"* OK UIDVALIDITY=2", Err(())),
+            (b"* OK was UIDVALIDITY.", Err(())),
+            (b"* OK \xffUIDVALIDITY\xff", Err(())),
+            (b"* UIDVALIDITY", Err(())),
+            (b"* 1 FETCH (FLAGS (OldUidValidityBackup))", Ok(None)),
+            (
+                b"* FLAGS (Old-UidValidity $UidValidity UidValidity_2)",
+                Ok(None),
+            ),
+            (b"* FLAGS (UidValidity2 4UIDVALIDITY)", Ok(None)),
+            (
+                b"* OK [PERMANENTFLAGS (OldUidValidityBackup \\*)] ok",
+                Ok(None),
+            ),
+            (b"* 1 FETCH (X \"[UIDVALIDITY 5]\")", Err(())),
+            (b"h1 OK [UIDVALIDITY 5]", Ok(Some(5))),
+            (b"+ OK [UIDVALIDITY 5]", Err(())),
+        ];
+        for &(line, expected) in cases {
+            let status = line
+                .strip_prefix(b"* ")
+                .or_else(|| line.strip_prefix(b"h1 "));
+            assert_eq!(
+                uid_validity(line, status).map(|result| result.map(UidValidity::get)),
+                expected,
+                "{:?}",
+                String::from_utf8_lossy(line)
+            );
+        }
     }
 }

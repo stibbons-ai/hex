@@ -66,7 +66,7 @@ fn measure(folder: &Path, private: bool) -> Result<(), String> {
 
 fn score(mime: &MimeEmail, raw: Vec<u8>, expected: ExpectedIntake) -> Result<Row, String> {
     let intake = Intake {
-        id: IntakeId::generate(),
+        id: IntakeId::derive(&raw),
         run: RunId::generate(),
         raw: Cell::new(Some(raw)),
         state: Cell::new(IntakeState::Pending),

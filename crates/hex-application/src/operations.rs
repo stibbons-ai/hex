@@ -43,6 +43,8 @@ pub enum LedgerError {
     Corrupt(&'static str),
     /// The state was written by another schema version, which this build cannot read.
     UnsupportedSchema { found: i64, expected: i64 },
+    /// An obsolete Intake store cannot be read by this build.
+    ObsoleteIntakeSchema { found: i64, expected: i64 },
     /// The run is not pending, so it can no longer be marked succeeded, failed or retried.
     NotPending,
     /// The store failed while doing `during`, for a cause the adapter classified. Neither
@@ -97,6 +99,14 @@ impl fmt::Display for LedgerError {
             Self::UnsupportedSchema { found, expected } => write!(
                 f,
                 "stored schema version {found} is not supported (this build reads {expected})"
+            ),
+            Self::ObsoleteIntakeSchema { found, expected } => write!(
+                f,
+                "{}; stop hex and remove intake.sqlite and documents.sqlite together",
+                Self::UnsupportedSchema {
+                    found: *found,
+                    expected: *expected
+                }
             ),
             Self::NotPending => f.write_str("the run is not pending"),
             Self::Storage { during, cause } => write!(f, "cannot {during}: {cause}"),

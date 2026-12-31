@@ -258,16 +258,265 @@ fn operation_identity_is_a_fixed_vector_of_its_canonical_name() {
     assert!(OperationName::parse(&"a".repeat(32)).is_ok());
 }
 
+// Independently computed with Bun node:crypto SHA-1 over namespace || name, then UUID bits.
+const MESSAGE_ID: &str = "intake_68d3a565-bc53-513a-9ad7-2be876b73168";
+const FALLBACK: &str = "intake_97d9b99b-ae03-5798-a38e-635b6568fa72";
+const RAW_FALLBACK: &[u8] = b"Date: D\nFrom: F\nSubject: One\nSubject: Two\n\nBody\r\n";
+
+#[test]
+fn intake_identity_normalizes_message_id_without_folding_case_or_using_other_content() {
+    for raw in [
+        &b"Message-ID: <AbC@example.test>\r\n\r\nbody"[..],
+        b"mESSAGE-id \t: \r\n\t<AbC@example.test>\t \n\nother body",
+        b"Message-ID: AbC@example.test",
+        b"Received: x\n Message-ID: <a@b>\nMessage-ID: <AbC@example.test>",
+        b"Date: D\nFrom: F\nSubject: One\nMessage-ID: <AbC@example.test>\n\nbody",
+        b"Date: E\nFrom: G\nSubject: Two\nMessage-ID: <AbC@example.test>\n\nbody",
+    ] {
+        let id = IntakeId::derive(raw);
+        assert_eq!(id.to_string(), MESSAGE_ID, "{raw:?}");
+        assert_eq!(IntakeId::from_bytes(id.to_bytes()), Ok(id));
+        assert_eq!(MESSAGE_ID.parse(), Ok(id));
+    }
+    for raw in [
+        b"Message-ID: <abc@example.test>",
+        b"Message-ID: <AbC@Example.test>",
+    ] {
+        assert_ne!(IntakeId::derive(raw).to_string(), MESSAGE_ID);
+    }
+    assert_eq!(
+        IntakeId::from_bytes(RUN.parse::<RunId>().unwrap().to_bytes()),
+        Err(IdError::WrongVersion { expected: 5 })
+    );
+}
+
+#[test]
+fn intake_identity_ignores_comments_only_around_bracketed_message_ids() {
+    for value in [
+        &b"<AbC@example.test> (original)"[..],
+        b"(original) <AbC@example.test>",
+        b"(first) <AbC@example.test> (last)",
+        b"(first)<AbC@example.test>(last)",
+        b"(first)(second) \t<AbC@example.test> (third)(fourth)",
+        b"(outer (inner) outer) <AbC@example.test>",
+        b"(escaped \\) and \\() <AbC@example.test>",
+        b"(<x@y>) <AbC@example.test> (<y@x>)",
+        b"(folded\r\n\tcomment) <AbC@example.test>\r\n (also folded)",
+        b"(\xff\x01) <AbC@example.test> (\xc3\xa9)",
+    ] {
+        let raw = [b"Message-ID: ", value, b"\n", RAW_FALLBACK].concat();
+        assert_eq!(IntakeId::derive(&raw).to_string(), MESSAGE_ID, "{value:?}");
+    }
+    let original = IntakeId::derive(
+        &[
+            &b"Message-ID: (original) <AbC@example.test>\n"[..],
+            RAW_FALLBACK,
+        ]
+        .concat(),
+    );
+    for value in [
+        &b"(original) <other@example.test>"[..],
+        b"(original) <abc@example.test>",
+    ] {
+        let raw = [b"Message-ID: ", value, b"\n", RAW_FALLBACK].concat();
+        let id = IntakeId::derive(&raw);
+        assert_ne!(id, original);
+        assert_ne!(id.to_string(), FALLBACK);
+    }
+}
+
+#[test]
+fn intake_identity_preserves_message_id_domain_literals() {
+    let derive = |value: &str| {
+        let header = format!("Message-ID: {value}\n");
+        IntakeId::derive(&[header.as_bytes(), RAW_FALLBACK].concat()).to_string()
+    };
+    // These UUIDv5 vectors were computed with Bun node:crypto, as above.
+    let literal = "intake_c03bbda0-dc38-55a3-942a-f1189b33dab0";
+    for value in [
+        "<AbC@[(x)<y>]>",
+        "AbC@[(x)<y>]",
+        "(first) <AbC@[(x)<y>]> (last)",
+    ] {
+        assert_eq!(derive(value), literal, "{value}");
+    }
+    let mut ids = HashSet::from([literal.to_owned(), FALLBACK.to_owned()]);
+    for value in [
+        "<One@[(x)<y>]>",
+        "<abc@[(x)<y>]>",
+        "<AbC@[(z)<y>]>",
+        "<a@[(x)@y]>",
+        "<b@[(x)@y]>",
+    ] {
+        assert!(ids.insert(derive(value)), "{value}");
+    }
+    assert_eq!(
+        derive("<a@[]>"),
+        "intake_ebbdadb5-1c63-5800-86f5-2067263e896b"
+    );
+    for value in ["<a@[b]>", "a@[b]"] {
+        assert_eq!(derive(value), "intake_092d06eb-4311-5006-990f-5a3ccb14a8b9");
+    }
+}
+
+#[test]
+fn intake_identity_preserves_utf8_message_id_bytes() {
+    let derive = |value: &str| {
+        let header = format!("Message-ID: {value}\n");
+        IntakeId::derive(&[header.as_bytes(), RAW_FALLBACK].concat()).to_string()
+    };
+    // These UUIDv5 vectors were computed with Bun node:crypto, as above.
+    let cafe = "intake_5e4243da-e5d9-57c1-9488-8537f602206d";
+    for (value, expected) in [
+        ("<caf\u{e9}@example.org>", cafe),
+        ("caf\u{e9}@example.org", cafe),
+        ("(before) <caf\u{e9}@example.org> (after)", cafe),
+        (
+            "<th\u{e9}@example.org>",
+            "intake_72b95572-feb1-565e-b477-57820491af97",
+        ),
+        (
+            "<cafe\u{301}@example.org>",
+            "intake_3e444c9e-fb65-5326-aed7-8f68c5a3a790",
+        ),
+        (
+            "<a@ex\u{e4}mple.org>",
+            "intake_ca7b98a4-36aa-5b69-a116-97ef270534ac",
+        ),
+        (
+            "<a@[caf\u{e9}]>",
+            "intake_1d149bec-2d9f-5fe6-a67f-30a3b1d86d80",
+        ),
+    ] {
+        assert_eq!(derive(value), expected, "{value}");
+    }
+    assert_ne!(derive("<CAF\u{c9}@example.org>"), cafe);
+
+    let mut ids = HashSet::from([FALLBACK.to_owned()]);
+    for value in ["<a@[(\u{e9})]>", "<b@[(\u{e9})]>"] {
+        assert!(ids.insert(derive(value)), "{value}");
+    }
+
+    assert_eq!(
+        IntakeId::derive(b"Message-ID: <a@[b>(\xff]>)"),
+        IntakeId::derive(b"Message-ID: <a@[b>")
+    );
+}
+
+#[test]
+fn absent_or_unusable_message_id_uses_the_stable_fallback() {
+    assert_eq!(IntakeId::derive(RAW_FALLBACK).to_string(), FALLBACK);
+    let mut mismatches = Vec::new();
+    for header in [
+        &b"Message-ID: \t\n"[..],
+        b"Message-ID: <a@b>\nMessage-ID: <a@b>\n",
+        b"Message-ID: <a@b>\nMessage-ID: malformed\n",
+        b"Message-ID: malformed\nMessage-ID: <a@b>\n",
+        b"Received: x\n Message-ID: <a@b>\n",
+        b" Message-ID: <a@b>\n",
+        b"Message-ID: <a@b> (open\n",
+        b"Message-ID: <a@b> x)\n",
+        b"Message-ID: <a@b> (x\\)\n",
+        b"Message-ID: <a@b> (x\\\n",
+        b"Message-ID: (c) a@b\n",
+        b"Message-ID: a@b (c)\n",
+        b"Message-ID: (<a@b>)\n",
+        b"Message-ID: <a@b> x\n",
+        b"Message-ID: <a@b> (c) <c@d>\n",
+        b"Message-ID: <a@b(c)>\n",
+        b"Message-ID: <<a@b>>\n",
+        b"Message-ID: <a@b\n",
+        b"Message-ID: <a<b@c>\n",
+        b"Message-ID: a<b@c\n",
+        b"Message-ID: a>b@c\n",
+        b"Message-ID: a(b@c\n",
+        b"Message-ID: a)b@c\n",
+        b"Message-ID: <a@[(x)>\n",
+        b"Message-ID: <a@[(x) >\n",
+        b"Message-ID: <a@[(x)]\n",
+        b"Message-ID: <a@[(x)]c>\n",
+        b"Message-ID: a@[(x)]c\n",
+        b"Message-ID: <a@[(x) ]>\n",
+        b"Message-ID: <a@[(x)\x7f]>\n",
+        b"Message-ID: <a@[(\\x)]>\n",
+        b"Message-ID: <a@[([)]>\n",
+        b"Message-ID: <a(b@[c]>\n",
+        b"Message-ID: <@[(x)]>\n",
+        b"Message-ID: <a@[(x)]> x\n",
+        b"Message-ID: <a@[b>(]>)\n",
+        b"Message-ID: <a@[b>(])\n",
+        b"Message-ID: <a @b>\n",
+        b"Message-ID: <a@\xff>\n",
+        b"Message-ID: <\xc3@\xa9>\n",
+        b"Message-ID: <\xff@b>\n",
+        b"Message-ID: <a@[\xff]>\n",
+        b"Message-ID: <a@[(\xff)]>\n",
+        b"Message-ID: a@\xff\n",
+        b"Message-ID: <a@\x7f>\n",
+        b"Message-ID: <ab>\n",
+        b"Message-ID: <@b>\n",
+        b"Message-ID: <a@b@>\n",
+        b"Message-ID <a@b>\n",
+    ] {
+        let raw = [header, RAW_FALLBACK].concat();
+        let actual = IntakeId::derive(&raw).to_string();
+        if actual != FALLBACK {
+            mismatches.push((String::from_utf8_lossy(header), actual));
+        }
+    }
+    assert!(mismatches.is_empty(), "expected {FALLBACK}: {mismatches:?}");
+    assert_eq!(
+        IntakeId::derive(b"Message-ID: a@b@c"),
+        IntakeId::derive(b"Message-ID: <a@b@c>")
+    );
+    assert_ne!(
+        IntakeId::derive(b"Message-ID: a@b@c"),
+        IntakeId::derive(b"")
+    );
+}
+
+#[test]
+fn fallback_ignores_trace_headers_and_line_endings_but_not_selected_fields_or_body() {
+    assert_eq!(
+        IntakeId::derive(
+            b"Received: trace\r\ndATE: \r\n D \r\nDelivered-To: x\r\nFrom:\tF\r\n\
+              Subject: One\r\nX-Filter: pass\r\nSubject:\r\n\tTwo\r\n\r\nBody\r\n"
+        )
+        .to_string(),
+        FALLBACK
+    );
+    for raw in [
+        &b"Date: E\nFrom: F\nSubject: One\nSubject: Two\n\nBody\r\n"[..],
+        b"Date: D\nFrom: G\nSubject: One\nSubject: Two\n\nBody\r\n",
+        b"Date: D\nFrom: F\nSubject: Two\nSubject: One\n\nBody\r\n",
+        b"Date: D\nFrom: F\nSubject: One\nSubject: Two\n\nBody\n",
+        b"Date: D\nFrom: F\nSubject: One\nSubject: Two\n\n",
+    ] {
+        assert_ne!(IntakeId::derive(raw).to_string(), FALLBACK);
+    }
+    assert_ne!(IntakeId::derive(b"Subject:\n"), IntakeId::derive(b""));
+    assert_eq!(
+        IntakeId::derive(b"Subject: one two"),
+        IntakeId::derive(b"Subject: one\r\n two\n\n")
+    );
+    assert_ne!(
+        IntakeId::derive(b"Subject: one\r"),
+        IntakeId::derive(b"Subject: one\r\n")
+    );
+    assert_ne!(
+        IntakeId::derive(b"\nMessage-ID: <AbC@example.test>").to_string(),
+        MESSAGE_ID
+    );
+}
+
 #[test]
 fn document_identity_uses_the_intake_bytes_and_big_endian_position() {
-    let intake = "intake_01890a5d-ac96-774b-bcce-b302099a8057"
-        .parse()
-        .unwrap();
-    // Independently computed from SHA-1 over namespace, UUID bytes, and packed u32.
+    let intake = MESSAGE_ID.parse().unwrap();
+    // Node crypto: SHA-1 over namespace, UUID bytes, and packed u32; set v5 and RFC variant bits.
     for (position, wire) in [
-        (0, "doc_9f8edfda-c491-5067-a6a9-6a7a7abd2489"),
-        (1, "doc_08de2f0d-2f2d-55cb-bda3-d9ffc046c961"),
-        (256, "doc_c85b471c-8c53-51eb-9766-efce5145d840"),
+        (0, "doc_d826f94f-698a-5537-a5d0-956ef8bd1962"),
+        (1, "doc_2ed2fb35-7102-5b4c-bab8-c4947047f56e"),
+        (256, "doc_90c069ee-6761-5948-a6bb-6277cff64355"),
     ] {
         let doc = DocumentId::derive(intake, PartPosition::new(position));
         assert_eq!(doc.to_string(), wire);
