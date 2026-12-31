@@ -385,6 +385,7 @@ impl SocketMode<'_> {
                             receive,
                             || self.shutdown.wait(Duration::ZERO),
                             API_DEADLINE,
+                            Instant::now,
                             |conversation| self.apologize(conversation),
                         );
                     })
@@ -623,12 +624,13 @@ fn post_apologies(
     receive: Receiver<Conversation>,
     shutdown: impl Fn() -> bool,
     budget: Duration,
+    now: impl Fn() -> Instant,
     post: impl Fn(&Conversation),
 ) {
     let mut deadline = None;
     for conversation in &receive {
         if deadline.is_some() || shutdown() {
-            let now = Instant::now();
+            let now = now();
             if now >= *deadline.get_or_insert(now + budget) {
                 // The receiver drops its sender on shutdown; count any last handoffs too.
                 let dropped = 1 + receive.into_iter().count();
@@ -798,12 +800,47 @@ mod tests {
                     receive,
                     || stopped.get(),
                     Duration::ZERO,
+                    Instant::now,
                     |conversation| {
                         assert_eq!(conversation.root.as_str(), "1.1");
                         assert!(!stopped.replace(true));
                     },
                 );
                 assert!(stopped.get());
+            },
+        );
+    }
+
+    #[test]
+    fn apology_worker_shares_one_shutdown_budget_across_posts() {
+        use std::cell::{Cell, RefCell};
+
+        assert_apology_diagnostic(
+            "slack::tests::apology_worker_shares_one_shutdown_budget_across_posts",
+            "hex-server: slack: dropped 2 acceptance apologies on shutdown",
+            || {
+                let (send, receive) = sync_channel(4);
+                for root in ["1.1", "2.1", "3.1", "4.1"] {
+                    send.send(apology_target(root)).unwrap();
+                }
+                drop(send);
+                let start = Instant::now();
+                let elapsed = Cell::new(Duration::ZERO);
+                let starts = RefCell::new(Vec::new());
+                post_apologies(
+                    receive,
+                    || true,
+                    Duration::from_secs(10),
+                    || start + elapsed.get(),
+                    |_| {
+                        starts.borrow_mut().push(elapsed.get());
+                        elapsed.set(elapsed.get() + Duration::from_secs(6));
+                    },
+                );
+                assert_eq!(
+                    starts.into_inner(),
+                    [Duration::ZERO, Duration::from_secs(6)]
+                );
             },
         );
     }

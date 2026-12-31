@@ -1083,6 +1083,11 @@ fn checkpoints_round_trip_and_terminal_failure_completes_only_pending_calls() {
         store.count_attempt(first.id(), 4),
         Err(LedgerError::Corrupt(_))
     ));
+    assert!(matches!(
+        store.count_attempt(first.id(), 0),
+        Err(LedgerError::Corrupt(_))
+    ));
+    assert_eq!(store.load(first.id()).unwrap().attempts, 4);
     let ChatState::Working {
         turns: 1,
         pending: Some(pending),
