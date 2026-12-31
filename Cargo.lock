@@ -424,6 +424,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hex-eval"
+version = "0.1.0"
+dependencies = [
+ "hex-adapters",
+ "hex-application",
+ "hex-domain",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "hex-server"
 version = "0.1.0"
 dependencies = [
