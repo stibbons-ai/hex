@@ -1,7 +1,6 @@
 # hex service settings (README "Run the service"). Copy to config/hex.toml, which git ignores,
 # or anywhere outside the repository, and replace the paths and IDs. No secrets belong in this
-# file: Slack and model credentials come from the environment; the mailbox password lives in
-# its own private file.
+# file: Slack and model credentials come from the environment; mail passwords live in private files.
 
 # Control socket for the local CLI. Absolute path; its directory must already exist, belong to
 # the user running hex-server and have mode 700 (`mkdir -m 700 ~/.local/state/hex`).
@@ -28,6 +27,26 @@ socket = "/Users/you/.local/state/hex/hex.sock"
 # timeout_secs = 30                            # default; silence bound of each connection step
 # poll_secs = 60                               # default; rescan interval without IMAP IDLE
 # ca_file = "/Users/you/.config/hex/ca.pem"    # optional: trust these PEM CAs, not the system's
+
+# Optional: Forward Documents. Requires [mailbox]. Each absent or disabled target stays off.
+# [forwarding.sevdesk]
+# enabled = false
+# host = "smtp.example.com"                             # SMTP over implicit TLS, not STARTTLS
+# port = 465                                           # optional, default 465
+# user = "hex@example.com"
+# password_file = "/Users/you/.config/hex/smtp-sevdesk"  # yours, mode 600, one line
+# from = "hex@example.com"
+# to = "your-submission-address@example.com"
+# timeout_secs = 30                                    # optional, default 30
+# ca_file = "/Users/you/.config/hex/smtp-ca.pem"         # optional: trust these PEM CAs
+
+# [forwarding.paperless-ngx]
+# enabled = false
+# host = "smtp.example.net"
+# user = "hex@example.net"
+# password_file = "/Users/you/.config/hex/smtp-paperless"
+# from = "hex@example.net"
+# to = "paperless@example.net"
 
 # Optional: the Slack assistant. Set both [slack] and [model], or neither.
 # Needs HEX_SLACK_APP_TOKEN (xapp-…), HEX_SLACK_BOT_TOKEN (xoxb-…) and HEX_ANTHROPIC_API_KEY.

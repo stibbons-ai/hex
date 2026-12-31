@@ -37,8 +37,12 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use tempfile::TempDir;
 
+#[path = "support/forwarding.rs"]
+mod forwarding;
 #[path = "support/slack.rs"]
 mod slack;
+#[path = "support/smtp.rs"]
+mod smtp_peer;
 
 const SERVER: &str = env!("CARGO_BIN_EXE_hex-server");
 const USER: &str = "hex@example.test";
@@ -54,6 +58,24 @@ fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/tls")
         .join(name)
+}
+
+fn server_tls(leaf: &str) -> Arc<ServerConfig> {
+    let certs = CertificateDer::pem_file_iter(fixture(leaf))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let key = PrivateKeyDer::from_pem_file(fixture("server.key")).unwrap();
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    Arc::new(
+        ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap(),
+    )
 }
 
 fn email(subject: &str, body_len: usize) -> Vec<u8> {
@@ -178,21 +200,7 @@ impl Peer {
 
     /// Serves `leaf` (with `server.key`) as its certificate.
     fn start_as(leaf: &str, capabilities: &'static str, inbox: Vec<Message>) -> Self {
-        let certs = CertificateDer::pem_file_iter(fixture(leaf))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let key = PrivateKeyDer::from_pem_file(fixture("server.key")).unwrap();
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
-        let tls = Arc::new(
-            ServerConfig::builder_with_provider(Arc::new(provider))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(certs, key)
-                .unwrap(),
-        );
+        let tls = server_tls(leaf);
         let next_uid = inbox.iter().map(|m| m.uid).max().unwrap_or(0) + 1;
         let state = State {
             folders: [
@@ -688,6 +696,15 @@ struct Home {
 
 impl Home {
     fn new(peer: &Peer, extra: &str) -> Self {
+        let home = Self::isolated();
+        home.configure(
+            peer,
+            &format!("ca_file = \"{}\"\n{extra}", fixture("ca.pem").display()),
+        );
+        home
+    }
+
+    fn isolated() -> Self {
         let dir = tempfile::Builder::new()
             .prefix("hex-mail")
             .tempdir_in("/tmp")
@@ -700,10 +717,6 @@ impl Home {
         let home = Self { dir };
         fs::write(home.path("password"), format!("{PASSWORD}\n")).unwrap();
         fs::set_permissions(home.path("password"), fs::Permissions::from_mode(0o600)).unwrap();
-        home.configure(
-            peer,
-            &format!("ca_file = \"{}\"\n{extra}", fixture("ca.pem").display()),
-        );
         home
     }
 
@@ -1142,7 +1155,7 @@ fn obsolete_intake_schema_stops_startup_before_opening_other_state() {
     let output = wait(home.command().spawn().unwrap());
     assert_eq!(output.status.code(), Some(1));
     let log = String::from_utf8(output.stderr).unwrap();
-    assert!(log.contains("hex-server: cannot open Intake store: stored schema version 3 is not supported (this build reads 4); stop hex and remove intake.sqlite and documents.sqlite together"), "{log}");
+    assert!(log.contains("hex-server: cannot open Intake store: stored schema version 3 is not supported (this build reads 5); stop hex and remove intake.sqlite and documents.sqlite together"), "{log}");
     assert!(fs::read(path).unwrap() == before);
     assert_eq!(fs::read_dir(home.path("state")).unwrap().count(), 1);
     assert!(peer.state().commands.is_empty());

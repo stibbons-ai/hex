@@ -17,6 +17,7 @@ mod private_state;
 pub mod secret;
 pub mod signal;
 pub mod slack;
+pub mod smtp;
 
 /// Writes one diagnostic line to stderr and ignores failure. Unlike `eprintln!` it never
 /// panics once stderr's reader is gone, so logging cannot kill the service or strand its work.
@@ -24,6 +25,6 @@ pub mod slack;
 macro_rules! diagnose {
     ($($arg:tt)*) => {{
         use ::std::io::Write as _;
-        let _ = ::std::writeln!(::std::io::stderr(), $($arg)*);
+        let _ = ::std::writeln!(::std::io::stderr().lock(), $($arg)*);
     }};
 }

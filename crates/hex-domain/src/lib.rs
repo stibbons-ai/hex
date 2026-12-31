@@ -4,6 +4,7 @@ use std::time::Duration;
 
 mod chat;
 mod document;
+mod forwarding;
 mod id;
 mod mail;
 mod operation;
@@ -13,6 +14,7 @@ pub use chat::{
     MessageTs,
 };
 pub use document::{DocumentType, IntakeFailure, IntakeState, PartPosition};
+pub use forwarding::{ForwardingFailure, ForwardingTarget, MailAddress};
 pub use id::{
     ConversationId, DocumentId, EventId, IdError, IntakeId, MessageId, OperationId, PREFIXES, RunId,
 };

@@ -7,12 +7,16 @@
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use hex_application::forwarding::{
+    ForwardingAttempt, ForwardingStore, MAX_FORWARDING_ATTEMPTS, PendingForwarding,
+};
 use hex_application::{IntakeStore, IntakeWork, LedgerError, PendingIntakeRow, Recorded};
 use hex_domain::{
     AcceptanceFailed, Category, DocumentConsumer, DocumentId, DocumentReceived, EventId,
     IntakeAccepted, IntakeFailure, IntakeId, IntakeState, MailDelivery, MailSource, OccurredAt,
     Refusal, RunId, Uid, UidValidity,
 };
+use hex_domain::{ForwardingFailure, ForwardingTarget};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Row, Transaction, TransactionBehavior};
 
@@ -23,7 +27,7 @@ use crate::private_state::private_file;
 /// The file's name inside the state directory.
 pub const FILE: &str = "intake.sqlite";
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA: &str = "
 CREATE TABLE intakes (
@@ -90,7 +94,18 @@ CREATE TABLE document_handoffs (
     consumer TEXT NOT NULL CHECK (consumer IN ('filing', 'forwarding')),
     PRIMARY KEY (document, consumer)
 ) STRICT;
-PRAGMA user_version = 4;
+CREATE TABLE forwarding (
+    document BLOB NOT NULL REFERENCES document_events (document),
+    target TEXT NOT NULL CHECK (target IN ('sevdesk', 'paperless-ngx')),
+    run BLOB NOT NULL UNIQUE CHECK (length(run) = 16),
+    attempts INTEGER NOT NULL CHECK (attempts BETWEEN 1 AND 8),
+    due_at INTEGER NOT NULL CHECK (due_at >= 0),
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'succeeded', 'failed')),
+    cause TEXT CHECK (cause IN ('unauthorized', 'rejected', 'expired', 'missing', 'exhausted'))
+        CHECK ((state = 'failed') = (cause IS NOT NULL)),
+    PRIMARY KEY (document, target)
+) STRICT;
+PRAGMA user_version = 5;
 ";
 
 /// A stored Intake with its original delivery and, until extraction succeeds, its raw email.
@@ -131,7 +146,7 @@ impl SqliteIntakeStore {
         let connection =
             open_exclusive(&path, SCHEMA, SCHEMA_VERSION, None).map_err(|error| match error {
                 LedgerError::UnsupportedSchema {
-                    found: found @ (1..=3),
+                    found: found @ (1..=4),
                     expected,
                 } => LedgerError::ObsoleteIntakeSchema { found, expected },
                 other => other,
@@ -262,6 +277,205 @@ impl SqliteIntakeStore {
             });
         }
         Ok(found)
+    }
+}
+
+/// Durable Forwarding state, including the attempt recovery would use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardingState {
+    Pending,
+    Succeeded,
+    Failed(ForwardingFailure),
+}
+
+impl SqliteIntakeStore {
+    pub fn forwarding_state(
+        &self,
+        target: ForwardingTarget,
+        document: DocumentId,
+    ) -> Result<Option<(ForwardingAttempt, OccurredAt, ForwardingState)>, LedgerError> {
+        let during = "inspect Forwarding";
+        let connection = self.connection();
+        let mut statement = connection
+            .prepare(
+                "SELECT run, attempts, due_at, state, cause FROM forwarding
+                      WHERE document = ?1 AND target = ?2",
+            )
+            .map_err(storage(during))?;
+        let mut rows = statement
+            .query((document.to_bytes(), target.as_str()))
+            .map_err(storage(during))?;
+        let Some(row) = rows.next().map_err(storage(during))? else {
+            return Ok(None);
+        };
+        let column = |i| row.get_ref(i).map_err(storage(during));
+        let state = match (text(column(3)?, "Forwarding state")?, column(4)?) {
+            ("pending", ValueRef::Null) => ForwardingState::Pending,
+            ("succeeded", ValueRef::Null) => ForwardingState::Succeeded,
+            ("failed", value) => ForwardingState::Failed(
+                ForwardingFailure::parse(text(value, "Forwarding failure")?)
+                    .ok_or(LedgerError::Corrupt("Forwarding failure"))?,
+            ),
+            _ => return Err(LedgerError::Corrupt("Forwarding state")),
+        };
+        Ok(Some((
+            forwarding_attempt(column(0)?, column(1)?)?,
+            forwarding_due(column(2)?)?,
+            state,
+        )))
+    }
+}
+
+fn forwarding_due(value: ValueRef<'_>) -> Result<OccurredAt, LedgerError> {
+    value
+        .as_i64()
+        .ok()
+        .and_then(|n| u64::try_from(n).ok())
+        .map(OccurredAt::from_unix_millis)
+        .ok_or(LedgerError::Corrupt("Forwarding due time"))
+}
+
+fn forwarding_attempt(
+    run: ValueRef<'_>,
+    count: ValueRef<'_>,
+) -> Result<ForwardingAttempt, LedgerError> {
+    Ok(ForwardingAttempt {
+        run: id(run, RunId::from_bytes, "Forwarding run")?,
+        count: count
+            .as_i64()
+            .ok()
+            .and_then(|n| u8::try_from(n).ok())
+            .filter(|n| (1..=MAX_FORWARDING_ATTEMPTS).contains(n))
+            .ok_or(LedgerError::Corrupt("Forwarding attempt count"))?,
+    })
+}
+
+fn updated(count: usize) -> Result<(), LedgerError> {
+    if count == 1 {
+        Ok(())
+    } else {
+        Err(LedgerError::NotPending)
+    }
+}
+
+impl ForwardingStore for SqliteIntakeStore {
+    fn pending_forwarding(
+        &self,
+        target: ForwardingTarget,
+    ) -> Result<Vec<Result<PendingForwarding, LedgerError>>, LedgerError> {
+        let during = "scan pending Forwarding";
+        let connection = self.connection();
+        let mut statement = connection
+            .prepare(
+                "SELECT h.document, f.run, f.attempts, COALESCE(f.due_at, e.occurred_at) AS due
+             FROM document_handoffs h JOIN document_events e USING (document)
+             LEFT JOIN forwarding f ON f.document = h.document AND f.target = ?1
+             WHERE h.consumer = 'forwarding' AND (f.state IS NULL OR f.state = 'pending')
+             ORDER BY due, e.rowid",
+            )
+            .map_err(storage(during))?;
+        let mut rows = statement
+            .query([target.as_str()])
+            .map_err(storage(during))?;
+        let mut pending = Vec::new();
+        while let Some(row) = rows.next().map_err(storage(during))? {
+            let item = || {
+                let column = |i| row.get_ref(i).map_err(storage(during));
+                let attempt = match (column(1)?, column(2)?) {
+                    (ValueRef::Null, ValueRef::Null) => None,
+                    (run, count) => Some(forwarding_attempt(run, count)?),
+                };
+                Ok(PendingForwarding {
+                    document: id(column(0)?, DocumentId::from_bytes, "Document ID")?,
+                    attempt,
+                    due: forwarding_due(column(3)?)?,
+                })
+            };
+            pending.push(item());
+        }
+        Ok(pending)
+    }
+
+    fn begin_forwarding(
+        &self,
+        target: ForwardingTarget,
+        pending: PendingForwarding,
+        run: RunId,
+        now: OccurredAt,
+        due: OccurredAt,
+    ) -> Result<(), LedgerError> {
+        let during = "count the Forwarding attempt";
+        let connection = self.connection();
+        let document = pending.document.to_bytes();
+        let (target, run, due, now) = (target.as_str(), run.to_bytes(), millis(due)?, millis(now)?);
+        let count = match pending.attempt {
+            None => connection.execute(
+                "INSERT INTO forwarding (document, target, run, attempts, due_at)
+                 SELECT document, ?2, ?3, 1, ?4 FROM document_handoffs JOIN document_events USING (document)
+                 WHERE consumer = 'forwarding' AND document = ?1 AND occurred_at <= ?5
+                 ON CONFLICT(document, target) DO NOTHING",
+                (document, target, run, due, now),
+            ),
+            Some(previous) => connection.execute(
+                "UPDATE forwarding SET run = ?3, due_at = ?4, attempts = attempts + 1
+                 WHERE document = ?1 AND target = ?2 AND state = 'pending' AND due_at <= ?5
+                   AND run = ?6 AND attempts = ?7 AND attempts < ?8",
+                (document, target, run, due, now, previous.run.to_bytes(), previous.count, MAX_FORWARDING_ATTEMPTS),
+            ),
+        }.map_err(storage(during))?;
+        updated(count)
+    }
+
+    fn defer_forwarding(
+        &self,
+        target: ForwardingTarget,
+        document: DocumentId,
+        run: RunId,
+        due: OccurredAt,
+    ) -> Result<(), LedgerError> {
+        let count = self
+            .connection()
+            .execute(
+                "UPDATE forwarding SET due_at = ?4
+             WHERE document = ?1 AND target = ?2 AND run = ?3 AND state = 'pending'",
+                (
+                    document.to_bytes(),
+                    target.as_str(),
+                    run.to_bytes(),
+                    millis(due)?,
+                ),
+            )
+            .map_err(storage("defer Forwarding"))?;
+        updated(count)
+    }
+
+    fn finish_forwarding(
+        &self,
+        target: ForwardingTarget,
+        document: DocumentId,
+        run: RunId,
+        failure: Option<ForwardingFailure>,
+    ) -> Result<(), LedgerError> {
+        let state = if failure.is_some() {
+            "failed"
+        } else {
+            "succeeded"
+        };
+        let count = self
+            .connection()
+            .execute(
+                "UPDATE forwarding SET state = ?4, cause = ?5
+             WHERE document = ?1 AND target = ?2 AND run = ?3 AND state = 'pending'",
+                (
+                    document.to_bytes(),
+                    target.as_str(),
+                    run.to_bytes(),
+                    state,
+                    failure.map(ForwardingFailure::as_str),
+                ),
+            )
+            .map_err(storage("record the Forwarding outcome"))?;
+        updated(count)
     }
 }
 

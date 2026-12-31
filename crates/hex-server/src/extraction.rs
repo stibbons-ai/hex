@@ -3,6 +3,7 @@
 use std::fmt::{self, Write};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use hex_adapters::diagnose;
@@ -10,16 +11,55 @@ use hex_adapters::documents::SqliteDocumentStore;
 use hex_adapters::mail_transport::Stop;
 use hex_adapters::mime::MimeEmail;
 use hex_application::{
-    Clock, ExpireDocuments, ExtractDocuments, Extraction, IntakeStore, IntakeWork, LedgerError,
-    Recorded,
+    Clock, Document, DocumentReadError, DocumentStore, DocumentStoreError, ExpireDocuments,
+    ExtractDocuments, Extraction, IntakeStore, IntakeWork, LedgerError, Recorded, StoredDocument,
 };
-use hex_domain::{AcceptanceFailed, DocumentId, IntakeAccepted, MailDelivery, MailSource};
+use hex_domain::{
+    AcceptanceFailed, DocumentId, IntakeAccepted, MailDelivery, MailSource, OccurredAt,
+};
 
 pub(crate) const RETRY: Duration = Duration::from_secs(5 * 60);
 const UTC_DAY_MILLIS: u64 = 86_400_000;
 
+pub(crate) struct Documents<'a> {
+    pub(crate) state: &'a Path,
+    pub(crate) store: OnceLock<SharedDocuments>,
+}
+
+/// One SQLite connection shared by extraction and Forwarding. Returned Document bytes are
+/// owned, so neither TLS nor its filesystem/clock bookkeeping holds the connection lock.
+pub(crate) struct SharedDocuments(Mutex<SqliteDocumentStore>);
+
+impl DocumentStore for SharedDocuments {
+    fn put(
+        &self,
+        id: DocumentId,
+        document: &Document<'_>,
+        at: OccurredAt,
+    ) -> Result<(), DocumentStoreError> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .put(id, document, at)
+    }
+
+    fn get(&self, id: DocumentId) -> Result<Option<StoredDocument>, DocumentReadError> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+    }
+
+    fn purge_through(&self, cutoff: OccurredAt) -> Result<usize, LedgerError> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .purge_through(cutoff)
+    }
+}
+
 pub(crate) fn run(
-    state: &Path,
+    (documents, forward): (&Documents<'_>, &[SyncSender<()>]),
     intakes: &dyn IntakeWork,
     woken: Receiver<()>,
     stop: &Stop,
@@ -28,19 +68,23 @@ pub(crate) fn run(
     retention: Duration,
 ) {
     let reader = MimeEmail::default();
-    let mut documents = None;
     let mut last_cleanup_day = None;
     while !stop.is_stopped() {
         let started = Instant::now();
-        if documents.is_none() {
-            match SqliteDocumentStore::open(state) {
-                Ok(store) => documents = Some(store),
-                Err(error) => diagnose!(
-                    "hex-server: cannot open Document store; extraction stays pending: {error}"
-                ),
+        let opened = if documents.store.get().is_none() {
+            match SqliteDocumentStore::open(documents.state) {
+                Ok(store) => Some(SharedDocuments(Mutex::new(store))),
+                Err(error) => {
+                    diagnose!(
+                        "hex-server: cannot open Document store; extraction stays pending: {error}"
+                    );
+                    None
+                }
             }
-        }
-        if let Some(store) = &documents
+        } else {
+            None
+        };
+        if let Some(store) = opened.as_ref().or_else(|| documents.store.get())
             && !stop.is_stopped()
         {
             if last_cleanup_day != Some(clock.now().unix_millis() / UTC_DAY_MILLIS) {
@@ -61,6 +105,14 @@ pub(crate) fn run(
             if stop.is_stopped() {
                 return;
             }
+            if let Some(opened) = opened {
+                assert!(
+                    documents.store.set(opened).is_ok(),
+                    "only extraction opens the store"
+                );
+                wake_forwarding(forward);
+            }
+            let store = documents.store.get().expect("Document store is open");
             let last = match intakes.last_pending() {
                 Ok(last) => last,
                 Err(error) => {
@@ -90,7 +142,10 @@ pub(crate) fn run(
                         continue;
                     }
                 };
-                match extract.extract(id) {
+                let outcome = extract.extract(id);
+                // A failed Intake can already have committed some of its handoffs.
+                wake_forwarding(forward);
+                match outcome {
                     Ok(None) => {}
                     Ok(Some(Extraction::Extracted(ids))) => diagnose!(
                         "hex-server: Intake {id} extracted {} Document(s): {}",
@@ -112,6 +167,12 @@ pub(crate) fn run(
         {
             return;
         }
+    }
+}
+
+fn wake_forwarding(forward: &[SyncSender<()>]) {
+    for wake in forward {
+        let _ = wake.try_send(());
     }
 }
 
@@ -170,6 +231,32 @@ impl IntakeStore for WakeOnAcceptance<'_> {
 
 #[cfg(test)]
 mod tests {
+    fn run(
+        state: &std::path::Path,
+        intakes: &dyn IntakeWork,
+        woken: Receiver<()>,
+        stop: &Stop,
+        retry: Duration,
+        clock: &dyn Clock,
+        retention: Duration,
+    ) {
+        super::run(
+            (
+                &Documents {
+                    state,
+                    store: OnceLock::new(),
+                },
+                &[],
+            ),
+            intakes,
+            woken,
+            stop,
+            retry,
+            clock,
+            retention,
+        );
+    }
+
     use std::cell::Cell;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;

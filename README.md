@@ -5,6 +5,7 @@ What runs today is [hex-sync](crates/hex-sync/README.md): it moves filed Documen
 Outbox into the Archive, one way and additively. The V1 service ([#76](https://github.com/stibbons-ai/hex/issues/76))
 answers local status queries ([Run the service](#run-the-service)). When configured, it
 durably accepts mail from INBOX and extracts eligible Documents ([Accept mail](#accept-mail)),
+forwards unchanged Documents to SevDesk and paperless-ngx ([Forward Documents](#forward-documents)),
 and answers Daniel's Slack direct messages with a language model
 ([Slack assistant](#slack-assistant)).
 
@@ -23,7 +24,7 @@ lowest free `invoice (n).pdf`). Nothing in the Archive is ever deleted or overwr
 - A file is eligible once it was last modified at least `min_age_secs` ago (default 60
   seconds). `*.partial` files and symlinks are skipped.
 
-Filing, Forwarding, tools and Failure reports are planned in
+Filing, tools and Failure reports are planned in
 [#76](https://github.com/stibbons-ai/hex/issues/76) and not available. Local recovery commands
 are exercised in the verification service; the shipped server has no operations to recover, and
 they do not cover accepted mail.
@@ -117,7 +118,7 @@ Run ID before another retry: if that attempt failed, it has its own Run ID to re
 Recovery replies contain only safe Run and operation context, never raw dependency messages.
 These commands are for the verification service. The production `hex-server` does not
 expose mail failures through `failed`, `inspect`, or `retry`; check the service log for
-an acceptance refusal or extraction failure's Run ID.
+an acceptance refusal, extraction failure or Forwarding failure's Run ID.
 
 Exit codes: `0` stopped by signal (`hex-server`) or success (`hex-cli`), `1` failure or refusal,
 `2` usage.
@@ -288,8 +289,8 @@ extension; without `MOVE` nothing is moved and the service keeps reporting why.
 - Each state store initializes only a zero-byte file and requires its expected schema version,
   apart from the Document store upgrade below. Refusal writes no database or WAL bytes, except
   that SQLite may roll back an interrupted rollback-journal transaction while opening the file.
-  Hex requires `intake.sqlite` version 4.
-  To start over from versions 1 to 3, stop hex and remove `intake.sqlite` and
+  Hex requires `intake.sqlite` version 5.
+  To start over from versions 1 to 4, stop hex and remove `intake.sqlite` and
   `documents.sqlite` together.
   Removing them discards the stored mail and Documents. Before removing them, check that the
   emails are still on the server in INBOX or the configured accepted folder, or back up both
@@ -332,7 +333,7 @@ expired bytes.
   A storage failure instead leaves the Intake pending for another wake, a restart, or the
   worker's five-minute check. Neither outcome changes how other emails are accepted or moved.
 - Each stored Document is registered durably for both Filing and Forwarding. The handoffs
-  wait in `intake.sqlite`; neither consumer is available yet. Once all eligible Documents
+  wait in `intake.sqlite`; Filing is not available yet. Once all eligible Documents
   are stored and registered, the Intake becomes `extracted` and its local raw email is
   released. Pending and failed Intakes keep their raw email. Successful extraction logs the
   Intake and Document IDs, not sender-supplied names, headers or content.
@@ -347,6 +348,28 @@ expired bytes.
 - A v1 Document store is upgraded in place. It reuses cleared space rather than shrinking;
   an older build refuses the upgraded store. Allow about twice the current size of
   `documents.sqlite` in free disk space for the first start after the upgrade, plus some headroom.
+
+### Forward Documents
+
+With `[mailbox]` configured, enable `[forwarding.sevdesk]`, `[forwarding.paperless-ngx]`,
+or both (see [the example](config/hex.example.toml)). Each target needs its own SMTP settings,
+one bare `local@domain` sender and recipient, and a private password file (mode 600). SMTP
+requires implicit TLS (port 465 by default) and AUTH PLAIN over that verified connection;
+STARTTLS is not supported. An absent or disabled target does not connect or open credential
+files. A target whose files cannot be loaded stays unavailable until restart.
+
+- Each target independently receives one email per Document with one unchanged attachment.
+  A successful log entry confirms SMTP handoff, not delivery or bookkeeping import. Once
+  recorded, that success is never sent again, even after restart or repeat delivery.
+- A temporary refusal or uncertain handoff is retried up to eight total attempts: after
+  5 seconds, 1 minute, 10 minutes, 1 hour, 6 hours, then 24 hours twice. If the SMTP server
+  accepted the email but its reply or the success record was lost, a retry can deliver a
+  duplicate. The Message-ID stays the same; recipient deduplication is not assumed.
+- A permanent refusal fails only that Document. Refused credentials also stop that target
+  until restart; fix the credentials first. The log names the target, Document and Run ID.
+  Manual retry and Failure reports are not available.
+- Enabling a target later forwards its backlog. Documents whose temporary bytes have expired
+  fail as expired; supply them again as a new email with a new Message-ID.
 
 ## Development
 
@@ -440,6 +463,12 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
   A second walkthrough kills extraction after three of five handoffs, between storage and
   handoff, and before Intake completion. Each restart finishes without duplicate work and
   releases the raw email; another restart and a repeat delivery leave those handoffs unchanged.
+
+  The same production walkthrough drives two controlled SMTP peers over TLS. It compares
+  each decoded attachment with its original bytes, checks one recipient per email, proves
+  that one stalled target does not block the other, and restarts after accepted and
+  unconfirmed handoffs. It checks refusal, retry, disabled settings, backlog and redacted
+  logs without sending any mail to real SMTP servers.
 
   The service walkthrough's distinct-user test needs passwordless `sudo`:
   `cargo build --locked -p hex-cli && cargo test --locked -p hex-server --test walkthrough -- --ignored`.

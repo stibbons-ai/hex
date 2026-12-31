@@ -69,7 +69,7 @@ impl Stop {
         Ok(Watched(self, fd))
     }
 
-    fn check(&self) -> Result<(), MailError> {
+    pub(crate) fn check(&self) -> Result<(), MailError> {
         if self.is_stopped() {
             Err(MailError::Stopped)
         } else {
@@ -135,11 +135,23 @@ impl fmt::Display for SetupError {
 
 impl std::error::Error for SetupError {}
 
-fn read_limited(path: &Path, setting: &'static str) -> Result<Vec<u8>, SetupError> {
+fn read_limited(path: &Path, regular_ca: bool) -> Result<Vec<u8>, SetupError> {
+    let read = |e: io::Error| SetupError::Read("ca_file", e.kind());
+    let file = if regular_ca {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .map_err(read)?;
+        if !file.metadata().map_err(read)?.is_file() {
+            return Err(SetupError::InvalidCaFile);
+        }
+        file
+    } else {
+        File::open(path).map_err(read)?
+    };
     let mut bytes = Vec::new();
-    File::open(path)
-        .and_then(|file| file.take(MAX_FILE).read_to_end(&mut bytes))
-        .map_err(|e| SetupError::Read(setting, e.kind()))?;
+    file.take(MAX_FILE).read_to_end(&mut bytes).map_err(read)?;
     Ok(bytes)
 }
 
@@ -170,11 +182,14 @@ pub(crate) fn read_password(path: &Path, owner: u32) -> Result<Secret, SetupErro
     Ok(Secret(String::from_utf8_lossy(line).into_owned()))
 }
 
-pub(crate) fn client_config(ca_file: Option<&Path>) -> Result<Arc<ClientConfig>, SetupError> {
+pub(crate) fn client_config(
+    ca_file: Option<&Path>,
+    regular_ca: bool,
+) -> Result<Arc<ClientConfig>, SetupError> {
     let mut roots = RootCertStore::empty();
     match ca_file {
         Some(path) => {
-            let pem = read_limited(path, "ca_file")?;
+            let pem = read_limited(path, regular_ca)?;
             for cert in CertificateDer::pem_slice_iter(&pem) {
                 let cert = cert.map_err(|_| SetupError::InvalidCaFile)?;
                 roots.add(cert).map_err(|_| SetupError::InvalidCaFile)?;
@@ -265,7 +280,7 @@ impl Budget {
         }
     }
 
-    fn received(&mut self, bytes: usize) {
+    pub(crate) fn advance(&mut self, bytes: usize) {
         self.deadline = (self.deadline + earned(bytes as u64)).min(self.cap);
     }
 
@@ -288,6 +303,7 @@ pub(crate) struct Transport<'a> {
     pub(crate) budget: Budget,
     stop: &'a Stop,
     _watched: Watched<'a>,
+    pub(crate) bound_writes: bool,
     /// The connection can no longer be used.
     pub(crate) broken: bool,
 }
@@ -311,6 +327,7 @@ impl<'a> Transport<'a> {
             budget: Budget::new(Instant::now(), timeout, 0),
             stop,
             _watched: watched,
+            bound_writes: false,
             broken: false,
         })
     }
@@ -332,6 +349,52 @@ impl<'a> Transport<'a> {
         sent.map_err(|e| self.fail(during, &e))
     }
 
+    /// Writes a bounded chunk. `started` distinguishes failing before any socket write.
+    pub(crate) fn send_bounded(
+        &mut self,
+        during: &'static str,
+        mut bytes: &[u8],
+        started: &mut bool,
+    ) -> Result<(), MailError> {
+        self.stop.check()?;
+        while !bytes.is_empty() {
+            let n = self
+                .stream
+                .conn
+                .writer()
+                .write(bytes)
+                .map_err(|e| self.fail(during, &e))?;
+            if n == 0 {
+                return Err(self.fail(during, &io::ErrorKind::WriteZero.into()));
+            }
+            bytes = &bytes[n..];
+            while self.stream.conn.wants_write() {
+                self.write_tls(during, started)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_tls(&mut self, during: &'static str, started: &mut bool) -> Result<(), MailError> {
+        if self.bound_writes {
+            self.stop.check()?;
+            let remaining = self.budget.wait(Instant::now());
+            if remaining.is_zero() {
+                return Err(self.fail(during, &io::ErrorKind::TimedOut.into()));
+            }
+            self.stream
+                .sock
+                .set_write_timeout(Some(remaining))
+                .map_err(|e| self.fail(during, &e))?;
+        }
+        *started = true;
+        match self.stream.conn.write_tls(&mut self.stream.sock) {
+            Ok(0) if self.bound_writes => Err(self.fail(during, &io::ErrorKind::WriteZero.into())),
+            Ok(_) => Ok(()),
+            Err(error) => Err(self.fail(during, &error)),
+        }
+    }
+
     /// Reads more plaintext within the time bounds. A probe returns false if the socket
     /// would block. TLS is driven one read at a time, even while one record trickles in.
     pub(crate) fn fill(&mut self, during: &'static str, probe: bool) -> Result<bool, MailError> {
@@ -348,8 +411,7 @@ impl<'a> Transport<'a> {
             }
             // Handshake messages, alerts and key updates.
             while self.stream.conn.wants_write() {
-                let written = self.stream.conn.write_tls(&mut self.stream.sock);
-                written.map_err(|e| self.fail(during, &e))?;
+                self.write_tls(during, &mut false)?;
             }
             let remaining = self.budget.wait(Instant::now());
             if remaining.is_zero() {
@@ -372,13 +434,13 @@ impl<'a> Transport<'a> {
             match read {
                 Ok(0) => return Err(self.closed(during)),
                 Err(e) if probe && e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
-                Ok(n) => self.budget.received(n),
+                Ok(n) => self.budget.advance(n),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(self.fail(during, &e)),
             }
             if self.stream.conn.process_new_packets().is_err() {
                 // Tell the server why, as rustls's own stream does.
-                let _ = self.stream.conn.write_tls(&mut self.stream.sock);
+                let _ = self.write_tls(during, &mut false);
                 let e = io::Error::from(io::ErrorKind::InvalidData);
                 return Err(self.fail(during, &e));
             }
@@ -436,12 +498,12 @@ mod tests {
         assert_eq!(budget.wait(start + second), Duration::ZERO);
         // Each MIN_RATE bytes earn a second: the deadline moves to 4 s, but each read may
         // still be silent for 1 s at most.
-        budget.received(MIN_RATE as usize * 3);
+        budget.advance(MIN_RATE as usize * 3);
         assert_eq!(budget.wait(start + 2 * second), second);
         assert_eq!(budget.wait(start + 3 * second + second / 2), second / 2);
         assert_eq!(budget.wait(start + 4 * second), Duration::ZERO);
         // The cap: 1 s plus 4 s earned at most, however much arrives.
-        budget.received(MIN_RATE as usize * 10);
+        budget.advance(MIN_RATE as usize * 10);
         assert_eq!(budget.deadline, start + 5 * second);
         assert_eq!(budget.wait(start + 5 * second), Duration::ZERO);
         assert_eq!(earned(MIN_RATE / 2), second / 2);

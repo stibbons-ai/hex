@@ -774,7 +774,8 @@ fn other_intake_schema_versions_are_refused_unchanged() {
         (1, false),
         (2, false),
         (3, false),
-        (5, false),
+        (4, false),
+        (6, false),
     ] {
         let dir = private_dir();
         let path = dir.path().join(FILE);
@@ -797,13 +798,13 @@ fn other_intake_schema_versions_are_refused_unchanged() {
             .err()
             .unwrap_or_else(|| panic!("opened populated schema version {version}"));
         let mut expected =
-            format!("stored schema version {version} is not supported (this build reads 4)");
-        if matches!(version, 1..=3) {
+            format!("stored schema version {version} is not supported (this build reads 5)");
+        if matches!(version, 1..=4) {
             expected.push_str("; stop hex and remove intake.sqlite and documents.sqlite together");
         } else {
             assert!(matches!(
                 error,
-                LedgerError::UnsupportedSchema { found, expected: 4 } if found == version
+                LedgerError::UnsupportedSchema { found, expected: 5 } if found == version
             ));
         }
         assert_eq!(error.to_string(), expected);
@@ -818,7 +819,7 @@ fn other_intake_schema_versions_are_refused_unchanged() {
 
 #[test]
 fn obsolete_intake_versions_in_the_wal_are_refused_unchanged() {
-    for version in [1, 2, 3] {
+    for version in [1, 2, 3, 4] {
         let source = private_dir();
         let source_db = source.path().join(FILE);
         let db = rusqlite::Connection::open(&source_db).unwrap();
@@ -850,7 +851,7 @@ fn obsolete_intake_versions_in_the_wal_are_refused_unchanged() {
         assert_eq!(
             error.to_string(),
             format!(
-                "stored schema version {version} is not supported (this build reads 4); \
+                "stored schema version {version} is not supported (this build reads 5); \
                  stop hex and remove intake.sqlite and documents.sqlite together"
             )
         );
@@ -909,14 +910,14 @@ fn an_obsolete_intake_store_is_refused_after_rollback_journal_recovery() {
             error,
             LedgerError::ObsoleteIntakeSchema {
                 found: 1,
-                expected: 4
+                expected: 5
             }
         ),
         "{error:?}"
     );
     assert_eq!(
         error.to_string(),
-        "stored schema version 1 is not supported (this build reads 4); stop hex and remove intake.sqlite and documents.sqlite together"
+        "stored schema version 1 is not supported (this build reads 5); stop hex and remove intake.sqlite and documents.sqlite together"
     );
     assert!(
         fs::read(&copy).unwrap() == committed,
@@ -928,4 +929,125 @@ fn an_obsolete_intake_store_is_refused_after_rollback_journal_recovery() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
     assert_eq!(version, 1);
+}
+
+#[test]
+fn forwarding_is_per_target_guarded_bounded_and_durable() {
+    use hex_adapters::intake::ForwardingState;
+    use hex_application::forwarding::ForwardingStore;
+    use hex_domain::{
+        ForwardingFailure,
+        ForwardingTarget::{Paperless, SevDesk},
+    };
+
+    let dir = private_dir();
+    let source = MailSource::new("hex", "imap.example.com", 993);
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    let mail = accepted(delivery(1, 1), b"raw");
+    store.accept(&source, &mail, b"raw").unwrap();
+    let first = DocumentId::derive(mail.intake, PartPosition::new(1));
+    let second = DocumentId::derive(mail.intake, PartPosition::new(2));
+    let at = OccurredAt::from_unix_millis;
+    for (document, time) in [(first, 20), (second, 10)] {
+        store
+            .hand_off(&DocumentReceived {
+                id: EventId::generate(),
+                document,
+                intake: mail.intake,
+                at: at(time),
+            })
+            .unwrap();
+    }
+    let pending = |store: &SqliteIntakeStore, target| {
+        store
+            .pending_forwarding(target)
+            .unwrap()
+            .into_iter()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+    };
+    let snapshot = pending(&store, SevDesk);
+    assert_eq!(
+        snapshot.iter().map(|row| row.document).collect::<Vec<_>>(),
+        [second, first]
+    );
+    assert_eq!(snapshot, pending(&store, Paperless));
+    let before = snapshot[0];
+    let initial = RunId::generate();
+    store
+        .begin_forwarding(SevDesk, before, initial, at(21), at(100))
+        .unwrap();
+    assert!(matches!(
+        store.begin_forwarding(SevDesk, before, RunId::generate(), at(21), at(100)),
+        Err(LedgerError::NotPending)
+    ));
+    let after = pending(&store, SevDesk)[1];
+    assert_eq!(after.due, at(100));
+    assert!(matches!(
+        store.begin_forwarding(SevDesk, after, RunId::generate(), at(99), at(200)),
+        Err(LedgerError::NotPending)
+    ));
+    let replacement = RunId::generate();
+    store
+        .begin_forwarding(SevDesk, after, replacement, at(100), at(200))
+        .unwrap();
+    assert!(matches!(
+        store.finish_forwarding(SevDesk, second, initial, None),
+        Err(LedgerError::NotPending)
+    ));
+    store
+        .finish_forwarding(SevDesk, second, replacement, None)
+        .unwrap();
+    assert!(matches!(
+        store.finish_forwarding(
+            SevDesk,
+            second,
+            replacement,
+            Some(ForwardingFailure::Rejected)
+        ),
+        Err(LedgerError::NotPending)
+    ));
+    assert_eq!(pending(&store, SevDesk), [snapshot[1]]);
+    assert_eq!(pending(&store, Paperless), snapshot);
+    drop(store);
+
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    assert_eq!(pending(&store, SevDesk), [snapshot[1]]);
+    assert_eq!(
+        store.forwarding_state(SevDesk, second).unwrap().unwrap().2,
+        ForwardingState::Succeeded
+    );
+    for count in 1..=8 {
+        let current = pending(&store, Paperless)
+            .into_iter()
+            .find(|row| row.document == second)
+            .unwrap();
+        let run = RunId::generate();
+        store
+            .begin_forwarding(Paperless, current, run, at(100), at(100))
+            .unwrap();
+        assert_eq!(
+            store
+                .forwarding_state(Paperless, second)
+                .unwrap()
+                .unwrap()
+                .0
+                .count,
+            count
+        );
+    }
+    let current = pending(&store, Paperless)[1];
+    assert!(matches!(
+        store.begin_forwarding(Paperless, current, RunId::generate(), at(100), at(101)),
+        Err(LedgerError::NotPending)
+    ));
+    store
+        .finish_forwarding(
+            Paperless,
+            second,
+            current.attempt.unwrap().run,
+            Some(ForwardingFailure::Exhausted),
+        )
+        .unwrap();
+    assert_eq!(pending(&store, Paperless), [snapshot[1]]);
 }

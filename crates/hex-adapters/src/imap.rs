@@ -48,7 +48,7 @@ impl<'a> ImapMailbox<'a> {
     /// Reads the password and trusted certificates; connects nothing yet.
     pub fn new(settings: &'a MailboxSettings, stop: &'a Stop) -> Result<Self, SetupError> {
         let password = read_password(&settings.password_file, euid())?;
-        let tls = client_config(settings.ca_file.as_deref())?;
+        let tls = client_config(settings.ca_file.as_deref(), false)?;
         Ok(Self {
             settings,
             password,
