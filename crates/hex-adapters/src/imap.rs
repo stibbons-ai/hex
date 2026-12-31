@@ -2675,6 +2675,7 @@ mod tests {
                 b"* FLAGS (Old-UidValidity $UidValidity UidValidity_2)",
                 Ok(None),
             ),
+            (b"* FLAGS (UidValidity2 4UIDVALIDITY)", Ok(None)),
             (
                 b"* OK [PERMANENTFLAGS (OldUidValidityBackup \\*)] ok",
                 Ok(None),
