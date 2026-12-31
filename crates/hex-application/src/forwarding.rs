@@ -1,9 +1,11 @@
 //! One Document, one target, one durably counted attempt before any external effect.
 
 use std::fmt;
+use std::time::Duration;
 
 use hex_domain::{DocumentId, ForwardingFailure, ForwardingTarget, OccurredAt, RunId};
 
+use crate::extraction::retention_cutoff;
 use crate::{Clock, Document, DocumentReadError, DocumentStore, LedgerError, MailError};
 
 const WAIT_MILLIS: [u64; 7] = [
@@ -169,6 +171,7 @@ pub struct ForwardDocument<'a> {
     pub sender: &'a dyn SendDocument,
     pub clock: &'a dyn Clock,
     pub target: ForwardingTarget,
+    pub retention: Duration,
 }
 
 impl ForwardDocument<'_> {
@@ -211,6 +214,12 @@ impl ForwardDocument<'_> {
                     Err(DocumentReadError::Expired(_)) => failed(Failure::Expired, None),
                     Err(DocumentReadError::Storage(error)) => retry(ForwardingError::Read(error)),
                     Ok(None) => failed(Failure::Missing, None),
+                    Ok(Some(stored))
+                        if retention_cutoff(now, self.retention)
+                            .is_some_and(|cutoff| stored.stored_at <= cutoff) =>
+                    {
+                        failed(Failure::Expired, None)
+                    }
                     Ok(Some(stored)) => match self.sender.send(document, &stored.document, now) {
                         Ok(()) => ForwardingOutcome::Succeeded,
                         Err(error) => match error.disposition {
@@ -279,6 +288,7 @@ mod tests {
     struct Fixture {
         events: RefCell<Vec<Event>>,
         time: Cell<u64>,
+        stored_at: Option<u64>,
         send: Option<SendDisposition>,
         read: Read,
         refuse_count: bool,
@@ -303,6 +313,7 @@ mod tests {
                 sender: self,
                 clock,
                 target: ForwardingTarget::SevDesk,
+                retention: Duration::from_secs(1),
             }
             .forward(PendingForwarding {
                 document: DocumentId::derive(IntakeId::derive(b"fixture"), PartPosition::new(1)),
@@ -377,7 +388,9 @@ mod tests {
     impl DocumentStore for Fixture {
         fn get(&self, document: DocumentId) -> Result<Option<StoredDocument>, DocumentReadError> {
             self.events.borrow_mut().push(Event::Read);
-            let stored_at = self.now();
+            let stored_at = self
+                .stored_at
+                .map_or_else(|| self.now(), OccurredAt::from_unix_millis);
             match self.read {
                 Read::Present => Ok(Some(StoredDocument {
                     stored_at,
@@ -445,6 +458,33 @@ mod tests {
                 Event::Finish(None)
             ]
         );
+    }
+
+    #[test]
+    fn forwarding_expires_readable_documents_at_the_inclusive_cutoff() {
+        for (now, stored_at, expired) in [(1500, 500, true), (1500, 501, false), (999, 0, false)] {
+            let fake = Fixture {
+                time: Cell::new(now),
+                stored_at: Some(stored_at),
+                ..Fixture::default()
+            };
+            let (run, outcome) = fake.forward(0).unwrap();
+            let mut events = vec![Event::Count(run, now + 5_000), Event::Read];
+            if expired {
+                assert!(matches!(
+                    outcome,
+                    ForwardingOutcome::Failed {
+                        failure: ForwardingFailure::Expired,
+                        error: None,
+                    }
+                ));
+                events.push(Event::Finish(Some(ForwardingFailure::Expired)));
+            } else {
+                assert!(matches!(outcome, ForwardingOutcome::Succeeded));
+                events.extend([Event::Send, Event::Finish(None)]);
+            }
+            assert_eq!(*fake.events.borrow(), events);
+        }
     }
 
     #[test]

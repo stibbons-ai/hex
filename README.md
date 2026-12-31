@@ -368,8 +368,8 @@ files. A target whose files cannot be loaded stays unavailable until restart.
 - A permanent refusal fails only that Document. Refused credentials also stop that target
   until restart; fix the credentials first. The log names the target, Document and Run ID.
   Manual retry and Failure reports are not available.
-- Enabling a target later forwards its backlog. Documents whose temporary bytes have expired
-  fail as expired; supply them again as a new email with a new Message-ID.
+- Enabling a target later forwards its backlog, but Documents past the retention period are
+  not forwarded even if cleanup failed; supply them again as a new email with a new Message-ID.
 
 ## Development
 

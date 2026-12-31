@@ -23,6 +23,7 @@ pub(crate) fn run(
     target: ForwardingTarget,
     wake: Receiver<()>,
     stop: &Stop,
+    retention: Duration,
 ) {
     while !stop.is_stopped() {
         let mut next = None;
@@ -34,6 +35,7 @@ pub(crate) fn run(
                 sender,
                 clock: &SystemClock,
                 target,
+                retention,
             };
             match store.pending_forwarding(target) {
                 Err(error) => {
@@ -156,6 +158,7 @@ mod tests {
     use crate::extraction::SharedDocuments;
 
     const TARGET: ForwardingTarget = ForwardingTarget::SevDesk;
+    const RETENTION: Duration = Duration::from_secs(86_400);
 
     #[derive(Debug, PartialEq, Eq)]
     enum Call {
@@ -284,7 +287,8 @@ mod tests {
         wake.send(()).unwrap();
         let stop = Stop::new();
         thread::scope(|scope| {
-            let worker = scope.spawn(|| run(&documents, &fake, &fake, TARGET, woken, &stop));
+            let worker =
+                scope.spawn(|| run(&documents, &fake, &fake, TARGET, woken, &stop, RETENTION));
             let first = seen.recv_timeout(Duration::from_secs(5));
             let second = seen.recv_timeout(Duration::from_millis(300));
             let stopping = Instant::now();
@@ -316,7 +320,7 @@ mod tests {
             let (wake, woken) = sync_channel(1);
             let stop = Stop::new();
             thread::scope(|scope| {
-                scope.spawn(|| run(&documents, &fake, &fake, TARGET, woken, &stop));
+                scope.spawn(|| run(&documents, &fake, &fake, TARGET, woken, &stop, RETENTION));
                 let first = seen.recv_timeout(Duration::from_secs(5));
                 let second = seen.recv_timeout(Duration::from_secs(2));
                 let begun = seen.recv_timeout(Duration::from_secs(2));
@@ -347,7 +351,7 @@ mod tests {
         wake.send(()).unwrap();
         let stop = Stop::new();
         thread::scope(|scope| {
-            scope.spawn(|| run(&documents, &fake, &fake, TARGET, woken, &stop));
+            scope.spawn(|| run(&documents, &fake, &fake, TARGET, woken, &stop, RETENTION));
             let pass = [(); 3].map(|()| seen.recv_timeout(Duration::from_secs(2)));
             let next = seen.recv_timeout(Duration::from_millis(300));
             stop.trigger();
@@ -376,7 +380,7 @@ mod tests {
             stop: Some(&stop),
         };
         let (_wake, woken) = sync_channel(1);
-        run(&documents, &fake, &fake, TARGET, woken, &stop);
+        run(&documents, &fake, &fake, TARGET, woken, &stop, RETENTION);
         let calls = seen.try_iter().collect::<Vec<_>>();
         assert!(
             matches!(
@@ -404,7 +408,7 @@ mod tests {
             let (done, ended) = channel();
             let (documents, fake, stop) = (&documents, &fake, &stop);
             scope.spawn(move || {
-                run(documents, fake, fake, TARGET, woken, stop);
+                run(documents, fake, fake, TARGET, woken, stop, RETENTION);
                 done.send(()).unwrap();
             });
             let ended = ended.recv_timeout(Duration::from_secs(5));

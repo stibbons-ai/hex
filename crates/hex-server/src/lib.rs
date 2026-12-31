@@ -264,7 +264,15 @@ fn serve(
             for &(target, ref sender) in smtp {
                 let (wake, woken) = mpsc::sync_channel(1);
                 start_worker(scope, target.as_str(), move || {
-                    forwarding::run(documents, store, sender, target, woken, stop);
+                    forwarding::run(
+                        documents,
+                        store,
+                        sender,
+                        target,
+                        woken,
+                        stop,
+                        settings.document_retention,
+                    );
                 })?;
                 forward.push(wake);
             }

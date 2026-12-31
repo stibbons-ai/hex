@@ -502,6 +502,15 @@ fn a_disabled_target_with_valid_credentials_stays_off_beside_an_enabled_one() {
 
 #[test]
 fn enabling_a_target_fails_the_expired_backlog_and_sends_the_rest() {
+    expired_backlog(false);
+}
+
+#[test]
+fn enabling_a_target_fails_the_expired_backlog_even_if_cleanup_fails() {
+    expired_backlog(true);
+}
+
+fn expired_backlog(refuse_cleanup: bool) {
     const DAY: u64 = 86_400_000;
     let imap = Peer::start("IMAP4rev1 MOVE IDLE", vec![]);
     let sev = SmtpPeer::start(|_, _| Action::Normal);
@@ -540,9 +549,23 @@ fn enabling_a_target_fails_the_expired_backlog_and_sends_the_rest() {
         document
     });
     drop((documents, intakes));
+    if refuse_cleanup {
+        rusqlite::Connection::open(home.path("state").join(documents::FILE))
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse BEFORE DELETE ON documents
+                 BEGIN SELECT RAISE(ABORT, 'failed purge'); END;",
+            )
+            .unwrap();
+    }
 
     let log_path = home.path("forwarding.log");
     let running = home.spawn_logged(&log_path);
+    if refuse_cleanup {
+        wait_for_log(&log_path, |log| {
+            log.contains("cannot clean up expired Documents")
+        });
+    }
     let sent = sev.next();
     assert_eq!(
         header(&sent, "Subject: hex: Document "),
@@ -551,6 +574,13 @@ fn enabling_a_target_fails_the_expired_backlog_and_sends_the_rest() {
     );
     wait_for_log(&log_path, |log| log.contains("SMTP handoff confirmed"));
     running.stop();
+    if refuse_cleanup {
+        let documents = SqliteDocumentStore::open(&home.path("state")).unwrap();
+        assert_eq!(
+            documents.get(old).unwrap().unwrap().document.bytes.as_ref(),
+            PDF
+        );
+    }
     let (store, _) = home.store(&imap);
     let state = |id| {
         store
