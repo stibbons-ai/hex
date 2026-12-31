@@ -236,7 +236,8 @@ extension; without `MOVE` nothing is moved and the service keeps reporting why.
   Intake intake_… (run run_…), Category ER`: the Intake ID names the work, the Run ID its
   first attempt. The Intake ID comes from the normalized, case-sensitive Message-ID
   (ignoring comments around brackets) or, if that header is missing or unusable, from
-  Date, From, Subject and the exact message body.
+  Date, From, Subject and the exact message body. A usable UTF-8 Message-ID keeps its
+  original bytes, without Unicode normalization.
   A repeat keeps the first Intake, Run ID and bytes. Its delivery is recorded and moved to
   `hex/accepted`, logged as `repeat delivery for Intake intake_…`. Reusing a usable Message-ID
   counts as a repeat even when the content differs. An email is never marked read and its flags
@@ -265,6 +266,9 @@ extension; without `MOVE` nothing is moved and the service keeps reporting why.
   and a quiet INBOX, scans come only every 5 minutes, so a retry may wait that long past its
   delay. A connection that fails is reopened after 1 second, doubling up to 5 minutes, and
   back to 1 second once a session lists INBOX again.
+- A flag named exactly `UIDVALIDITY` or an unsolicited `STATUS` response containing it also
+  ends the session. If the server sends either on every connection, new mail stays in INBOX
+  ([accepted limit in #88](https://github.com/stibbons-ai/hex/issues/88#issuecomment-8247553604)).
 - New mail is noticed at once with IMAP IDLE (renewed every 5 minutes), including mail the
   server announces while hex is busy; without IDLE, INBOX is scanned every `poll_secs`. One
   email is handled at a time on a single connection.
@@ -283,7 +287,8 @@ extension; without `MOVE` nothing is moved and the service keeps reporting why.
 - Each state store initializes only a zero-byte file and requires its expected schema version,
   apart from the Document store upgrade below. Refusal writes no database or WAL bytes, except
   that SQLite may roll back an interrupted rollback-journal transaction while opening the file.
-  If `intake.sqlite` is version 1 or 2, stop hex and remove `intake.sqlite` and
+  Hex requires `intake.sqlite` version 3 and refuses to start with version 1 or 2.
+  To start over from version 1 or 2, stop hex and remove `intake.sqlite` and
   `documents.sqlite` together.
   Removing them discards the stored mail and Documents. Before removing them, check that the
   emails are still on the server in INBOX or the configured accepted folder, or back up both
