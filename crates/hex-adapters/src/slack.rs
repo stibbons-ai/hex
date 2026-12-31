@@ -4,8 +4,8 @@
 //! Only a plain, unedited `message` from the allowed human in the configured workspace and
 //! Main channel is admitted. Accept it before acknowledging; a redelivery is deduplicated by
 //! the store. If the duplicate check cannot be completed, there is no acknowledgement or
-//! apology; Slack can redeliver up to three times within a few minutes. If the check keeps
-//! failing, a new question is lost without a reply, with only a diagnostic in the log.
+//! apology. By default, Slack redelivers up to three times within a few minutes. If the check
+//! keeps failing, a new question is lost without a reply, with only a diagnostic in the log.
 //! After acknowledgement, one worker attempts apologies for failed new acceptances.
 //! Overflow and work left after the shutdown drain budget are dropped and logged. Only if the
 //! worker is unavailable does the receiver post directly.
@@ -33,7 +33,7 @@ use crate::signal::ShutdownSignal;
 pub const API_DEADLINE: Duration = Duration::from_secs(10);
 /// Number of acceptance apologies that can wait behind a post.
 const APOLOGY_CAPACITY: usize = 1024;
-/// Deadline for the best-effort typing indication; a stall delays an answer at most this long.
+/// Deadline for the best-effort typing indication before each model attempt.
 pub const TYPING_DEADLINE: Duration = Duration::from_secs(3);
 /// Deadline for connecting, name resolution, TLS and the WebSocket handshake together, and for
 /// each later write.

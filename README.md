@@ -178,9 +178,10 @@ of recorded questions are ignored. The loop can run tools, but none are enabled 
 - Only a plain message from that user, in the `main_channel` DM in the configured workspace,
   can reach the model. Hex checks for a duplicate before acknowledging and commits a new
   question before acknowledging it. If the duplicate check cannot be completed, hex logs it
-  without acknowledging or apologising. Slack redelivers up to three times within a few
-  minutes. If a new question fails acceptance after the check, hex acknowledges and makes
-  one best-effort apology attempt in the original thread.
+  without acknowledging or apologising. By default, Slack redelivers up to three times within
+  a few minutes. Slack's [Delayed Events setting](https://docs.slack.dev/apis/events-api/#delayed-events-retry)
+  adds hourly retries for 24 hours. If a new question fails acceptance after the check, hex
+  acknowledges and makes one best-effort apology attempt in the original thread.
   A separate worker posts these apologies, with up to 1024 waiting. Overflow is dropped and
   logged. At shutdown, the worker drops and logs apologies not started within 10 seconds of
   first seeing shutdown between posts. If the worker is unavailable, the receiver posts
