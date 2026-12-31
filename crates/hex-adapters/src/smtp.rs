@@ -461,6 +461,22 @@ mod tests {
     }
 
     #[test]
+    fn body_chunks_extend_the_same_budget_by_their_total_bytes() {
+        let stop = Stop::new();
+        let mut session = greeted(&stop, |mut stream| {
+            stream.read_exact(&mut [0; 2048]).unwrap();
+        });
+        let start = Instant::now();
+        session.tx.budget = Budget::new(start, TIMEOUT, 16 * 1024);
+        session.body(&[b'x'; 1024]).unwrap();
+        session.body(&[b'x'; 1024]).unwrap();
+        assert_eq!(
+            session.tx.budget.wait(start + TIMEOUT),
+            Duration::from_millis(125)
+        );
+    }
+
+    #[test]
     fn a_body_progressing_below_the_minimum_rate_ends_within_its_earned_time() {
         let stop = Stop::new();
         let reads = Arc::new(AtomicUsize::new(0));
