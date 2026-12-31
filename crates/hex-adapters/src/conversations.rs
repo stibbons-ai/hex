@@ -433,15 +433,32 @@ fn deny_transaction(store: &SqliteConversationStore, operation: Option<&'static 
         ffi::SQLITE_OK
     }
 
+    set_test_authorizer(store, authorize, operation);
+}
+
+#[cfg(test)]
+fn set_test_authorizer(
+    store: &SqliteConversationStore,
+    callback: unsafe extern "C" fn(
+        *mut std::ffi::c_void,
+        std::ffi::c_int,
+        *const std::ffi::c_char,
+        *const std::ffi::c_char,
+        *const std::ffi::c_char,
+        *const std::ffi::c_char,
+    ) -> std::ffi::c_int,
+    context: Option<&'static std::ffi::CStr>,
+) {
+    use rusqlite::ffi;
+
     let connection = store.connection.lock().unwrap();
-    let context = operation.map_or(std::ptr::null_mut(), |name| name.as_ptr().cast_mut().cast());
     // SAFETY: The guard holds the live connection exclusively. If installed, the
-    // callback reads a static string.
+    // callback receives a pointer to a static C string.
     let result = unsafe {
         ffi::sqlite3_set_authorizer(
             connection.handle(),
-            operation.map(|_| authorize as _),
-            context,
+            context.map(|_| callback),
+            context.map_or(std::ptr::null_mut(), |name| name.as_ptr().cast_mut().cast()),
         )
     };
     assert_eq!(result, ffi::SQLITE_OK);
@@ -547,17 +564,7 @@ fn deny_update(store: &SqliteConversationStore, table: Option<&'static std::ffi:
         }
     }
 
-    let connection = store.connection.lock().unwrap();
-    // SAFETY: The guard holds the live connection, and the callback only reads
-    // the static table name. No callback is installed for a null context.
-    let result = unsafe {
-        ffi::sqlite3_set_authorizer(
-            connection.handle(),
-            table.map(|_| authorize as _),
-            table.map_or(std::ptr::null_mut(), |name| name.as_ptr().cast_mut().cast()),
-        )
-    };
-    assert_eq!(result, ffi::SQLITE_OK);
+    set_test_authorizer(store, authorize, table);
 }
 
 #[cfg(test)]

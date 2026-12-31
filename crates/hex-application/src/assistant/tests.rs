@@ -614,10 +614,24 @@ fn retries_each_retryable_model_error_and_not_terminal_errors() {
         );
         peer.assert_reply("answer");
     }
-    let peer = Peer::default();
-    peer.run([Err(ModelError::InvalidResponse)]);
-    assert!(peer.waits().is_empty());
-    peer.assert_reply(FAILURE_REPLY);
+    for error in [
+        ModelError::Authentication,
+        ModelError::Rejected { status: 400 },
+        ModelError::InvalidHistory("test"),
+        ModelError::InvalidTool,
+        ModelError::InvalidResponse,
+        ModelError::Truncated,
+        ModelError::Refused,
+    ] {
+        let peer = Peer::default();
+        peer.run([Err(error)]);
+        assert_eq!(peer.seen.borrow().len(), 1, "{error:?}");
+        assert!(peer.waits().is_empty(), "{error:?}");
+        let replies = peer.replies.borrow();
+        assert_eq!(replies.len(), 1, "{error:?}");
+        assert_eq!(replies[0].1.as_str(), FAILURE_REPLY, "{error:?}");
+        assert!(peer.closed.get(), "{error:?}");
+    }
 }
 
 #[test]
@@ -1055,6 +1069,31 @@ fn shutdown_after_an_answer_defers_posting_without_requesting_the_model_again() 
     peer.run([]);
     assert_eq!(peer.seen.borrow().len(), 1);
     peer.assert_reply("answer");
+}
+
+#[test]
+fn shutdown_after_a_failure_defers_the_counted_apology_until_resume() {
+    let peer = Peer {
+        stop_after_write: Cell::new(Some(Write::Failure)),
+        ..Peer::default()
+    };
+    peer.run([Err(ModelError::Refused)]);
+    assert!(
+        peer.post_attempts.borrow().is_empty(),
+        "post during shutdown"
+    );
+    assert!(peer.failed.get());
+    assert!(!peer.closed.get());
+    assert_eq!(peer.seen.borrow().len(), 1);
+    assert_eq!(*peer.reservations.borrow(), [1]);
+    assert!(peer.replies.borrow().is_empty());
+
+    peer.stopped.set(false);
+    peer.run([]);
+    assert_eq!(peer.seen.borrow().len(), 1);
+    assert_eq!(*peer.reservations.borrow(), [1, 1]);
+    assert_eq!(*peer.post_attempts.borrow(), [1]);
+    peer.assert_reply(FAILURE_REPLY);
 }
 
 #[test]

@@ -9,8 +9,9 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, sleep};
+use std::thread::{self, JoinHandle, sleep};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tungstenite::{Message, WebSocket};
@@ -69,9 +70,48 @@ impl PeerState {
     }
 }
 
+struct Listener {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Listener {
+    fn start(mut handle: impl FnMut(TcpStream) + Send + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let thread = thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stopping.load(Ordering::Acquire) {
+                    break;
+                }
+                handle(stream.unwrap());
+            }
+        });
+        Self {
+            port,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// The Slack Web API and the model provider on one loopback HTTP port.
 pub struct HttpPeer {
     pub port: u16,
+    _listener: Listener,
     state: Arc<(Mutex<PeerState>, Condvar)>,
 }
 
@@ -90,20 +130,18 @@ impl HttpPeer {
     }
 
     fn listen(ws_port: u16, script: Option<Arc<Script>>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
         let state = Arc::new((Mutex::new(PeerState::default()), Condvar::new()));
         let shared = state.clone();
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let state = shared.clone();
-                let script = script.clone();
-                thread::spawn(move || {
-                    serve_http(stream.unwrap(), &state, ws_port, script.as_deref())
-                });
-            }
+        let listener = Listener::start(move |stream| {
+            let state = shared.clone();
+            let script = script.clone();
+            thread::spawn(move || serve_http(stream, &state, ws_port, script.as_deref()));
         });
-        Self { port, state }
+        Self {
+            port: listener.port,
+            _listener: listener,
+            state,
+        }
     }
 
     pub fn script_opens(&self, replies: impl IntoIterator<Item = Value>) {
@@ -258,27 +296,25 @@ fn serve_http(
 /// Socket Mode: each connection the service opens, after the WebSocket handshake.
 pub struct WsPeer {
     pub port: u16,
+    _listener: Listener,
     accepted: std::sync::mpsc::Receiver<WebSocket<TcpStream>>,
 }
 
 impl WsPeer {
     pub fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
         let (send, accepted) = std::sync::mpsc::channel();
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let stream = stream.unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(10)))
-                    .unwrap();
-                let socket = tungstenite::accept(stream).unwrap();
-                if send.send(socket).is_err() {
-                    return;
-                }
-            }
+        let listener = Listener::start(move |stream| {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let socket = tungstenite::accept(stream).unwrap();
+            let _ = send.send(socket);
         });
-        Self { port, accepted }
+        Self {
+            port: listener.port,
+            _listener: listener,
+            accepted,
+        }
     }
 
     pub fn next(&self) -> Slack {

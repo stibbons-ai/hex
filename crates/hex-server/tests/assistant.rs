@@ -1552,6 +1552,20 @@ fn an_accept_failure_is_acknowledged_and_apologizes_once_without_asking_the_mode
         "hex-server: slack: conversation acceptance failed: cannot record a question: damaged";
     assert!(log.lines().any(|line| line == error), "{log}");
     println!("{error}");
+
+    let db = Connection::open_with_flags(
+        home.state().join("conversations.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    for table in ["conversations", "messages"] {
+        let rows: u32 = db
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 0, "rows left in {table} after failed acceptance");
+    }
 }
 
 #[test]
