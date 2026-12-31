@@ -577,8 +577,12 @@ impl SocketMode<'_> {
             diagnose!("hex-server: slack: unreadable envelope ignored");
             return Ok(Handled::Other);
         };
-        let admitted = (envelope.kind.as_deref() == Some("events_api"))
-            .then(|| admit(settings, &envelope.payload));
+        let is_event = envelope.kind.as_deref() == Some("events_api");
+        if is_event && envelope.envelope_id.is_none() {
+            diagnose!("hex-server: slack: event without an envelope ID ignored");
+            return Ok(Handled::Other);
+        }
+        let admitted = is_event.then(|| admit(settings, &envelope.payload));
         let failure = if let Some(Ok(request)) = &admitted {
             match accept(request) {
                 Ok(()) => false,

@@ -1473,6 +1473,102 @@ fn held_apology_or_answer_does_not_delay_another_conversation() {
 }
 
 #[test]
+fn events_without_an_envelope_id_are_ignored_before_acceptance() {
+    for (accept_fails, null_id) in [(false, false), (true, false), (false, true)] {
+        let ws = WsPeer::start();
+        let (post, posted) = mpsc::channel();
+        let peer = HttpPeer::scripted(ws.port, move |request| {
+            if request.path == "/api/chat.postMessage" && request.body["thread_ts"] == "2.1" {
+                let _ = post.send(());
+            }
+            None
+        });
+        let home = Home::default();
+        let config = home.configure(peer.port, |c| c);
+        let suffix = if accept_fails {
+            damage_freelist(&home);
+            "x".repeat(8192)
+        } else {
+            String::new()
+        };
+        let valid = format!("QUESTION-valid{suffix}");
+        let service = home.spawn(&config, &TOKENS);
+        let mut slack = ws.next();
+        let mut envelope = json!({
+            "type":"events_api",
+            "payload":{
+                "type":"event_callback", "team_id":TEAM,
+                "event":{
+                    "type":"message", "channel":DM, "channel_type":"im", "user":USER,
+                    "text":format!("QUESTION-ignored{suffix}"), "ts":"1.1", "event_ts":"1.1",
+                },
+            },
+        });
+        if null_id {
+            envelope["envelope_id"] = Value::Null;
+        }
+        slack
+            .socket
+            .send(Message::text(envelope.to_string()))
+            .unwrap();
+        slack.dm(USER, &valid, "2.1", None);
+        posted.recv_timeout(Duration::from_secs(8)).unwrap();
+        service.stop();
+
+        let posts = peer.seen("/api/chat.postMessage");
+        let asked = peer.seen("/v1/messages");
+        if accept_fails {
+            assert!(asked.is_empty());
+            assert_eq!(
+                posts.iter().map(|post| &post.body).collect::<Vec<_>>(),
+                [&json!({"channel":DM,"thread_ts":"2.1","text":FAILURE_REPLY})]
+            );
+        } else {
+            assert_eq!(
+                asked.len(),
+                1,
+                "only the acknowledged question can reach the model"
+            );
+            assert_eq!(
+                asked[0].body["messages"],
+                json!([{"role":"user","content":valid}])
+            );
+            assert_eq!(posts.len(), 1);
+            assert_eq!(posts[0].body["thread_ts"], "2.1");
+            let db = Connection::open_with_flags(
+                home.state().join("conversations.sqlite"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            for table in ["conversations", "messages"] {
+                let rows: u32 = db
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(rows, 1, "rows in {table}");
+            }
+        }
+        let log = home.stderr();
+        assert_clean(&log);
+        let connection = "hex-server: slack: connecting over Socket Mode";
+        let ignored = "hex-server: slack: event without an envelope ID ignored";
+        let damaged =
+            "hex-server: slack: conversation acceptance failed: cannot record a question: damaged";
+        let slack_lines: Vec<_> = log
+            .lines()
+            .filter(|line| line.starts_with("hex-server: slack:"))
+            .collect();
+        let expected = if accept_fails {
+            &[connection, ignored, damaged][..]
+        } else {
+            &[connection, ignored][..]
+        };
+        assert_eq!(slack_lines, expected);
+    }
+}
+
+#[test]
 fn queued_apologies_do_not_delay_acknowledgements_and_drain_on_shutdown() {
     let ws = WsPeer::start();
     let (release, released) = std::sync::mpsc::channel();
