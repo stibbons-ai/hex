@@ -537,48 +537,68 @@ fn refused_recipient_pauses_the_target_until_restart_without_failing_the_backlog
 
 #[test]
 fn unreadable_forwarding_row_logs_its_document_id_and_does_not_block_its_sibling() {
-    let (imap, home, log_path) = two_waiting_documents();
-    let (store, _) = home.store(&imap);
-    let rows = store.pending_forwarding(ForwardingTarget::SevDesk).unwrap();
-    let [Ok(corrupt), Ok(healthy)] = rows.as_slice() else {
-        panic!("expected two pending Documents: {rows:?}");
-    };
-    drop(store);
-    let db =
-        rusqlite::Connection::open(home.path("state").join(hex_adapters::intake::FILE)).unwrap();
-    db.execute(
-        "INSERT INTO forwarding (document, target, run, attempts, due_at)
-         VALUES (?1, 'sevdesk', CAST('SENTINEL-row-val' AS BLOB), 1, 0)",
-        [corrupt.document.to_bytes()],
-    )
-    .unwrap();
-    drop(db);
+    let valid_run = RunId::generate().to_bytes();
+    for (run, state, cause, field) in [
+        (*b"SENTINEL-row-val", "pending", None, "run"),
+        (valid_run, "SENTINEL-row-state", None, "state"),
+        (valid_run, "pending", Some("rejected"), "state"),
+    ] {
+        let (imap, home, log_path) = two_waiting_documents();
+        let (store, _) = home.store(&imap);
+        let rows = store.pending_forwarding(ForwardingTarget::SevDesk).unwrap();
+        let [Ok(corrupt), Ok(healthy)] = rows.as_slice() else {
+            panic!("expected two pending Documents: {rows:?}");
+        };
+        drop(store);
+        let db_path = home.path("state").join(hex_adapters::intake::FILE);
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.pragma_update(None, "ignore_check_constraints", true)
+            .unwrap();
+        db.execute(
+            "INSERT INTO forwarding (document, target, run, attempts, due_at, state, cause)
+             VALUES (?1, 'sevdesk', ?2, 1, 0, ?3, ?4)",
+            (corrupt.document.to_bytes(), run, state, cause),
+        )
+        .unwrap();
+        drop(db);
 
-    let accepting = SmtpPeer::start(|_, _| Action::Normal);
-    setup(
-        &home,
-        &imap,
-        &target(&home, "sevdesk", accepting.port, SEV, true, 1),
-    );
-    let running = home.spawn_logged(&log_path);
-    let sent = accepting.next();
-    wait_for_log(&log_path, |log| log.contains("SMTP handoff confirmed"));
-    running.stop();
-    assert_eq!(
-        header(&sent, "Subject: hex: Document "),
-        healthy.document.to_string()
-    );
-    let log = fs::read_to_string(&log_path).unwrap();
-    assert!(
-        log.contains(&format!(
-            "cannot read pending Document {}: stored Forwarding run is invalid",
-            corrupt.document
-        )),
-        "{log}"
-    );
-    home.assert_private_log(&log, &PRIVATE);
-    assert!(!log.contains("SENTINEL-row"));
-    assert_eq!(accepting.count(), 1);
+        let accepting = SmtpPeer::start(|_, _| Action::Normal);
+        setup(
+            &home,
+            &imap,
+            &target(&home, "sevdesk", accepting.port, SEV, true, 1),
+        );
+        let running = home.spawn_logged(&log_path);
+        let sent = accepting.next();
+        wait_for_log(&log_path, |log| log.contains("SMTP handoff confirmed"));
+        running.stop();
+        assert_eq!(
+            header(&sent, "Subject: hex: Document "),
+            healthy.document.to_string()
+        );
+        let log = fs::read_to_string(&log_path).unwrap();
+        assert!(
+            log.contains(&format!(
+                "cannot read pending Document {}: stored Forwarding {field} is invalid",
+                corrupt.document
+            )),
+            "{log}"
+        );
+        home.assert_private_log(&log, &PRIVATE);
+        assert!(!log.contains("SENTINEL-row"));
+        assert_eq!(accepting.count(), 1);
+
+        let db = rusqlite::Connection::open(db_path).unwrap();
+        let unchanged: bool = db
+            .query_row(
+                "SELECT run = ?2 AND attempts = 1 AND due_at = 0 AND state = ?3 AND cause IS ?4
+                 FROM forwarding WHERE document = ?1 AND target = 'sevdesk'",
+                (corrupt.document.to_bytes(), run, state, cause),
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(unchanged, "malformed Forwarding row changed");
+    }
 }
 
 const DISABLED_HOST: &str = "disabled.invalid";

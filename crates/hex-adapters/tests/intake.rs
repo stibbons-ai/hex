@@ -1039,18 +1039,21 @@ fn malformed_forwarding_fields_are_rejected_or_reported_without_row_values() {
 
     let source = MailSource::new("hex", "imap.example.com", 993);
     let at = OccurredAt::from_unix_millis(10);
-    for (corruption, field, pending_decoder) in [
-        ("attempts = 0", "Forwarding attempt count", true),
-        ("attempts = 9", "Forwarding attempt count", true),
-        ("due_at = -99", "Forwarding due time", true),
-        ("state = 'private state'", "Forwarding state", false),
-        ("state = 'failed'", "Forwarding failure", false),
+    for (corruption, field) in [
+        ("attempts = 0", "Forwarding attempt count"),
+        ("attempts = 9", "Forwarding attempt count"),
+        ("due_at = -99", "Forwarding due time"),
+        ("state = 'private state'", "Forwarding state"),
+        ("state = 'failed'", "Forwarding failure"),
         (
             "state = 'failed', cause = 'private cause'",
             "Forwarding failure",
-            false,
         ),
-        ("cause = 'rejected'", "Forwarding state", false),
+        ("cause = 'rejected'", "Forwarding state"),
+        (
+            "state = 'succeeded', cause = 'rejected'",
+            "Forwarding state",
+        ),
     ] {
         let dir = private_dir();
         let store = SqliteIntakeStore::open(dir.path()).unwrap();
@@ -1094,14 +1097,12 @@ fn malformed_forwarding_fields_are_rejected_or_reported_without_row_values() {
             assert_eq!(error.to_string(), format!("stored {field} is invalid"));
         };
         assert_corrupt(&store.forwarding_state(SevDesk, document).unwrap_err());
-        if pending_decoder {
-            let rows = store.pending_forwarding(SevDesk).unwrap();
-            let [Err(PendingForwardingError::Document(id, error))] = rows.as_slice() else {
-                panic!("expected a corrupt pending row, got {rows:?}");
-            };
-            assert_eq!(*id, document);
-            assert_corrupt(error);
-        }
+        let rows = store.pending_forwarding(SevDesk).unwrap();
+        let [Err(PendingForwardingError::Document(id, error))] = rows.as_slice() else {
+            panic!("{corruption}: expected a corrupt pending row, got {rows:?}");
+        };
+        assert_eq!(*id, document);
+        assert_corrupt(error);
     }
 }
 
@@ -1376,4 +1377,25 @@ fn forwarding_is_per_target_guarded_bounded_and_durable() {
     );
     assert_eq!(state, ForwardingState::Failed(ForwardingFailure::Exhausted));
     assert!(pending(&store, Paperless).is_empty());
+
+    for (part, failure) in [
+        ForwardingFailure::Unauthorized,
+        ForwardingFailure::Rejected,
+        ForwardingFailure::Expired,
+        ForwardingFailure::Missing,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let document = hand_off(&store, mail.intake, part as u32 + 3, at(10));
+        let current = pending(&store, Paperless)[0];
+        let run = RunId::generate();
+        store
+            .begin_forwarding(Paperless, current, run, at(10), at(100))
+            .unwrap();
+        store
+            .finish_forwarding(Paperless, document, run, Some(failure))
+            .unwrap();
+        assert!(pending(&store, Paperless).is_empty(), "{failure}");
+    }
 }

@@ -311,20 +311,26 @@ impl SqliteIntakeStore {
             return Ok(None);
         };
         let column = |i| row.get_ref(i).map_err(storage(during));
-        let state = match (text(column(3)?, "Forwarding state")?, column(4)?) {
-            ("pending", ValueRef::Null) => ForwardingState::Pending,
-            ("succeeded", ValueRef::Null) => ForwardingState::Succeeded,
-            ("failed", value) => ForwardingState::Failed(
-                ForwardingFailure::parse(text(value, "Forwarding failure")?)
-                    .ok_or(LedgerError::Corrupt("Forwarding failure"))?,
-            ),
-            _ => return Err(LedgerError::Corrupt("Forwarding state")),
-        };
+        let state = decode_forwarding_state(column(3)?, column(4)?)?;
         Ok(Some((
             forwarding_attempt(column(0)?, column(1)?)?,
             forwarding_due(column(2)?)?,
             state,
         )))
+    }
+}
+
+fn decode_forwarding_state(
+    state: ValueRef<'_>,
+    cause: ValueRef<'_>,
+) -> Result<ForwardingState, LedgerError> {
+    match (text(state, "Forwarding state")?, cause) {
+        ("pending", ValueRef::Null) => Ok(ForwardingState::Pending),
+        ("succeeded", ValueRef::Null) => Ok(ForwardingState::Succeeded),
+        ("failed", value) => ForwardingFailure::parse(text(value, "Forwarding failure")?)
+            .map(ForwardingState::Failed)
+            .ok_or(LedgerError::Corrupt("Forwarding failure")),
+        _ => Err(LedgerError::Corrupt("Forwarding state")),
     }
 }
 
@@ -369,10 +375,14 @@ impl ForwardingStore for SqliteIntakeStore {
         let connection = self.connection();
         let mut statement = connection
             .prepare(
-                "SELECT h.document, f.run, f.attempts, COALESCE(f.due_at, e.occurred_at) AS due, h.rowid
+                "SELECT h.document, f.run, f.attempts, COALESCE(f.due_at, e.occurred_at) AS due,
+                    h.rowid, f.state, f.cause, f.document IS NOT NULL
              FROM document_handoffs h LEFT JOIN document_events e USING (document)
              LEFT JOIN forwarding f ON f.document = h.document AND f.target = ?1
-             WHERE h.consumer = 'forwarding' AND (f.state IS NULL OR f.state = 'pending')
+             WHERE h.consumer = 'forwarding' AND (
+                (f.state = 'succeeded' AND f.cause IS NULL)
+                OR (f.state = 'failed' AND f.cause IN ('unauthorized', 'rejected', 'expired', 'missing', 'exhausted'))
+             ) IS NOT TRUE
              ORDER BY due, e.rowid",
             )
             .map_err(storage(during))?;
@@ -393,9 +403,14 @@ impl ForwardingStore for SqliteIntakeStore {
                 }
             };
             let item = || {
-                let attempt = match (column(1)?, column(2)?) {
-                    (ValueRef::Null, ValueRef::Null) => None,
-                    (run, count) => Some(forwarding_attempt(run, count)?),
+                let attempt = if row.get::<_, bool>(7).map_err(storage(during))? {
+                    if decode_forwarding_state(column(5)?, column(6)?)? != ForwardingState::Pending
+                    {
+                        return Err(LedgerError::Corrupt("Forwarding state"));
+                    }
+                    Some(forwarding_attempt(column(1)?, column(2)?)?)
+                } else {
+                    None
                 };
                 Ok(PendingForwarding {
                     document,
