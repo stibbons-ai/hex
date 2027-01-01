@@ -17,7 +17,7 @@ extern "C" fn on_signal(_: libc::c_int) {
     }
 }
 
-/// Becomes readable once SIGINT or SIGTERM arrives. Install once, before serving.
+/// A pipe that becomes readable once shutdown is requested.
 pub struct ShutdownSignal {
     read: OwnedFd,
     write: OwnedFd,
@@ -46,6 +46,8 @@ impl ShutdownSignal {
         Ok(Self { read, write })
     }
 
+    /// SIGINT and SIGTERM also wake this pipe. Install once, before serving.
+    /// The handlers stay installed after drop, so later signals do nothing.
     pub fn install() -> io::Result<Self> {
         let shutdown = Self::unregistered()?;
         WAKE.store(shutdown.write.as_raw_fd(), Ordering::Relaxed);
@@ -68,7 +70,7 @@ impl ShutdownSignal {
         self.read.as_raw_fd()
     }
 
-    /// Signals shutdown from within the process, as SIGTERM would.
+    /// Requests shutdown on either an installed or an unregistered pipe.
     pub fn raise(&self) {
         // A full pipe already holds a pending wake-up, so a failed write loses nothing.
         // SAFETY: `write` is the open, non-blocking write end.
@@ -116,7 +118,26 @@ mod tests {
 
     #[test]
     fn os_signal_only_wakes_the_installed_pipe() {
-        // This is the only test in this binary that installs the process-wide handlers.
+        const CHILD: &str = "HEX_TEST_OS_SIGNAL_CHILD";
+        const TEST: &str = "signal::tests::os_signal_only_wakes_the_installed_pipe";
+        const VERIFIED: &str = "verified shutdown signal";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.lines().any(|line| line == VERIFIED),
+                "child status: {}\n{stdout}\n{stderr}",
+                output.status
+            );
+            return;
+        }
+
+        // Only the child installs the process-wide handlers.
         let installed = ShutdownSignal::install().unwrap();
         let dropped = ShutdownSignal::unregistered().unwrap();
         let unregistered = ShutdownSignal::unregistered().unwrap();
@@ -131,5 +152,8 @@ mod tests {
         assert!(!unregistered.wait(Duration::ZERO));
         unregistered.raise();
         assert!(unregistered.wait(Duration::ZERO));
+        drop(installed);
+        assert_eq!(WAKE.load(Ordering::Relaxed), -1);
+        println!("{VERIFIED}");
     }
 }
