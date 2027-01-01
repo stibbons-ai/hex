@@ -322,6 +322,8 @@ impl LanguageModel for Anthropic {
                 })
                 .collect::<Result<_, _>>()?,
         };
+        // Encoding to memory only sees strings, numbers, booleans and validated RawValue JSON.
+        // Keep the error path in case the request types change.
         let request = serde_json::to_vec(&request)
             .map_err(|_| ModelError::InvalidHistory("request encoding"))?;
         let (status, body) = http::post_json_bytes(

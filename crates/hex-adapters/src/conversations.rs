@@ -571,6 +571,8 @@ impl ConversationStore for SqliteConversationStore {
                 )
                 .map_err(storage(during))?;
             for (index, call) in calls.iter().enumerate() {
+                // Anthropic responses are capped at 1 MiB (http::MAX_RESPONSE), so the index
+                // only needs this guard if that limit or the source of calls changes.
                 let index =
                     u32::try_from(index).map_err(|_| LedgerError::Corrupt("call position"))?;
                 insert
