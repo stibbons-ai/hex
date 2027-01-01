@@ -103,7 +103,7 @@ pub enum AcceptError {
 pub struct SqliteConversationStore {
     connection: Mutex<Connection>,
     reported_corruption: Mutex<HashSet<i64>>,
-    checked_call_positions: Mutex<HashMap<[u8; 16], u32>>,
+    checked_call_positions: Mutex<HashMap<MessageId, u32>>,
 }
 
 impl SqliteConversationStore {
@@ -365,10 +365,10 @@ fn check_schema(connection: &Connection, schema: &str) -> Result<(), LedgerError
 }
 
 impl ConversationStore for SqliteConversationStore {
-    fn load(&self, message: MessageId) -> Result<ChatProgress, LedgerError> {
+    fn load(&self, id: MessageId) -> Result<ChatProgress, LedgerError> {
         let connection = self.connection()?;
         let during = "load message progress";
-        let message = message.to_bytes();
+        let message = id.to_bytes();
         let (state, attempts, failed): (String, u32, bool) = connection
             .query_row(
                 "SELECT state, attempts, failed FROM messages WHERE id = ?1 AND state != 'closed'",
@@ -413,7 +413,7 @@ impl ConversationStore for SqliteConversationStore {
                             .checked_call_positions
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner);
-                        if checked.get(&message) != Some(&turn) {
+                        if checked.get(&id) != Some(&turn) {
                             let contiguous: bool = connection
                                 .query_row(
                                     "SELECT min(position) = 0 AND max(position) = count(*) - 1
@@ -425,7 +425,7 @@ impl ConversationStore for SqliteConversationStore {
                             if !contiguous {
                                 return Err(LedgerError::Corrupt("call position"));
                             }
-                            checked.insert(message, turn);
+                            checked.insert(id, turn);
                         }
                     }
                     let position = row.get(0).map_err(storage(during))?;
@@ -683,7 +683,7 @@ impl ConversationStore for SqliteConversationStore {
         self.checked_call_positions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&message);
+            .remove(&id);
         Ok(())
     }
 }
