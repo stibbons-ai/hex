@@ -647,6 +647,21 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_before_claim_skips_listing() {
+        let claims = ChatClaims::default();
+        let shutdown = ShutdownSignal::unregistered().unwrap();
+        shutdown.raise();
+
+        let mut listings = 0;
+        let result = claims.next(&shutdown, CLAIM_RETRY, |_| {
+            listings += 1;
+            Err(LedgerError::InUse)
+        });
+        assert!(result.is_none(), "shutdown must return no claim");
+        assert_eq!(listings, 0, "shutdown must skip listing");
+    }
+
+    #[test]
     fn shutdown_interrupts_a_failed_listing_retry() {
         let retry = Duration::from_secs(4);
         let bound = Duration::from_secs(2);

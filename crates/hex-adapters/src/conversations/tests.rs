@@ -298,12 +298,7 @@ fn acceptance_rolls_back_when_preparing_the_conversation_fails() {
     }
 }
 
-#[test]
-fn call_positions_are_checked_once_per_turn_and_store_opening() {
-    let (dir, store, request) = acceptance_fixture();
-    store.accept(&request).unwrap();
-    let id = request.id();
-    let message = id.to_bytes();
+fn call_position_fixture() -> (ModelTurn, [ToolCall; 4]) {
     let calls = ["first", "second", "third", "fourth"].map(|provider_id| ToolCall {
         provider_id: ProviderCallId::parse(provider_id).unwrap(),
         name: "test".into(),
@@ -314,6 +309,16 @@ fn call_positions_are_checked_once_per_turn_and_store_opening() {
         calls: ToolCalls::new(calls.to_vec()).unwrap(),
         continuation: None,
     };
+    (turn, calls)
+}
+
+#[test]
+fn call_positions_are_checked_once_per_turn_and_store_opening() {
+    let (dir, store, request) = acceptance_fixture();
+    store.accept(&request).unwrap();
+    let id = request.id();
+    let message = id.to_bytes();
+    let (turn, calls) = call_position_fixture();
     let delete_call = |store: &SqliteConversationStore, turn: u32| {
         assert_eq!(
             store
@@ -381,6 +386,53 @@ fn call_positions_are_checked_once_per_turn_and_store_opening() {
     store.record_failure(id).unwrap();
     store.close(id).unwrap();
     assert!(store.checked_call_positions.lock().unwrap().is_empty());
+}
+
+#[test]
+fn call_position_checks_do_not_carry_over_between_messages() {
+    let (_dir, store, mut request) = acceptance_fixture();
+    let (turn, calls) = call_position_fixture();
+    let first = request.id();
+    store.accept(&request).unwrap();
+    store.record_turn(first, 0, &turn).unwrap();
+
+    request.ts = MessageTs::parse("2.1").unwrap();
+    request.conversation.root = request.ts.clone();
+    let second = request.id();
+    store.accept(&request).unwrap();
+    store.record_turn(second, 0, &turn).unwrap();
+    assert_eq!(
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "DELETE FROM calls WHERE message = ?1 AND turn = 0 AND position = 2",
+                [second.to_bytes()],
+            )
+            .unwrap(),
+        1
+    );
+
+    let assert_pending = |position: u32| {
+        assert_eq!(
+            store.load(first).unwrap().state,
+            ChatState::AwaitingTool(PendingCall {
+                turn: 0,
+                position,
+                call: calls[position as usize].clone(),
+            })
+        );
+    };
+    assert_pending(0);
+    assert!(matches!(
+        store.load(second),
+        Err(LedgerError::Corrupt("call position"))
+    ));
+
+    store
+        .record_outcome(first, 0, 0, &ToolOutcome::Succeeded("effect".into()))
+        .unwrap();
+    assert_pending(1);
 }
 
 fn assert_second_update_rolls_back(

@@ -400,9 +400,24 @@ fn conversation() -> Conversation {
 
 #[test]
 fn duplicate_tool_registrations_are_rejected_by_name() {
+    struct OtherTool;
+    impl Tool for OtherTool {
+        fn description(&self) -> &ToolDescription {
+            static DESCRIPTION: ToolDescription = ToolDescription {
+                name: "tool",
+                description: "another test tool",
+                schema: r#"{"type":"object"}"#,
+            };
+            &DESCRIPTION
+        }
+
+        fn run(&self, _: ToolCallId, _: &str) -> Result<ToolOutcome, ToolUnavailable> {
+            panic!("registration must not run a tool");
+        }
+    }
+
     let peer = Peer::default();
-    let other = Peer::default();
-    let tools: [&dyn Tool; 2] = [&peer, &other];
+    let tools: [&dyn Tool; 2] = [&peer, &OtherTool];
     let Err(error) = AnswerChat::new(&peer, &peer, &peer, &tools, &peer) else {
         panic!("duplicate tool registration was accepted");
     };
