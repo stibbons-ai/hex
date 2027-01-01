@@ -17,13 +17,28 @@ use crate::extraction::Documents;
 const MAX_WAIT: Duration = Duration::from_secs(60);
 const TARGET_PAUSE: Duration = Duration::from_secs(600);
 
-pub(crate) fn run(
+pub(super) trait WorkerStop {
+    fn is_stopped(&self) -> bool;
+    fn sleep(&self, duration: Duration) -> bool;
+}
+
+impl WorkerStop for Stop {
+    fn is_stopped(&self) -> bool {
+        Stop::is_stopped(self)
+    }
+
+    fn sleep(&self, duration: Duration) -> bool {
+        Stop::sleep(self, duration)
+    }
+}
+
+pub(super) fn run(
     documents: &Documents<'_>,
     store: &dyn ForwardingStore,
     sender: &dyn SendDocument,
     target: ForwardingTarget,
     wake: Receiver<()>,
-    stop: &Stop,
+    stop: &dyn WorkerStop,
     retention: Duration,
 ) {
     'pass: while !stop.is_stopped() {
@@ -156,8 +171,8 @@ fn earlier(next: &mut Option<OccurredAt>, due: OccurredAt) {
 mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::OnceLock;
     use std::sync::mpsc::{Sender, channel, sync_channel};
+    use std::sync::{Mutex, OnceLock};
     use std::thread;
     use std::time::Instant;
 
@@ -182,13 +197,15 @@ mod tests {
         Send,
         Defer(DocumentId, OccurredAt),
         Finish(DocumentId, Option<ForwardingFailure>),
+        Sleep(Duration),
     }
 
     /// Lists `pending`, or fails the scan without any.
     struct Fake<'a> {
         calls: Sender<Call>,
         pending: Vec<Result<PendingForwarding, &'static str>>,
-        send_error: Option<fn() -> SendError>,
+        first_scan: Mutex<Option<Result<PendingForwarding, LedgerError>>>,
+        send_error: Mutex<Option<SendError>>,
         record: bool,
         /// Triggered while sending.
         stop: Option<&'a Stop>,
@@ -200,6 +217,9 @@ mod tests {
             _: ForwardingTarget,
         ) -> Result<Vec<Result<PendingForwarding, PendingForwardingError>>, LedgerError> {
             self.calls.send(Call::Scan).unwrap();
+            if let Some(first) = self.first_scan.lock().unwrap().take() {
+                return first.map(|row| vec![Ok(row)]);
+            }
             if self.pending.is_empty() {
                 return Err(LedgerError::InUse);
             }
@@ -260,7 +280,7 @@ mod tests {
             if let Some(stop) = self.stop {
                 stop.trigger();
             }
-            self.send_error.map_or(Ok(()), |error| Err(error()))
+            self.send_error.lock().unwrap().take().map_or(Ok(()), Err)
         }
     }
 
@@ -302,7 +322,8 @@ mod tests {
         let fake = Fake {
             calls,
             pending: vec![],
-            send_error: None,
+            first_scan: Mutex::default(),
+            send_error: Mutex::default(),
             record: false,
             stop: None,
         };
@@ -324,6 +345,102 @@ mod tests {
     }
 
     #[test]
+    fn the_same_worker_resumes_after_target_and_store_pauses_without_a_wake() {
+        struct ControlledStop<'a> {
+            stop: &'a Stop,
+            calls: Sender<Call>,
+            release: Receiver<()>,
+        }
+
+        impl WorkerStop for ControlledStop<'_> {
+            fn is_stopped(&self) -> bool {
+                self.stop.is_stopped()
+            }
+
+            fn sleep(&self, duration: Duration) -> bool {
+                self.calls.send(Call::Sleep(duration)).unwrap();
+                self.release.recv_timeout(Duration::from_secs(5)).is_ok() && !self.is_stopped()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let documents = stored(&dir);
+        for (refused, seconds) in [(true, 600), (false, 60)] {
+            let (calls, seen) = channel();
+            let fake = Fake {
+                calls: calls.clone(),
+                pending: vec![Ok(pending(2, 0))],
+                first_scan: Mutex::new(Some(if refused {
+                    Ok(pending(1, 0))
+                } else {
+                    Err(LedgerError::InUse)
+                })),
+                send_error: Mutex::new(refused.then_some(SendError::TargetRefused {
+                    stage: "SMTP RCPT TO",
+                    code: 550,
+                })),
+                record: true,
+                stop: None,
+            };
+            let (release, released) = channel();
+            let stop = Stop::new();
+            let controlled = ControlledStop {
+                stop: &stop,
+                calls,
+                release: released,
+            };
+            let (wake, woken) = sync_channel(1);
+            let receive = || seen.recv_timeout(Duration::from_secs(2));
+            thread::scope(|scope| {
+                let documents = &documents;
+                let worker = scope.spawn(move || {
+                    run(
+                        documents,
+                        &fake,
+                        &fake,
+                        TARGET,
+                        woken,
+                        &controlled,
+                        RETENTION,
+                    );
+                });
+                let first = receive();
+                let refused_attempt = refused.then(|| [(); 3].map(|()| receive()));
+                let pause = receive();
+                let queued = seen.try_recv();
+                let _ = release.send(());
+                let resumed = [(); 4].map(|()| receive());
+                stop.trigger();
+                drop(release);
+                drop(wake);
+                worker.join().unwrap();
+
+                assert_eq!(first, Ok(Call::Scan));
+                if let Some(attempt) = refused_attempt {
+                    assert!(
+                        matches!(
+                            &attempt,
+                            [Ok(Call::Begin(id, _)), Ok(Call::Send), Ok(Call::Defer(deferred, _))]
+                                if *id == document(1) && id == deferred
+                        ),
+                        "{attempt:?}"
+                    );
+                }
+                assert_eq!(pause, Ok(Call::Sleep(Duration::from_secs(seconds))));
+                assert_eq!(queued, Err(std::sync::mpsc::TryRecvError::Empty));
+                assert!(
+                    matches!(
+                        &resumed,
+                        [Ok(Call::Scan), Ok(Call::Begin(id, _)), Ok(Call::Send), Ok(Call::Finish(finished, None))]
+                            if *id == document(2) && id == finished
+                    ),
+                    "{seconds}s pause: {resumed:?}"
+                );
+            });
+        }
+    }
+
+    #[test]
     fn the_earliest_waiting_document_is_tried_when_due_without_a_wake() {
         let dir = tempfile::tempdir().unwrap();
         let documents = stored(&dir);
@@ -337,7 +454,8 @@ mod tests {
             let fake = Fake {
                 calls,
                 pending: rows,
-                send_error: None,
+                first_scan: Mutex::default(),
+                send_error: Mutex::default(),
                 record: false,
                 stop: None,
             };
@@ -368,7 +486,8 @@ mod tests {
         let fake = Fake {
             calls,
             pending: vec![Err("Forwarding run"), Ok(pending(1, 0))],
-            send_error: None,
+            first_scan: Mutex::default(),
+            send_error: Mutex::default(),
             record: false,
             stop: None,
         };
@@ -401,7 +520,8 @@ mod tests {
         let fake = Fake {
             calls,
             pending: vec![Ok(pending(1, 0)), Ok(pending(2, 0))],
-            send_error: None,
+            first_scan: Mutex::default(),
+            send_error: Mutex::default(),
             record: false,
             stop: Some(&stop),
         };
@@ -444,7 +564,8 @@ mod tests {
         let fake = Fake {
             calls,
             pending: vec![Ok(pending(1, SystemClock.now().unix_millis() + 3_600_000))],
-            send_error: None,
+            first_scan: Mutex::default(),
+            send_error: Mutex::default(),
             record: false,
             stop: None,
         };
@@ -490,10 +611,11 @@ mod tests {
             let fake = Fake {
                 calls,
                 pending: vec![Ok(first), Ok(pending(2, 0))],
-                send_error: Some(|| SendError::TargetRefused {
+                first_scan: Mutex::default(),
+                send_error: Mutex::new(Some(SendError::TargetRefused {
                     stage: "SMTP RCPT TO",
                     code: 550,
-                }),
+                })),
                 record,
                 stop: None,
             };
@@ -542,10 +664,11 @@ mod tests {
         let fake = Fake {
             calls,
             pending: vec![Ok(pending(1, 0)), Ok(pending(2, 0))],
-            send_error: Some(|| SendError::Unauthorized {
+            first_scan: Mutex::default(),
+            send_error: Mutex::new(Some(SendError::Unauthorized {
                 stage: "SMTP AUTH",
                 code: 535,
-            }),
+            })),
             record: false,
             stop: None,
         };
