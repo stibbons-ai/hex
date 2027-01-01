@@ -665,7 +665,8 @@ mod tests {
             });
 
             let initial = listing.recv_timeout(bound);
-            // Give the worker time to enter the wait; slow scheduling only weakens the test.
+            // Entering the wait after this pause weakens the test. Descheduling the worker
+            // for about 2 s after its first listing can fail it even if shutdown is correct.
             thread::sleep(Duration::from_millis(100));
             shutdown.raise();
             let result = received.recv_timeout(retry + bound);
