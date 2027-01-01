@@ -207,6 +207,7 @@ enum Cut {
 struct OwnerState {
     reached: bool,
     released: bool,
+    hold_expired: bool,
     calls: Vec<ToolCallId>,
     effects: Vec<ToolCallId>,
 }
@@ -226,10 +227,11 @@ impl Script {
         }
         state.reached = true;
         self.changed.notify_all();
-        let (_state, _) = self
+        let (mut state, timeout) = self
             .changed
             .wait_timeout_while(state, Duration::from_secs(7), |s| !s.released)
             .unwrap();
+        state.hold_expired |= timeout.timed_out();
         true
     }
 
@@ -342,6 +344,10 @@ fn sigkill_resumes_the_first_unrecorded_step_and_reuses_tool_identity() {
         slack.dm(USER, "QUESTION-crash", ROOT, None);
         script.at_cut();
         service.kill();
+        assert!(
+            !script.state.lock().unwrap().hold_expired,
+            "{cut:?}: verification peer hold expired before kill"
+        );
         let observed_before = counts(&http, &script, id);
         assert_eq!(observed_before, before, "{cut:?} before restart");
         assert_private(&home);
