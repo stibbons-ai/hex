@@ -364,10 +364,12 @@ impl Peer {
         self.models.borrow_mut().extend(models);
         let conversation = conversation();
         let id = MessageId::derive(&conversation, &conversation.root);
-        AnswerChat::new(self, self, self, tools, self).run(&ClaimedMessage {
-            id,
-            conversation: conversation.clone(),
-        });
+        AnswerChat::new(self, self, self, tools, self)
+            .unwrap()
+            .run(&ClaimedMessage {
+                id,
+                conversation: conversation.clone(),
+            });
         assert!(self.models.borrow().is_empty());
         for (root, _) in &*self.replies.borrow() {
             assert_eq!(root, &conversation);
@@ -397,6 +399,17 @@ fn conversation() -> Conversation {
 }
 
 #[test]
+fn duplicate_tool_registrations_are_rejected_by_name() {
+    let peer = Peer::default();
+    let other = Peer::default();
+    let tools: [&dyn Tool; 2] = [&peer, &other];
+    let Err(error) = AnswerChat::new(&peer, &peer, &peer, &tools, &peer) else {
+        panic!("duplicate tool registration was accepted");
+    };
+    assert_eq!(error.to_string(), "duplicate tool name: tool");
+}
+
+#[test]
 fn tool_metadata_is_not_read_again_when_dispatching_a_call() {
     let peer = Peer {
         descriptions: Some(Cell::new(0)),
@@ -408,7 +421,7 @@ fn tool_metadata_is_not_read_again_when_dispatching_a_call() {
         ..Peer::default()
     };
     let tools: [&dyn Tool; 1] = [&peer];
-    let chat = AnswerChat::new(&peer, &peer, &peer, &tools, &peer);
+    let chat = AnswerChat::new(&peer, &peer, &peer, &tools, &peer).unwrap();
     let conversation = conversation();
     let first = MessageId::derive(&conversation, &conversation.root);
     chat.run(&ClaimedMessage {
@@ -477,6 +490,7 @@ fn dispatches_to_the_named_tool_and_records_its_own_outcome() {
     let conversation = conversation();
     let id = MessageId::derive(&conversation, &conversation.root);
     AnswerChat::new(&peer, &peer, &peer, &[&first, &second], &peer)
+        .unwrap()
         .run(&ClaimedMessage { id, conversation });
 
     assert_eq!(

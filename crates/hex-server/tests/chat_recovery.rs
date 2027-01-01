@@ -5,9 +5,13 @@ use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use hex_adapters::conversations::SqliteConversationStore;
 use hex_adapters::http::{Url, agent, post_json};
-use hex_application::{Tool, ToolDescription, ToolOutcome, ToolUnavailable};
-use hex_domain::{ChatAdapter, ChatId, Conversation, MessageId, MessageTs, ToolCallId};
+use hex_application::{ChatRequest, Tool, ToolDescription, ToolOutcome, ToolUnavailable};
+use hex_domain::{
+    ChatAdapter, ChatId, Conversation, MessageId, MessageText, MessageTs, ToolCallId,
+};
+use rusqlite::Connection;
 use serde_json::{Value, json};
 
 #[path = "support/assistant_peer.rs"]
@@ -17,6 +21,7 @@ use assistant_peer::{CANARY, Home, HttpPeer, Model, Seen, Service, Typing, WsPee
 
 const CONFIG: &str = "HEX_TEST_CHAT_CONFIG";
 const OWNER: &str = "HEX_TEST_TOOL_OWNER";
+const DUPLICATE_TOOL: &str = "HEX_TEST_DUPLICATE_CHAT_TOOL";
 const TOOL: &str = "/verify/tool";
 const MODEL: &str = "/v1/messages";
 const POST: &str = "/api/chat.postMessage";
@@ -64,17 +69,78 @@ fn verification_service() {
         return;
     };
     let tool = VerificationTool(Url::http(&std::env::var(OWNER).unwrap()).unwrap());
-    let code = hex_server::run(Path::new(&config), None, &[&tool]);
+    let config = Path::new(&config);
+    let code = if std::env::var_os(DUPLICATE_TOOL).is_some() {
+        let duplicate = VerificationTool(tool.0.clone());
+        hex_server::run(config, None, &[&tool, &duplicate])
+    } else {
+        hex_server::run(config, None, &[&tool])
+    };
     std::process::exit(i32::from(code != std::process::ExitCode::SUCCESS));
 }
 
-fn start(home: &Home, config: &Path, port: u16) -> Service {
+fn verification_command(config: &Path, port: u16) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .args(["--exact", "verification_service", "--nocapture"])
         .env(CONFIG, config)
-        .env(OWNER, format!("http://127.0.0.1:{port}"));
-    home.spawn_with(command, &TOKENS)
+        .env(OWNER, format!("http://127.0.0.1:{port}"))
+        .env_remove(DUPLICATE_TOOL);
+    command
+}
+
+fn start(home: &Home, config: &Path, port: u16) -> Service {
+    home.spawn_with(verification_command(config, port), &TOKENS)
+}
+
+#[test]
+fn duplicate_tools_stop_startup_without_touching_pending_work() {
+    let ws = WsPeer::start();
+    let peer = HttpPeer::start(ws.port);
+    let home = Home::default();
+    let config = home.configure(peer.port, |c| c);
+    let store = SqliteConversationStore::open(&home.state()).unwrap();
+    let root = MessageTs::parse(ROOT).unwrap();
+    assert!(
+        store
+            .accept(&ChatRequest {
+                ts: root.clone(),
+                conversation: Conversation {
+                    adapter: ChatAdapter::new("slack"),
+                    workspace: ChatId::parse(TEAM).unwrap(),
+                    channel: ChatId::parse(DM).unwrap(),
+                    root,
+                },
+                text: MessageText::parse("QUESTION-pending").unwrap(),
+            })
+            .unwrap()
+    );
+    drop(store);
+    let db = home.state().join("conversations.sqlite");
+    let message_row = || {
+        Connection::open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT json_array(position, hex(id), hex(conversation), question, state, attempts, failed)
+                 FROM messages",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+    };
+    let before = message_row();
+
+    let mut command = verification_command(&config, peer.port);
+    command.env(DUPLICATE_TOOL, "1");
+    assert_eq!(home.spawn_with(command, &TOKENS).exit_code(), Some(1));
+
+    let stderr = home.stderr();
+    assert_eq!(
+        stderr.lines().collect::<Vec<_>>(),
+        ["hex-server: assistant: duplicate tool name: verification"]
+    );
+    assert!(peer.no_requests());
+    assert_eq!(message_row(), before);
 }
 
 #[test]

@@ -31,7 +31,7 @@ use hex_application::{
     AcceptMail, AnswerChat, ChatEvent, ChatRuntime, ClaimedMessage, Clock, DispatchAborted,
     DispatchPending, Dispatched, FailedPage, LedgerError, OperationLedger, Perform, PerformFailed,
     RecoverRuns, Recovery, RegisterOperation, ReportStatus, Retry, RunView, StartFailed,
-    StartOperation, Started, Tool, Unrecorded,
+    StartOperation, Started, Tool, Unrecorded, tool_descriptions,
 };
 use hex_domain::{ConversationId, OperationId, OperationName, RunId};
 
@@ -84,6 +84,7 @@ pub fn run(
                 .state
                 .as_deref()
                 .expect("settings require state with Slack"),
+            tools,
         ) {
             Ok(assistant) => Some(assistant),
             Err(e) => {
@@ -123,7 +124,9 @@ impl<'a> Assistant<'a> {
     fn compose(
         settings: &'a AssistantSettings,
         state: &Path,
+        tools: &[&(dyn Tool + Sync)],
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        tool_descriptions(tools)?;
         let app = Secret::from_env(SLACK_APP_TOKEN, "xapp-")?;
         let bot = Secret::from_env(SLACK_BOT_TOKEN, "xoxb-")?;
         let key = Secret::from_env(ANTHROPIC_API_KEY, "sk-ant-")?;
@@ -166,7 +169,8 @@ impl<'a> Assistant<'a> {
     fn answer(&self, shutdown: &ShutdownSignal, tools: &[&(dyn Tool + Sync)]) {
         let tools: Vec<&dyn Tool> = tools.iter().map(|&tool| tool as &dyn Tool).collect();
         let runtime = LiveChat(shutdown);
-        let answer = AnswerChat::new(&self.store, &self.model, &self.slack, &tools, &runtime);
+        let answer = AnswerChat::new(&self.store, &self.model, &self.slack, &tools, &runtime)
+            .expect("assistant composition checked these tool registrations");
         let settings = self.slack_settings;
         while let Some((key, message)) = self.claims.next(shutdown, CLAIM_RETRY, |busy| {
             self.store

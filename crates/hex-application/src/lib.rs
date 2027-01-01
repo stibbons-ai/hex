@@ -10,9 +10,9 @@ mod operations;
 pub use assistant::{
     AnswerChat, ChannelError, ChatChannel, ChatEvent, ChatFailure, ChatMessage, ChatProgress,
     ChatRequest, ChatRuntime, ChatState, ClaimedMessage, Continuation, ConversationStore,
-    FAILURE_REPLY, LanguageModel, ModelError, ModelTurn, PendingCall, ProviderCallId, RecordedCall,
-    RecordedTurn, Tool, ToolCall, ToolCalls, ToolDescription, ToolOutcome, ToolUnavailable, Turn,
-    UNRECORDED_OUTCOME, failure_reply,
+    DuplicateTool, FAILURE_REPLY, LanguageModel, ModelError, ModelTurn, PendingCall,
+    ProviderCallId, RecordedCall, RecordedTurn, Tool, ToolCall, ToolCalls, ToolDescription,
+    ToolOutcome, ToolUnavailable, Turn, UNRECORDED_OUTCOME, failure_reply, tool_descriptions,
 };
 pub use extraction::{
     CandidatePart, Document, DocumentExpired, DocumentReadError, DocumentStore, DocumentStoreError,

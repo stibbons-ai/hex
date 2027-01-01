@@ -3,6 +3,7 @@
 //! Admission (who may reach the assistant, from where) is decided by the channel adapter
 //! before a [`ChatRequest`] exists, so nothing here ever sees a message it may not answer.
 
+use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 use std::time::Duration;
@@ -236,6 +237,35 @@ enum Halt {
     Failed(ChatFailure),
 }
 
+#[derive(Debug)]
+pub struct DuplicateTool(pub &'static str);
+
+impl fmt::Display for DuplicateTool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "duplicate tool name: {}", self.0)
+    }
+}
+
+impl Error for DuplicateTool {}
+
+/// Collect descriptions in dispatch order, reading each registration's metadata once.
+pub fn tool_descriptions<'a>(
+    tools: &[&'a (impl Tool + ?Sized)],
+) -> Result<Vec<&'a ToolDescription>, DuplicateTool> {
+    let mut names = HashSet::with_capacity(tools.len());
+    tools
+        .iter()
+        .map(|tool| {
+            let description = tool.description();
+            if names.insert(description.name) {
+                Ok(description)
+            } else {
+                Err(DuplicateTool(description.name))
+            }
+        })
+        .collect()
+}
+
 pub struct AnswerChat<'a> {
     store: &'a dyn ConversationStore,
     model: &'a dyn LanguageModel,
@@ -252,15 +282,15 @@ impl<'a> AnswerChat<'a> {
         channel: &'a dyn ChatChannel,
         tools: &'a [&'a dyn Tool],
         runtime: &'a dyn ChatRuntime,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, DuplicateTool> {
+        Ok(Self {
             store,
             model,
             channel,
             tools,
-            descriptions: tools.iter().map(|tool| tool.description()).collect(),
+            descriptions: tool_descriptions(tools)?,
             runtime,
-        }
+        })
     }
 
     pub fn run(&self, message: &ClaimedMessage) {
