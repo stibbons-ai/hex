@@ -204,9 +204,11 @@ of recorded questions are ignored. The loop can run tools, but none are enabled 
 - Accepted questions, model turns, tool arguments and results, and provider continuation data
   (including thinking blocks and signatures) are retained in `<state>/conversations.sqlite`
   (mode 600). Logs contain outcomes, not chat content, continuation data, credentials or provider
-  error bodies. A v1 file upgrades in one transaction: history stays, and old unanswered
-  questions are not resumed. A foreign schema is refused unchanged. If a store uses WAL mode,
-  stop hex and back up the store with its `-wal` file, or use SQLite's `.backup` command.
+  error bodies. A v1 file upgrades in one transaction and keeps its history. Before the first
+  start with v2, stop hex and back up the v1 file together with its `-wal` file, if present,
+  or use SQLite's `.backup` command. The previous binary refuses a v2 file; to roll back,
+  restore the v1 backup. Ask old unanswered questions again in new messages. A foreign
+  schema is refused unchanged.
 - Up to four Conversations progress independently; messages within one Conversation run in
   acceptance order. There is no 16-message waiting limit. The model gets that Conversation's
   history through the current question only. If that history grows too long, start a new
@@ -215,9 +217,10 @@ of recorded questions are ignored. The loop can run tools, but none are enabled 
   Each model call has a 120-second deadline and the configured `max_tokens` output limit
   (default 1024). A message can have up to eight model turns. Tool calls in each turn run in
   order. Transient errors allow up to four attempts per step, counted before the attempt, with
-  waits of 1, 3 and 9 seconds. Slack Web API calls and opening a Socket Mode connection are
-  bounded to 10 seconds; a silent connection is pinged after 30 seconds and replaced after 60,
-  reconnecting with backoff up to 30 seconds.
+  waits of 1, 3 and 9 seconds. Slack Web API calls have a 10-second deadline. Socket Mode
+  uses one such call to get a connection URL, then has a separate 10-second deadline for
+  connecting and completing the WebSocket handshake. A silent connection is pinged after
+  30 seconds and replaced after 60, reconnecting with backoff up to 30 seconds.
 - Startup resumes accepted work for the configured workspace and channel without waiting for
   redelivery. Other pending Conversations stay untouched. Changing only `allowed_users`
   affects new messages; after restart, already accepted questions from the previous user
