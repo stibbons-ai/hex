@@ -21,10 +21,10 @@ pub mod slack;
 use slack::{API_KEY, APP_TOKEN, BOT_TOKEN, DM, TEAM};
 
 const SERVER: &str = env!("CARGO_BIN_EXE_hex-server");
-/// Marks every message the service must never read, store, log or answer.
+/// Marks private content that must never reach a log; some tests store it on purpose.
 pub const CANARY: &str = "CANARY-5e2a";
 
-/// How the peer answers `assistant.threads.setStatus` and `/v1/messages`.
+/// How the peer answers `assistant.threads.setStatus`.
 #[derive(Clone, Copy, Default)]
 pub enum Typing {
     #[default]
@@ -32,6 +32,7 @@ pub enum Typing {
     Stalled,
 }
 
+/// How the peer answers `/v1/messages`.
 #[derive(Clone, Copy, Default)]
 pub enum Model {
     #[default]
