@@ -80,6 +80,8 @@ pub struct MailboxSettings {
 pub struct ForwardingSettings {
     pub target: ForwardingTarget,
     pub enabled: bool,
+    /// Wait for SMTP confirmation after sending the end-of-DATA marker.
+    pub final_reply_timeout: Duration,
     pub(crate) connection: ConnectionSettings,
     pub(crate) from: MailAddress,
     pub(crate) to: MailAddress,
@@ -490,6 +492,8 @@ fn parse_forwarding(targets: &mut toml::Table) -> Result<Vec<ForwardingSettings>
         forwarding.push(ForwardingSettings {
             target,
             enabled,
+            // RFC 5321 §4.5.3.2.6: do not retransmit while the server may still accept DATA.
+            final_reply_timeout: Duration::from_secs(600),
             connection,
             from,
             to,
@@ -608,6 +612,7 @@ mod tests {
             assert!(!settings.enabled);
             assert_eq!(settings.connection.port, 465);
             assert_eq!(settings.connection.timeout, Duration::from_secs(30));
+            assert_eq!(settings.final_reply_timeout, Duration::from_secs(600));
         }
     }
 

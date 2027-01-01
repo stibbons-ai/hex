@@ -26,12 +26,27 @@ pub struct PendingForwarding {
     pub due: OccurredAt,
 }
 
+#[derive(Debug)]
+pub enum PendingForwardingError {
+    Document(DocumentId, LedgerError),
+    Handoff(i64, LedgerError),
+}
+
+impl fmt::Display for PendingForwardingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Document(id, error) => write!(f, "{id}: {error}"),
+            Self::Handoff(rowid, error) => write!(f, "(handoff rowid {rowid}): {error}"),
+        }
+    }
+}
+
 pub trait ForwardingStore {
     /// A snapshot ordered by due time. A corrupt row must not hide its siblings.
     fn pending_forwarding(
         &self,
         target: ForwardingTarget,
-    ) -> Result<Vec<Result<PendingForwarding, LedgerError>>, LedgerError>;
+    ) -> Result<Vec<Result<PendingForwarding, PendingForwardingError>>, LedgerError>;
 
     /// Commits the count, new Run ID and crash-recovery due time before sending. Only the
     /// pending version from the snapshot may be replaced; a stale claim is `NotPending`.
@@ -44,7 +59,8 @@ pub trait ForwardingStore {
         due: OccurredAt,
     ) -> Result<(), LedgerError>;
 
-    /// Sets the next due time after a failed transfer (as opposed to an interrupted one).
+    /// Sets the next due time once an attempt ends retryably, including a storage read failure
+    /// or a send ended by Stop. If no outcome is recorded, the due time from `begin_forwarding` applies.
     fn defer_forwarding(
         &self,
         target: ForwardingTarget,
@@ -94,6 +110,7 @@ pub enum SendError {
     Uncertain(SendCause),
     Unauthorized { stage: &'static str, code: u16 },
     Rejected { stage: &'static str, code: u16 },
+    TargetRefused { stage: &'static str, code: u16 },
 }
 
 impl fmt::Display for SendError {
@@ -101,9 +118,9 @@ impl fmt::Display for SendError {
         match self {
             Self::Transient(cause) => cause.fmt(f),
             Self::Uncertain(cause) => write!(f, "{cause} (acceptance uncertain)"),
-            Self::Unauthorized { stage, code } | Self::Rejected { stage, code } => {
-                SendCause::Reply { stage, code: *code }.fmt(f)
-            }
+            Self::Unauthorized { stage, code }
+            | Self::Rejected { stage, code }
+            | Self::TargetRefused { stage, code } => SendCause::Reply { stage, code: *code }.fmt(f),
         }
     }
 }
@@ -185,60 +202,61 @@ impl ForwardDocument<'_> {
         let count = pending.attempt.map_or(0, |attempt| attempt.count);
         let failed = |failure, error| ForwardingOutcome::Failed { failure, error };
         let document = pending.document;
-        let (run, outcome) =
-            if let Some(attempt) = pending.attempt.filter(|_| count >= MAX_FORWARDING_ATTEMPTS) {
-                (attempt.run, failed(Failure::Exhausted, None))
-            } else {
-                let run = RunId::generate();
-                let now = self.clock.now();
-                let delay = WAIT_MILLIS.get(usize::from(count)).copied();
-                self.store
-                    .begin_forwarding(
-                        self.target,
-                        pending,
-                        run,
-                        now,
-                        after(now, delay.unwrap_or(0)),
-                    )
-                    .map_err(|error| UnrecordedForwarding {
-                        run,
-                        outcome: None,
-                        error,
-                    })?;
-                let retry = |error| match delay {
-                    Some(delay) => ForwardingOutcome::Retry {
-                        due: after(self.clock.now(), delay),
-                        error,
-                    },
-                    None => failed(Failure::Exhausted, Some(error)),
-                };
-                let outcome = match self.documents.get(document) {
-                    Err(DocumentReadError::Expired(_)) => failed(Failure::Expired, None),
-                    Err(DocumentReadError::Storage(error)) => retry(ForwardingError::Read(error)),
-                    Ok(None) => failed(Failure::Missing, None),
-                    Ok(Some(stored))
-                        if retention_cutoff(now, self.retention)
-                            .is_some_and(|cutoff| stored.stored_at <= cutoff) =>
-                    {
-                        failed(Failure::Expired, None)
-                    }
-                    Ok(Some(stored)) => match self.sender.send(document, &stored.document, now) {
-                        Ok(()) => ForwardingOutcome::Succeeded,
-                        Err(error) => match error {
-                            SendError::Unauthorized { .. } => {
-                                failed(Failure::Unauthorized, Some(ForwardingError::Send(error)))
-                            }
-                            SendError::Rejected { .. } => {
-                                failed(Failure::Rejected, Some(ForwardingError::Send(error)))
-                            }
-                            SendError::Transient(_) | SendError::Uncertain(_) => {
-                                retry(ForwardingError::Send(error))
-                            }
-                        },
-                    },
-                };
-                (run, outcome)
+        let (run, outcome) = if let Some(attempt) =
+            pending.attempt.filter(|_| count >= MAX_FORWARDING_ATTEMPTS)
+        {
+            (attempt.run, failed(Failure::Exhausted, None))
+        } else {
+            let run = RunId::generate();
+            let now = self.clock.now();
+            let delay = WAIT_MILLIS.get(usize::from(count)).copied();
+            self.store
+                .begin_forwarding(
+                    self.target,
+                    pending,
+                    run,
+                    now,
+                    after(now, delay.unwrap_or(0)),
+                )
+                .map_err(|error| UnrecordedForwarding {
+                    run,
+                    outcome: None,
+                    error,
+                })?;
+            let retry = |error| match delay {
+                Some(delay) => ForwardingOutcome::Retry {
+                    due: after(self.clock.now(), delay),
+                    error,
+                },
+                None => failed(Failure::Exhausted, Some(error)),
             };
+            let outcome = match self.documents.get(document) {
+                Err(DocumentReadError::Expired(_)) => failed(Failure::Expired, None),
+                Err(DocumentReadError::Storage(error)) => retry(ForwardingError::Read(error)),
+                Ok(None) => failed(Failure::Missing, None),
+                Ok(Some(stored))
+                    if retention_cutoff(now, self.retention)
+                        .is_some_and(|cutoff| stored.stored_at <= cutoff) =>
+                {
+                    failed(Failure::Expired, None)
+                }
+                Ok(Some(stored)) => match self.sender.send(document, &stored.document, now) {
+                    Ok(()) => ForwardingOutcome::Succeeded,
+                    Err(error) => match error {
+                        SendError::Unauthorized { .. } => {
+                            failed(Failure::Unauthorized, Some(ForwardingError::Send(error)))
+                        }
+                        SendError::Rejected { .. } => {
+                            failed(Failure::Rejected, Some(ForwardingError::Send(error)))
+                        }
+                        SendError::Transient(_)
+                        | SendError::Uncertain(_)
+                        | SendError::TargetRefused { .. } => retry(ForwardingError::Send(error)),
+                    },
+                },
+            };
+            (run, outcome)
+        };
         let write = match &outcome {
             ForwardingOutcome::Succeeded => {
                 self.store
@@ -338,7 +356,7 @@ mod tests {
         fn pending_forwarding(
             &self,
             _: ForwardingTarget,
-        ) -> Result<Vec<Result<PendingForwarding, LedgerError>>, LedgerError> {
+        ) -> Result<Vec<Result<PendingForwarding, PendingForwardingError>>, LedgerError> {
             unreachable!("worker, not use case, lists pending Documents")
         }
         fn begin_forwarding(

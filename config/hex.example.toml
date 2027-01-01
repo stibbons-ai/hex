@@ -37,7 +37,7 @@ socket = "/Users/you/.local/state/hex/hex.sock"
 # password_file = "/Users/you/.config/hex/smtp-sevdesk"  # yours, mode 600, one line
 # from = "hex@example.com"
 # to = "your-submission-address@example.com"
-# timeout_secs = 30                                    # optional, default 30
+# timeout_secs = 30                                    # optional; SMTP confirmation has its own 10-minute wait
 # ca_file = "/Users/you/.config/hex/smtp-ca.pem"         # optional: trust these PEM CAs
 
 # [forwarding.paperless-ngx]

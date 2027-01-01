@@ -8,13 +8,14 @@ use hex_adapters::diagnose;
 use hex_adapters::mail_transport::Stop;
 use hex_application::Clock;
 use hex_application::forwarding::{
-    ForwardDocument, ForwardingOutcome, ForwardingStore, SendDocument,
+    ForwardDocument, ForwardingError, ForwardingOutcome, ForwardingStore, SendDocument, SendError,
 };
-use hex_domain::{ForwardingFailure, ForwardingTarget, OccurredAt};
+use hex_domain::{ForwardingTarget, OccurredAt};
 
 use crate::extraction::Documents;
 
 const MAX_WAIT: Duration = Duration::from_secs(60);
+const TARGET_PAUSE: Duration = Duration::from_secs(600);
 
 pub(crate) fn run(
     documents: &Documents<'_>,
@@ -25,7 +26,7 @@ pub(crate) fn run(
     stop: &Stop,
     retention: Duration,
 ) {
-    while !stop.is_stopped() {
+    'pass: while !stop.is_stopped() {
         let mut next = None;
         let mut store_error = false;
         if let Some(documents) = documents.store.get() {
@@ -53,7 +54,7 @@ pub(crate) fn run(
                             Ok(item) => item,
                             Err(error) => {
                                 diagnose!(
-                                    "hex-server: Forwarding {target}: cannot read pending Document: {error}"
+                                    "hex-server: Forwarding {target}: cannot read pending Document {error}"
                                 );
                                 continue;
                             }
@@ -63,20 +64,28 @@ pub(crate) fn run(
                             continue;
                         }
                         let id = item.document;
-                        let unauthorized = match forward.forward(item) {
+                        let result = forward.forward(item);
+                        let outcome = match &result {
+                            Ok((_, outcome)) => Some(outcome),
+                            Err(error) => error.outcome.as_ref(),
+                        };
+                        let attempt_error = match outcome {
+                            Some(ForwardingOutcome::Retry { error, .. }) => Some(error),
+                            Some(ForwardingOutcome::Failed { error, .. }) => error.as_ref(),
+                            _ => None,
+                        };
+                        match &result {
                             Ok((run, ForwardingOutcome::Succeeded)) => {
                                 diagnose!(
                                     "hex-server: forwarded {id} to {target} (run {run}): SMTP handoff confirmed"
                                 );
-                                false
                             }
                             Ok((run, ForwardingOutcome::Retry { due, error })) => {
                                 diagnose!(
                                     "hex-server: Forwarding {id} to {target} (run {run}) will retry at Unix ms {}: {error}",
                                     due.unix_millis()
                                 );
-                                earlier(&mut next, due);
-                                false
+                                earlier(&mut next, *due);
                             }
                             Ok((run, ForwardingOutcome::Failed { failure, error })) => {
                                 if let Some(error) = error {
@@ -88,7 +97,6 @@ pub(crate) fn run(
                                         "hex-server: Forwarding {id} to {target} (run {run}) failed: {failure}"
                                     );
                                 }
-                                failure == ForwardingFailure::Unauthorized
                             }
                             Err(error) => {
                                 diagnose!(
@@ -96,20 +104,25 @@ pub(crate) fn run(
                                     error.run
                                 );
                                 store_error = true;
-                                matches!(
-                                    error.outcome,
-                                    Some(ForwardingOutcome::Failed {
-                                        failure: ForwardingFailure::Unauthorized,
-                                        ..
-                                    })
-                                )
                             }
-                        };
-                        if unauthorized {
-                            diagnose!(
-                                "hex-server: Forwarding {target} stopped until restart: credentials refused"
-                            );
-                            return;
+                        }
+                        match attempt_error {
+                            Some(ForwardingError::Send(SendError::Unauthorized { .. })) => {
+                                diagnose!(
+                                    "hex-server: Forwarding {target} stopped until restart: credentials refused"
+                                );
+                                return;
+                            }
+                            Some(ForwardingError::Send(SendError::TargetRefused { .. })) => {
+                                diagnose!(
+                                    "hex-server: Forwarding {target} paused for 10 minutes: server refused the target"
+                                );
+                                if !stop.sleep(TARGET_PAUSE) {
+                                    return;
+                                }
+                                continue 'pass;
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -149,9 +162,11 @@ mod tests {
     use std::time::Instant;
 
     use hex_adapters::documents::SqliteDocumentStore;
-    use hex_application::forwarding::{PendingForwarding, SendError};
+    use hex_application::forwarding::{
+        ForwardingAttempt, MAX_FORWARDING_ATTEMPTS, PendingForwarding, PendingForwardingError,
+    };
     use hex_application::{Document, DocumentStore, LedgerError};
-    use hex_domain::{DocumentId, DocumentType, IntakeId, PartPosition, RunId};
+    use hex_domain::{DocumentId, DocumentType, ForwardingFailure, IntakeId, PartPosition, RunId};
     use tempfile::TempDir;
 
     use super::*;
@@ -165,13 +180,16 @@ mod tests {
         Scan,
         Begin(DocumentId, OccurredAt),
         Send,
+        Defer(DocumentId, OccurredAt),
+        Finish(DocumentId, Option<ForwardingFailure>),
     }
 
-    /// Lists `pending`, or fails the scan without any; refuses to record every outcome.
+    /// Lists `pending`, or fails the scan without any.
     struct Fake<'a> {
         calls: Sender<Call>,
         pending: Vec<Result<PendingForwarding, &'static str>>,
-        accept: bool,
+        send_error: Option<fn() -> SendError>,
+        record: bool,
         /// Triggered while sending.
         stop: Option<&'a Stop>,
     }
@@ -180,7 +198,7 @@ mod tests {
         fn pending_forwarding(
             &self,
             _: ForwardingTarget,
-        ) -> Result<Vec<Result<PendingForwarding, LedgerError>>, LedgerError> {
+        ) -> Result<Vec<Result<PendingForwarding, PendingForwardingError>>, LedgerError> {
             self.calls.send(Call::Scan).unwrap();
             if self.pending.is_empty() {
                 return Err(LedgerError::InUse);
@@ -188,7 +206,11 @@ mod tests {
             Ok(self
                 .pending
                 .iter()
-                .map(|row| row.map_err(LedgerError::Corrupt))
+                .map(|row| {
+                    row.map_err(|field| {
+                        PendingForwardingError::Document(document(2), LedgerError::Corrupt(field))
+                    })
+                })
                 .collect())
         }
         fn begin_forwarding(
@@ -205,20 +227,30 @@ mod tests {
         fn defer_forwarding(
             &self,
             _: ForwardingTarget,
-            _: DocumentId,
+            id: DocumentId,
             _: RunId,
-            _: OccurredAt,
+            due: OccurredAt,
         ) -> Result<(), LedgerError> {
-            Err(LedgerError::InUse)
+            if self.record {
+                self.calls.send(Call::Defer(id, due)).unwrap();
+                Ok(())
+            } else {
+                Err(LedgerError::InUse)
+            }
         }
         fn finish_forwarding(
             &self,
             _: ForwardingTarget,
-            _: DocumentId,
+            id: DocumentId,
             _: RunId,
-            _: Option<ForwardingFailure>,
+            failure: Option<ForwardingFailure>,
         ) -> Result<(), LedgerError> {
-            Err(LedgerError::InUse)
+            if self.record {
+                self.calls.send(Call::Finish(id, failure)).unwrap();
+                Ok(())
+            } else {
+                Err(LedgerError::InUse)
+            }
         }
     }
 
@@ -228,13 +260,7 @@ mod tests {
             if let Some(stop) = self.stop {
                 stop.trigger();
             }
-            if self.accept {
-                return Ok(());
-            }
-            Err(SendError::Unauthorized {
-                stage: "SMTP AUTH",
-                code: 535,
-            })
+            self.send_error.map_or(Ok(()), |error| Err(error()))
         }
     }
 
@@ -276,7 +302,8 @@ mod tests {
         let fake = Fake {
             calls,
             pending: vec![],
-            accept: false,
+            send_error: None,
+            record: false,
             stop: None,
         };
         let (wake, woken) = sync_channel(1);
@@ -310,7 +337,8 @@ mod tests {
             let fake = Fake {
                 calls,
                 pending: rows,
-                accept: false,
+                send_error: None,
+                record: false,
                 stop: None,
             };
             let (wake, woken) = sync_channel(1);
@@ -340,7 +368,8 @@ mod tests {
         let fake = Fake {
             calls,
             pending: vec![Err("Forwarding run"), Ok(pending(1, 0))],
-            accept: true,
+            send_error: None,
+            record: false,
             stop: None,
         };
         let (wake, woken) = sync_channel(1);
@@ -372,7 +401,8 @@ mod tests {
         let fake = Fake {
             calls,
             pending: vec![Ok(pending(1, 0)), Ok(pending(2, 0))],
-            accept: true,
+            send_error: None,
+            record: false,
             stop: Some(&stop),
         };
         let (_wake, woken) = sync_channel(1);
@@ -414,7 +444,8 @@ mod tests {
         let fake = Fake {
             calls,
             pending: vec![Ok(pending(1, SystemClock.now().unix_millis() + 3_600_000))],
-            accept: false,
+            send_error: None,
+            record: false,
             stop: None,
         };
         let (wake, woken) = sync_channel(1);
@@ -444,6 +475,66 @@ mod tests {
     }
 
     #[test]
+    fn target_refusal_pauses_before_the_next_due_document_despite_a_wake() {
+        let dir = tempfile::tempdir().unwrap();
+        let documents = stored(&dir);
+        for (exhausted, record) in [(false, true), (true, true), (false, false), (true, false)] {
+            let (calls, seen) = channel();
+            let first = PendingForwarding {
+                attempt: exhausted.then(|| ForwardingAttempt {
+                    run: RunId::generate(),
+                    count: MAX_FORWARDING_ATTEMPTS - 1,
+                }),
+                ..pending(1, 0)
+            };
+            let fake = Fake {
+                calls,
+                pending: vec![Ok(first), Ok(pending(2, 0))],
+                send_error: Some(|| SendError::TargetRefused {
+                    stage: "SMTP RCPT TO",
+                    code: 550,
+                }),
+                record,
+                stop: None,
+            };
+            let (wake, woken) = sync_channel(1);
+            wake.send(()).unwrap();
+            let stop = Stop::new();
+            thread::scope(|scope| {
+                let worker =
+                    scope.spawn(|| run(&documents, &fake, &fake, TARGET, woken, &stop, RETENTION));
+                let pass = [(); 3].map(|()| seen.recv_timeout(Duration::from_secs(2)));
+                let written = record.then(|| seen.recv_timeout(Duration::from_secs(2)));
+                let next = seen.recv_timeout(Duration::from_millis(300));
+                let stopping = Instant::now();
+                stop.trigger();
+                worker.join().unwrap();
+                assert!(stopping.elapsed() < Duration::from_secs(2));
+                let [Ok(Call::Scan), Ok(Call::Begin(id, at)), Ok(Call::Send)] = pass else {
+                    panic!("expected one attempt, got {pass:?}");
+                };
+                assert_eq!(id, first.document);
+                if record && exhausted {
+                    assert_eq!(
+                        written,
+                        Some(Ok(Call::Finish(id, Some(ForwardingFailure::Exhausted))))
+                    );
+                } else if record {
+                    assert!(
+                        matches!(written, Some(Ok(Call::Defer(actual, due)))
+                        if id == actual && due.unix_millis() >= at.unix_millis() + 5_000),
+                        "{written:?}"
+                    );
+                }
+                assert!(
+                    matches!(next, Err(RecvTimeoutError::Timeout)),
+                    "{next:?} despite target refusal (exhausted={exhausted}, recorded={record})"
+                );
+            });
+        }
+    }
+
+    #[test]
     fn refused_credentials_stop_the_target_even_if_unrecorded() {
         let dir = tempfile::tempdir().unwrap();
         let documents = stored(&dir);
@@ -451,7 +542,11 @@ mod tests {
         let fake = Fake {
             calls,
             pending: vec![Ok(pending(1, 0)), Ok(pending(2, 0))],
-            accept: false,
+            send_error: Some(|| SendError::Unauthorized {
+                stage: "SMTP AUTH",
+                code: 535,
+            }),
+            record: false,
             stop: None,
         };
         let (_wake, woken) = sync_channel(1);

@@ -365,8 +365,13 @@ files. A target whose files cannot be loaded stays unavailable until restart.
   5 seconds, 1 minute, 10 minutes, 1 hour, 6 hours, then 24 hours twice. If the SMTP server
   accepted the email but its reply or the success record was lost, a retry can deliver a
   duplicate. The Message-ID stays the same; recipient deduplication is not assumed.
-- A permanent refusal fails only that Document. Refused credentials also stop that target
-  until restart; fix the credentials first. The log names the target, Document and Run ID.
+- hex waits up to 10 minutes for the SMTP confirmation of a finished message, independently of
+  `timeout_secs`. A permanent refusal of the finished message fails only that Document.
+- A permanent refusal before the message is sent (for example, at greeting, sender, recipient
+  or an unsupported login method) pauses that target for 10 minutes and leaves its Documents
+  pending. The tried Document uses one of its eight attempts and fails if it runs out.
+  Refused credentials instead stop that target until restart; the Document that met the
+  refusal stays failed after restart. The log names the target, Document and Run ID.
   Manual retry and Failure reports are not available.
 - Enabling a target later forwards its backlog, but Documents past the retention period are
   not forwarded even if cleanup failed; supply them again as a new email with a new Message-ID.

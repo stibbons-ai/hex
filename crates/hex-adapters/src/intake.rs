@@ -9,6 +9,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use hex_application::forwarding::{
     ForwardingAttempt, ForwardingStore, MAX_FORWARDING_ATTEMPTS, PendingForwarding,
+    PendingForwardingError,
 };
 use hex_application::{IntakeStore, IntakeWork, LedgerError, PendingIntakeRow, Recorded};
 use hex_domain::{
@@ -363,13 +364,13 @@ impl ForwardingStore for SqliteIntakeStore {
     fn pending_forwarding(
         &self,
         target: ForwardingTarget,
-    ) -> Result<Vec<Result<PendingForwarding, LedgerError>>, LedgerError> {
+    ) -> Result<Vec<Result<PendingForwarding, PendingForwardingError>>, LedgerError> {
         let during = "scan pending Forwarding";
         let connection = self.connection();
         let mut statement = connection
             .prepare(
-                "SELECT h.document, f.run, f.attempts, COALESCE(f.due_at, e.occurred_at) AS due
-             FROM document_handoffs h JOIN document_events e USING (document)
+                "SELECT h.document, f.run, f.attempts, COALESCE(f.due_at, e.occurred_at) AS due, h.rowid
+             FROM document_handoffs h LEFT JOIN document_events e USING (document)
              LEFT JOIN forwarding f ON f.document = h.document AND f.target = ?1
              WHERE h.consumer = 'forwarding' AND (f.state IS NULL OR f.state = 'pending')
              ORDER BY due, e.rowid",
@@ -380,19 +381,29 @@ impl ForwardingStore for SqliteIntakeStore {
             .map_err(storage(during))?;
         let mut pending = Vec::new();
         while let Some(row) = rows.next().map_err(storage(during))? {
+            let column = |i| row.get_ref(i).map_err(storage(during));
+            let document = match column(0)
+                .and_then(|value| id(value, DocumentId::from_bytes, "Document ID"))
+            {
+                Ok(document) => document,
+                Err(error) => {
+                    let rowid = row.get(4).map_err(storage(during))?;
+                    pending.push(Err(PendingForwardingError::Handoff(rowid, error)));
+                    continue;
+                }
+            };
             let item = || {
-                let column = |i| row.get_ref(i).map_err(storage(during));
                 let attempt = match (column(1)?, column(2)?) {
                     (ValueRef::Null, ValueRef::Null) => None,
                     (run, count) => Some(forwarding_attempt(run, count)?),
                 };
                 Ok(PendingForwarding {
-                    document: id(column(0)?, DocumentId::from_bytes, "Document ID")?,
+                    document,
                     attempt,
                     due: forwarding_due(column(3)?)?,
                 })
             };
-            pending.push(item());
+            pending.push(item().map_err(|error| PendingForwardingError::Document(document, error)));
         }
         Ok(pending)
     }

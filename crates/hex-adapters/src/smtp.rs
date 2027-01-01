@@ -20,8 +20,31 @@ use crate::mail_transport::{
 const MAX_LINE: usize = 510; // RFC 5321 §4.5.3.1.5, excluding CRLF
 const MAX_REPLY: usize = 16 * 1024;
 const BOUNDARY: &str = "hex-document";
-const AUTH: &str = "SMTP AUTH";
-const END_DATA: &str = "SMTP end of DATA";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Greeting,
+    Ehlo,
+    Auth,
+    Mail,
+    Rcpt,
+    Data,
+    End,
+}
+
+impl Stage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Greeting => "SMTP greeting",
+            Self::Ehlo => "SMTP EHLO",
+            Self::Auth => "SMTP AUTH",
+            Self::Mail => "SMTP MAIL FROM",
+            Self::Rcpt => "SMTP RCPT TO",
+            Self::Data => "SMTP DATA",
+            Self::End => "SMTP end of DATA",
+        }
+    }
+}
 
 pub struct Smtp<'a> {
     settings: &'a ForwardingSettings,
@@ -70,8 +93,8 @@ impl SendDocument for Smtp<'_> {
             tx,
             timeout: settings.timeout,
         };
-        session.expect("SMTP greeting", |code| code == 220, false)?;
-        session.command("SMTP EHLO", b"EHLO [127.0.0.1]\r\n", |code| code == 250)?;
+        session.expect(Stage::Greeting, |code| code == 220)?;
+        session.command(Stage::Ehlo, b"EHLO [127.0.0.1]\r\n", |code| code == 250)?;
 
         let mut plain = Vec::with_capacity(settings.user.len() + self.password.0.len() + 2);
         plain.push(0);
@@ -82,25 +105,27 @@ impl SendDocument for Smtp<'_> {
         STANDARD.encode_string(plain, &mut auth);
         auth.push_str("\r\n");
         if auth.len() <= MAX_LINE + 2 {
-            session.command(AUTH, auth.as_bytes(), |code| code == 235)?;
+            session.command(Stage::Auth, auth.as_bytes(), |code| code == 235)?;
         } else {
             // RFC 4954 §4: omit an initial response that would exceed the command limit.
-            session.command(AUTH, b"AUTH PLAIN\r\n", |code| code == 334)?;
-            session.command(AUTH, &auth.as_bytes()["AUTH PLAIN ".len()..], |code| {
-                code == 235
-            })?;
+            session.command(Stage::Auth, b"AUTH PLAIN\r\n", |code| code == 334)?;
+            session.command(
+                Stage::Auth,
+                &auth.as_bytes()["AUTH PLAIN ".len()..],
+                |code| code == 235,
+            )?;
         }
         session.command(
-            "SMTP MAIL FROM",
+            Stage::Mail,
             format!("MAIL FROM:<{}>\r\n", self.settings.from.as_str()).as_bytes(),
             positive,
         )?;
         session.command(
-            "SMTP RCPT TO",
+            Stage::Rcpt,
             format!("RCPT TO:<{}>\r\n", self.settings.to.as_str()).as_bytes(),
             positive,
         )?;
-        session.command("SMTP DATA", b"DATA\r\n", |code| code == 354)?;
+        session.command(Stage::Data, b"DATA\r\n", |code| code == 354)?;
 
         // All generated DATA lines start with something other than '.', including encoded names.
         let mime = document.kind.as_mime();
@@ -117,7 +142,7 @@ impl SendDocument for Smtp<'_> {
             self.settings.target
         );
         let default_name;
-        let name = match document.name.as_deref() {
+        let name = match document.name.as_deref().filter(|name| !name.is_empty()) {
             Some(name) => name,
             None => {
                 default_name = format!("{id}.{}", mime.split_once('/').expect("media type").1);
@@ -144,7 +169,7 @@ impl SendDocument for Smtp<'_> {
             session.body(&encoded[..used])?;
         }
         session.body(format!("--{BOUNDARY}--\r\n").as_bytes())?;
-        session.complete()?;
+        session.complete(self.settings.final_reply_timeout)?;
         session.tx.budget = Budget::new(Instant::now(), Duration::from_secs(1), 0);
         let _ = session
             .tx
@@ -199,15 +224,15 @@ impl Session<'_> {
 
     fn command(
         &mut self,
-        stage: &'static str,
+        stage: Stage,
         bytes: &[u8],
         accepted: impl FnOnce(u16) -> bool,
     ) -> Result<(), SendError> {
         self.start_budget(0);
         self.tx
-            .send_bounded(stage, bytes, &mut false)
+            .send_bounded(stage.label(), bytes, &mut false)
             .map_err(transient)?;
-        self.expect(stage, accepted, false)
+        self.expect(stage, accepted)
     }
 
     fn body(&mut self, bytes: &[u8]) -> Result<(), SendError> {
@@ -218,41 +243,46 @@ impl Session<'_> {
         Ok(())
     }
 
-    fn complete(&mut self) -> Result<(), SendError> {
+    fn complete(&mut self, final_reply_timeout: Duration) -> Result<(), SendError> {
+        let stage = Stage::End.label();
         // Known limit: a reply of which no byte had been received at this probe looks like the
         // final one.
-        if !self.tx.buf.is_empty() || self.tx.fill(END_DATA, true).map_err(transient)? {
-            return Err(transient(connection(END_DATA, ConnectionCause::Protocol)));
+        if !self.tx.buf.is_empty() || self.tx.fill(stage, true).map_err(transient)? {
+            return Err(transient(connection(stage, ConnectionCause::Protocol)));
         }
         let mut started = false;
         self.tx
-            .send_bounded(END_DATA, b".\r\n", &mut started)
+            .send_bounded(stage, b".\r\n", &mut started)
             .map_err(|error| wire_error(error, started))?;
-        self.start_budget(0);
-        self.expect(END_DATA, positive, true)
+        self.tx.budget = Budget::new(Instant::now(), final_reply_timeout, 0);
+        self.expect(Stage::End, positive)
     }
 
     fn expect(
         &mut self,
-        stage: &'static str,
+        stage: Stage,
         accepted: impl FnOnce(u16) -> bool,
-        final_reply: bool,
     ) -> Result<(), SendError> {
+        let final_reply = stage == Stage::End;
+        let label = stage.label();
         let code = self
-            .reply(stage)
+            .reply(label)
             .map_err(|error| wire_error(error, final_reply))?;
         if accepted(code) {
             // We never pipeline. Buffered replies cannot belong to a command not yet sent.
             if !final_reply && !self.tx.buf.is_empty() {
-                return Err(transient(connection(stage, ConnectionCause::Protocol)));
+                return Err(transient(connection(label, ConnectionCause::Protocol)));
             }
             return Ok(());
         }
-        let reply = SendCause::Reply { stage, code };
+        let reply = SendCause::Reply { stage: label, code };
         Err(match code / 100 {
             4 => SendError::Transient(reply),
-            5 if stage == AUTH => SendError::Unauthorized { stage, code },
-            5 => SendError::Rejected { stage, code },
+            5 if stage == Stage::Auth && matches!(code, 530 | 534 | 535 | 538) => {
+                SendError::Unauthorized { stage: label, code }
+            }
+            5 if final_reply => SendError::Rejected { stage: label, code },
+            5 => SendError::TargetRefused { stage: label, code },
             _ if final_reply => SendError::Uncertain(reply),
             _ => SendError::Transient(reply),
         })
@@ -369,9 +399,7 @@ mod tests {
             tx,
             timeout: TIMEOUT,
         };
-        session
-            .expect("SMTP greeting", |code| code == 220, false)
-            .unwrap();
+        session.expect(Stage::Greeting, |code| code == 220).unwrap();
         session.start_budget(0);
         session
     }
@@ -399,14 +427,15 @@ mod tests {
             session.tx.stream.sock.shutdown(Shutdown::Write).unwrap();
         };
         let full: Fault = |session, _| session.tx.stream.conn.set_buffer_limit(Some(0));
-        let timed_out = connection(END_DATA, ConnectionCause::TimedOut);
+        let end = Stage::End.label();
+        let timed_out = connection(end, ConnectionCause::TimedOut);
         let pipe = ConnectionCause::Io(io::ErrorKind::BrokenPipe);
         let zero = ConnectionCause::Io(io::ErrorKind::WriteZero);
         for (fault, tried, cause) in [
             (expired, false, timed_out),
             (stopped, false, MailError::Stopped),
-            (full, false, connection(END_DATA, zero)),
-            (broken, true, connection(END_DATA, pipe)),
+            (full, false, connection(end, zero)),
+            (broken, true, connection(end, pipe)),
         ] {
             let cause = format!("{cause:?}");
 
@@ -415,13 +444,13 @@ mod tests {
             let mut started = false;
             let error = session
                 .tx
-                .send_bounded(END_DATA, b".\r\n", &mut started)
+                .send_bounded(end, b".\r\n", &mut started)
                 .unwrap_err();
             assert_eq!((started, format!("{error:?}")), (tried, cause.clone()));
 
             let stop = Stop::new();
             let (mut session, _over) = faulty(&stop, fault);
-            let error = session.complete().unwrap_err();
+            let error = session.complete(TIMEOUT).unwrap_err();
             let actual = match (tried, error) {
                 (true, SendError::Uncertain(SendCause::Connection(error)))
                 | (false, SendError::Transient(SendCause::Connection(error))) => error,
@@ -441,7 +470,7 @@ mod tests {
             closed.send(()).unwrap();
         });
         done.recv_timeout(TIMEOUT).unwrap();
-        let error = session.complete().unwrap_err();
+        let error = session.complete(TIMEOUT).unwrap_err();
         assert!(matches!(error, SendError::Transient(_)));
         assert_eq!(
             error.to_string(),
@@ -528,7 +557,7 @@ mod tests {
         cut: usize,
     ) {
         complete.send(()).unwrap();
-        let result = session.complete();
+        let result = session.complete(TIMEOUT);
         drop(session);
         assert_eq!(
             observed.recv_timeout(10 * TIMEOUT).unwrap(),
@@ -571,9 +600,7 @@ mod tests {
                 cut,
                 false,
             );
-            session
-                .expect("SMTP DATA", |code| code == 354, false)
-                .unwrap();
+            session.expect(Stage::Data, |code| code == 354).unwrap();
             assert_early_reply_is_refused(session, complete, observed, cut);
         }
     }
@@ -594,7 +621,7 @@ mod tests {
             session.start_budget(0);
             complete.send(()).unwrap();
             let start = Instant::now();
-            let result = session.complete();
+            let result = session.complete(TIMEOUT);
             let elapsed = start.elapsed();
             drop(session);
             assert_eq!(
@@ -630,7 +657,7 @@ mod tests {
             let (mut session, complete, observed) =
                 split_record(&stop, Policy::Interruptible, b"", None, cut, false);
             complete.send(()).unwrap();
-            session.complete().unwrap();
+            session.complete(TIMEOUT).unwrap();
             assert_eq!(
                 observed.recv_timeout(10 * TIMEOUT).unwrap(),
                 (false, true),
