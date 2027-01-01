@@ -175,8 +175,8 @@ of recorded questions are ignored. The loop can run tools, but none are enabled 
 - Fail closed: missing or malformed settings or credentials stop the service at startup.
   Startup checks credential format, not whether the provider accepts the credentials.
   `allowed_users` must list exactly one user, and `main_channel` must be a direct message.
-- Only a plain message from that user, in the `main_channel` DM in the configured workspace,
-  can reach the model. Hex checks for a duplicate before acknowledging and commits a new
+- Hex accepts new questions only from that user, as plain messages in the `main_channel` DM in
+  the configured workspace. Hex checks for a duplicate before acknowledging and commits a new
   question before acknowledging it. If the duplicate check cannot be completed, hex logs it
   without acknowledging or apologising. By default, Slack redelivers up to three times within
   a few minutes. Slack's [Delayed Events setting](https://docs.slack.dev/apis/events-api/#delayed-events-retry)
@@ -190,7 +190,8 @@ of recorded questions are ignored. The loop can run tools, but none are enabled 
   directly, which can delay later acknowledgements by up to 10 seconds per apology. If both
   commit and verification fail, Slack may receive the apology and later an answer if the
   question did commit.
-  Other users, channels, bots, edits and workspaces are neither stored nor sent to the model.
+  New events from other users, channels, bots and workspaces, and edits, are neither stored
+  nor sent to the model.
   Denials log the reason, not the content. The model gets `&`,
   `<` and `>` as typed (Slack's `&amp;`, `&lt;` and `&gt;` decoded); mentions and links stay in
   Slack's `<…>` form. Text over 40,000 bytes after decoding is also dropped without a reply,
