@@ -322,10 +322,9 @@ extension; without `MOVE` nothing is moved and the service keeps reporting why.
   there is eligible for retry, after the same delay or a restart. An already recorded delivery
   is only moved, not fetched or accepted again. Accepted mail put back in INBOX under new
   delivery coordinates is fetched to identify it, then moved without another Intake.
-- Each mail state store initializes only a zero-byte file and requires its expected schema
-  version, apart from the Document store upgrade below. Refusal writes no database or WAL
-  bytes, except that SQLite may roll back an interrupted rollback-journal transaction while
-  opening the file.
+- Each mail store initializes only a zero-byte file and requires its expected schema version,
+  apart from the Document store upgrade below. Refusal writes no database or WAL bytes, except
+  that SQLite may roll back an interrupted rollback-journal transaction while opening the file.
   Hex requires `intake.sqlite` version 3 and refuses to start with version 1 or 2.
   To start over from version 1 or 2, stop hex and remove `intake.sqlite` and
   `documents.sqlite` together.
