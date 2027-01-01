@@ -466,7 +466,7 @@ fn two_waiting_documents() -> (Peer, Home, PathBuf) {
 }
 
 #[test]
-fn refused_recipient_pauses_the_target_until_restart_without_failing_the_backlog() {
+fn a_restart_during_the_target_pause_delivers_the_backlog() {
     let (imap, home, log_path) = two_waiting_documents();
     let target_id = ForwardingTarget::SevDesk;
     let refused = SmtpPeer::start(|_, stage| match stage {
@@ -1290,6 +1290,7 @@ fn smtp_classifies_scripted_faults_at_every_reply_stage() {
 
     use SendError::{Rejected, TargetRefused, Transient, Unauthorized, Uncertain};
     let long_line: &str = format!("250 {}\r\n", "x".repeat(507)).leak();
+    let unterminated: &str = format!("250 {}", "x".repeat(507)).leak();
     let long_reply: &str =
         (format!("250-{}\r\n", "x".repeat(500)).repeat(33) + "250 end\r\n").leak();
     let protocol = "unexpected server response";
@@ -1349,6 +1350,7 @@ fn smtp_classifies_scripted_faults_at_every_reply_stage() {
                         failed(protocol),
                     ),
                     (Action::Reply(long_line), lost, failed(protocol)),
+                    (Action::Reply(unterminated), lost, failed(protocol)),
                     (Action::Reply(long_reply), lost, failed(protocol)),
                     (Action::Reply("2x0 digits\r\n"), lost, failed(protocol)),
                     (Action::Reply("260 digit class\r\n"), lost, failed(protocol)),
@@ -1365,18 +1367,16 @@ fn smtp_classifies_scripted_faults_at_every_reply_stage() {
                     ),
                 ]
                 .into_iter()
-                .chain(
-                    AUTH_REFUSALS
-                        .into_iter()
-                        .filter(|_| stage == Stage::Auth)
-                        .map(|(line, code, credentials)| {
-                            (
-                                Action::Reply(line),
-                                if credentials { unauthorized } else { refused },
-                                reply(code),
-                            )
-                        }),
-                ) {
+                .chain(AUTH_REFUSALS.into_iter().map(|(line, code, credentials)| {
+                    let disposition = if last {
+                        rejected
+                    } else if stage == Stage::Auth && credentials {
+                        unauthorized
+                    } else {
+                        refused
+                    };
+                    (Action::Reply(line), disposition, reply(code))
+                })) {
                     let peer = SmtpPeer::start(
                         move |_, at| if at == stage { action } else { Action::Normal },
                     );
