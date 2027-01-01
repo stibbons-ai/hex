@@ -446,6 +446,70 @@ fn rejection_fails_one_document_but_refused_credentials_pause_one_target() {
     assert_eq!((sev.count(), paper.count()), (2, 2));
 }
 
+const DISABLED_HOST: &str = "disabled.invalid";
+const ENABLED_HOST: &str = "localhost";
+
+struct ResolverTrace {
+    library: PathBuf,
+    log: PathBuf,
+}
+
+impl ResolverTrace {
+    fn new(home: &Home) -> Self {
+        let library = home.path("resolver-trace.so");
+        let log = home.path("resolver-trace.log");
+        let link = if cfg!(target_os = "macos") {
+            "-dynamiclib"
+        } else {
+            "-shared"
+        };
+        let mut cc = Command::new("cc");
+        cc.args([link, "-fPIC", "-Wall", "-Wextra", "-Werror"])
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/resolver_trace.c"))
+            .arg("-o")
+            .arg(&library);
+        if cfg!(target_os = "linux") {
+            cc.arg("-ldl");
+        }
+        let output = cc.output().unwrap();
+        assert!(
+            output.status.success(),
+            "compiling resolver observer: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Self { library, log }
+    }
+
+    fn spawn(&self, home: &Home, server_log: &Path) -> Running {
+        let preload = if cfg!(target_os = "macos") {
+            "DYLD_INSERT_LIBRARIES"
+        } else {
+            "LD_PRELOAD"
+        };
+        fs::write(&self.log, []).unwrap();
+        Running(Some(
+            home.command()
+                .env(preload, &self.library)
+                .env("HEX_TEST_RESOLVER_TRACE", &self.log)
+                .stderr(fs::File::create(server_log).unwrap())
+                .spawn()
+                .unwrap(),
+        ))
+    }
+
+    fn assert_enabled_only(&self) {
+        let trace = fs::read_to_string(&self.log).unwrap();
+        assert!(
+            !trace.lines().any(|name| name == DISABLED_HOST),
+            "resolved disabled host: {trace:?}"
+        );
+        assert!(
+            trace.lines().any(|name| name == ENABLED_HOST),
+            "resolver observer missed enabled host: {trace:?}"
+        );
+    }
+}
+
 #[test]
 fn forwarding_absent_or_disabled_never_connects_and_enabling_drains_the_backlog() {
     let imap = Peer::start(
@@ -456,18 +520,19 @@ fn forwarding_absent_or_disabled_never_connects_and_enabling_drains_the_backlog(
     let paper = SmtpPeer::start_as("server.pem", PAPER_LOGIN, |_, _| Action::Normal);
     let home = Home::new(&imap, "");
     let log_path = home.path("forwarding.log");
-    for (i, settings) in [String::new(), both(&home, &sev, &paper, false)]
-        .into_iter()
-        .enumerate()
-    {
+    let resolver = ResolverTrace::new(&home);
+    let off = both(&home, &sev, &paper, false).replace("127.0.0.1", DISABLED_HOST);
+    for (i, settings) in [String::new(), off].into_iter().enumerate() {
         setup(&home, &imap, &settings);
-        let running = home.spawn_logged(&log_path);
+        let running = resolver.spawn(&home, &log_path);
         if i == 1 {
             imap.deliver(pdf("still-disabled"), vec![]);
         }
         wait_for_log(&log_path, |log| log.contains("extracted 1 Document(s)"));
         assert!(home.status().starts_with("status running"));
         running.stop();
+        let trace = fs::read_to_string(&resolver.log).unwrap();
+        assert!(trace.is_empty(), "unexpected resolver calls: {trace:?}");
         let log = fs::read_to_string(&log_path).unwrap();
         assert!(
             !log.contains("password_file"),
@@ -490,9 +555,10 @@ fn forwarding_absent_or_disabled_never_connects_and_enabling_drains_the_backlog(
     setup(
         &home,
         &imap,
-        &(target(&home, "sevdesk", sev.port, SEV, true, 10) + &unavailable),
+        &(target(&home, "sevdesk", sev.port, SEV, true, 10).replace("127.0.0.1", ENABLED_HOST)
+            + &unavailable),
     );
-    let running = home.spawn_logged(&log_path);
+    let running = resolver.spawn(&home, &log_path);
     let mut sent = [0; 2].map(|_| {
         let message = sev.next();
         assert_envelope(&message, SEV, "sevdesk");
@@ -508,6 +574,7 @@ fn forwarding_absent_or_disabled_never_connects_and_enabling_drains_the_backlog(
             })
     });
     running.stop();
+    resolver.assert_enabled_only();
     let (store, _) = home.store(&imap);
     let mut waiting = store
         .pending_forwarding(ForwardingTarget::Paperless)
@@ -535,17 +602,21 @@ fn a_disabled_target_with_valid_credentials_stays_off_beside_an_enabled_one() {
     let paper = SmtpPeer::start_as("server.pem", PAPER_LOGIN, |_, _| Action::Normal);
     let home = Home::new(&imap, "");
     let off = target(&home, "paperless-ngx", paper.port, PAPER, true, 10)
-        .replace("enabled = true", "enabled = false");
+        .replace("enabled = true", "enabled = false")
+        .replace("127.0.0.1", DISABLED_HOST);
     setup(
         &home,
         &imap,
-        &(target(&home, "sevdesk", sev.port, SEV, true, 10) + &off),
+        &(target(&home, "sevdesk", sev.port, SEV, true, 10).replace("127.0.0.1", ENABLED_HOST)
+            + &off),
     );
     let log_path = home.path("forwarding.log");
-    let running = home.spawn_logged(&log_path);
+    let resolver = ResolverTrace::new(&home);
+    let running = resolver.spawn(&home, &log_path);
     let sent = sev.next();
     wait_for_log(&log_path, |log| log.contains("SMTP handoff confirmed"));
     running.stop();
+    resolver.assert_enabled_only();
     let log = fs::read_to_string(&log_path).unwrap();
     assert!(log.contains("Forwarding paperless-ngx off"), "{log}");
     assert_eq!((sev.count(), paper.count()), (1, 0));
@@ -732,6 +803,7 @@ fn smtp_small_message_literal_and_filenames_round_trip_without_injection() {
         --hex-document\r\nContent-Type: application/pdf\r\nContent-Transfer-Encoding: base64\r\n\
         Content-Disposition: attachment;\r\n filename=\"tiny.pdf\"\r\n\r\nYQD/\r\n--hex-document--\r\n");
     let long = format!("{}-café-\r\n\".pdf", "😀".repeat(350));
+    let long_ascii = format!("{}.pdf", "a".repeat(1024));
     for name in [
         Some("bill\r\nBcc: extra@example.test.pdf"),
         Some("x\r\nBcc: extra@example.test\\\".pdf"),
@@ -740,11 +812,16 @@ fn smtp_small_message_literal_and_filenames_round_trip_without_injection() {
         Some("café.pdf"),
         Some("=?utf-8?B?Zm9v?=.pdf"),
         Some(long.as_str()),
+        Some(long_ascii.as_str()),
         None,
     ] {
         direct(peer.port, 1, "ca.pem", name, PDF, &Stop::new()).unwrap();
         let message = peer.next();
         assert_envelope(&message, SEV, "sevdesk");
+        for line in message.message.split(|&byte| byte == b'\n') {
+            let len = line.strip_suffix(b"\r").unwrap_or(line).len();
+            assert!(len <= 998, "SMTP message line has {len} bytes, max 998");
+        }
         assert!(!message.message.windows(5).any(|line| line == b"\nBcc:"));
         let expected = name
             .map(str::to_owned)
