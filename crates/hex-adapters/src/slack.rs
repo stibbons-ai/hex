@@ -851,6 +851,39 @@ mod tests {
     }
 
     #[test]
+    fn apology_worker_starts_its_budget_at_the_first_apology_when_already_stopped() {
+        use std::cell::{Cell, RefCell};
+
+        assert_apology_diagnostic(
+            "slack::tests::apology_worker_starts_its_budget_at_the_first_apology_when_already_stopped",
+            "hex-server: slack: dropped 2 acceptance apologies on shutdown",
+            || {
+                let (send, receive) = sync_channel(4);
+                for root in ["1.1", "2.1", "3.1", "4.1"] {
+                    send.send(apology_target(root)).unwrap();
+                }
+                drop(send);
+                let start = Instant::now();
+                let elapsed = Cell::new(Duration::ZERO);
+                let starts = RefCell::new(Vec::new());
+                post_apologies(
+                    receive,
+                    || true,
+                    || start + elapsed.get(),
+                    |_| {
+                        starts.borrow_mut().push(elapsed.get());
+                        elapsed.set(elapsed.get() + Duration::from_secs(6));
+                    },
+                );
+                assert_eq!(
+                    starts.into_inner(),
+                    [Duration::ZERO, Duration::from_secs(6)]
+                );
+            },
+        );
+    }
+
+    #[test]
     fn acknowledgement_follows_acceptance_and_precedes_the_failure_apology() {
         use std::cell::RefCell;
 
