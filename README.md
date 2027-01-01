@@ -236,6 +236,8 @@ of recorded questions are ignored. The loop can run tools, but none are enabled 
   message logs only “step panicked”. Storage retries repeat the write, not the model or tool.
   If hex cannot record the failure or reserve a posting attempt, it posts no apology until
   storage recovers and it can count the attempt.
+  If hex stops before recording the failure, it resumes from the last saved step on restart
+  and may not need to apologise.
   A panicking step waits 30 seconds, then the usual 1, 3 or 9 seconds for an attempt already
   counted, under the same attempt limit. An already attempted post is not repeated in the
   same process just because closing the message fails.
