@@ -605,7 +605,7 @@ mod tests {
     fn one_worker_retries_a_failed_listing_without_notification() {
         let retry = Duration::from_millis(50);
         let claims = ChatClaims::default();
-        let shutdown = ShutdownSignal::install().unwrap();
+        let shutdown = ShutdownSignal::unregistered().unwrap();
         let (send, received) = mpsc::channel();
         let message = message("1.1");
         let expected = message.id;
@@ -645,7 +645,7 @@ mod tests {
         let retry = Duration::from_secs(4);
         let bound = Duration::from_secs(2);
         let claims = ChatClaims::default();
-        let shutdown = ShutdownSignal::install().unwrap();
+        let shutdown = ShutdownSignal::unregistered().unwrap();
         let (listed, listing) = mpsc::channel();
         let (send, received) = mpsc::channel();
 
@@ -697,7 +697,7 @@ mod tests {
     #[test]
     fn uncertain_errors_and_new_acceptances_wake_idle_claims() {
         let claims = ChatClaims::default();
-        let shutdown = ShutdownSignal::install().unwrap();
+        let shutdown = ShutdownSignal::unregistered().unwrap();
         let (listed, listing) = mpsc::channel();
 
         thread::scope(|scope| {
@@ -729,7 +729,7 @@ mod tests {
         // Each peer has at most 2 s to claim its message before the failing worker can retry.
         let retry = Duration::from_secs(4);
         let claims = ChatClaims::default();
-        let shutdown = ShutdownSignal::install().unwrap();
+        let shutdown = ShutdownSignal::unregistered().unwrap();
         let (ready, idle) = mpsc::channel();
         let (error, failed) = mpsc::channel();
         let (send, received) = mpsc::channel();
@@ -799,7 +799,7 @@ mod tests {
     fn failed_worker_start_signals_shutdown_before_joining() {
         let (done, result) = mpsc::channel();
         thread::spawn(move || {
-            let shutdown = ShutdownSignal::install().unwrap();
+            let shutdown = ShutdownSignal::unregistered().unwrap();
             let stop = Stop::new();
             let claims = ChatClaims::default();
             let (listed, listing) = mpsc::channel();

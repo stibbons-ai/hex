@@ -24,7 +24,8 @@ pub struct ShutdownSignal {
 }
 
 impl ShutdownSignal {
-    pub fn install() -> io::Result<Self> {
+    /// Creates a shutdown pipe for direct `raise()` calls without installing OS handlers.
+    pub fn unregistered() -> io::Result<Self> {
         let mut fds = [0; 2];
         // SAFETY: `fds` has room for the two descriptors `pipe` writes.
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
@@ -42,7 +43,12 @@ impl ShutdownSignal {
                 return Err(io::Error::last_os_error());
             }
         }
-        WAKE.store(write.as_raw_fd(), Ordering::Relaxed);
+        Ok(Self { read, write })
+    }
+
+    pub fn install() -> io::Result<Self> {
+        let shutdown = Self::unregistered()?;
+        WAKE.store(shutdown.write.as_raw_fd(), Ordering::Relaxed);
         for signal in [libc::SIGINT, libc::SIGTERM] {
             // SAFETY: a zeroed sigaction with an empty mask and a valid handler is well formed.
             let ok = unsafe {
@@ -55,7 +61,7 @@ impl ShutdownSignal {
                 return Err(io::Error::last_os_error());
             }
         }
-        Ok(Self { read, write })
+        Ok(shutdown)
     }
 
     pub(crate) fn fd(&self) -> RawFd {
@@ -95,6 +101,35 @@ impl ShutdownSignal {
 
 impl Drop for ShutdownSignal {
     fn drop(&mut self) {
-        WAKE.store(-1, Ordering::Relaxed);
+        let _ = WAKE.compare_exchange(
+            self.write.as_raw_fd(),
+            -1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_signal_only_wakes_the_installed_pipe() {
+        // This is the only test in this binary that installs the process-wide handlers.
+        let installed = ShutdownSignal::install().unwrap();
+        let dropped = ShutdownSignal::unregistered().unwrap();
+        let unregistered = ShutdownSignal::unregistered().unwrap();
+        drop(dropped);
+
+        // SAFETY: The handler for SIGTERM was installed above and remains registered.
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        assert!(
+            installed.wait(Duration::ZERO),
+            "installed pipe did not wake"
+        );
+        assert!(!unregistered.wait(Duration::ZERO));
+        unregistered.raise();
+        assert!(unregistered.wait(Duration::ZERO));
     }
 }

@@ -1191,7 +1191,7 @@ mod tests {
 
     #[test]
     fn a_stalled_or_trickling_handshake_ends_at_one_deadline() {
-        let shutdown = ShutdownSignal::install().unwrap();
+        let shutdown = ShutdownSignal::unregistered().unwrap();
         // Accepted by the kernel, never answered.
         let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
         for (scheme, port) in [
@@ -1215,7 +1215,7 @@ mod tests {
         let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = stalled.local_addr().unwrap().port();
         for (scheme, port) in [("ws", port), ("wss", trickler(TLS_RECORD))] {
-            let shutdown = ShutdownSignal::install().unwrap();
+            let shutdown = ShutdownSignal::unregistered().unwrap();
             let (opened, took) = thread::scope(|scope| {
                 scope.spawn(|| {
                     thread::sleep(Duration::from_millis(300));
@@ -1234,7 +1234,7 @@ mod tests {
 
     #[test]
     fn an_opened_connection_reads_past_its_opening_deadline() {
-        let shutdown = ShutdownSignal::install().unwrap();
+        let shutdown = ShutdownSignal::unregistered().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (go, wait) = std::sync::mpsc::channel::<()>();
@@ -1318,7 +1318,7 @@ mod tests {
     ) -> T {
         let settings = SlackSettings { api, ..settings() };
         let app = Secret::parse("xapp-x", "xapp-").unwrap();
-        let shutdown = ShutdownSignal::install().unwrap();
+        let shutdown = ShutdownSignal::unregistered().unwrap();
         let channel = SlackWeb::new(
             &settings.api,
             Secret::parse("xoxb-x", "xoxb-").unwrap(),
