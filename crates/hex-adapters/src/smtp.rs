@@ -406,11 +406,14 @@ mod tests {
         let broken: Fault = |session, _| {
             session.tx.stream.sock.shutdown(Shutdown::Write).unwrap();
         };
+        let full: Fault = |session, _| session.tx.stream.conn.set_buffer_limit(Some(0));
         let timed_out = connection(END_DATA, ConnectionCause::TimedOut);
         let pipe = ConnectionCause::Io(io::ErrorKind::BrokenPipe);
+        let zero = ConnectionCause::Io(io::ErrorKind::WriteZero);
         for (fault, tried, cause) in [
             (expired, false, timed_out),
             (stopped, false, MailError::Stopped),
+            (full, false, connection(END_DATA, zero)),
             (broken, true, connection(END_DATA, pipe)),
         ] {
             let cause = format!("{cause:?}");

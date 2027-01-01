@@ -120,19 +120,19 @@ pub(crate) fn run(
                 return;
             }
         } else {
-            let wait = next.map_or(MAX_WAIT, |due| {
-                Duration::from_millis(
-                    due.unix_millis()
-                        .saturating_sub(SystemClock.now().unix_millis()),
-                )
-                .min(MAX_WAIT)
-            });
+            let wait = wait_until_due(next, SystemClock.now());
             if !stop.is_stopped() && wake.recv_timeout(wait) == Err(RecvTimeoutError::Disconnected)
             {
                 return;
             }
         }
     }
+}
+
+fn wait_until_due(next: Option<OccurredAt>, now: OccurredAt) -> Duration {
+    next.map_or(MAX_WAIT, |due| {
+        Duration::from_millis(due.unix_millis().saturating_sub(now.unix_millis())).min(MAX_WAIT)
+    })
 }
 
 fn earlier(next: &mut Option<OccurredAt>, due: OccurredAt) {
@@ -385,6 +385,62 @@ mod tests {
             ),
             "{calls:?}"
         );
+    }
+
+    #[test]
+    fn the_wait_until_due_is_capped_at_sixty_seconds() {
+        let now = OccurredAt::from_unix_millis(100_000);
+        for (due, millis) in [
+            (None, 60_000),
+            (Some(99_999), 0),
+            (Some(100_000), 0),
+            (Some(159_999), 59_999),
+            (Some(160_000), 60_000),
+            (Some(3_700_000), 60_000),
+        ] {
+            assert_eq!(
+                wait_until_due(due.map(OccurredAt::from_unix_millis), now),
+                Duration::from_millis(millis),
+                "due at {due:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_closed_wake_channel_ends_the_worker_with_a_future_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let documents = stored(&dir);
+        let (calls, seen) = channel();
+        let fake = Fake {
+            calls,
+            pending: vec![Ok(pending(1, SystemClock.now().unix_millis() + 3_600_000))],
+            accept: false,
+            stop: None,
+        };
+        let (wake, woken) = sync_channel(1);
+        let stop = Stop::new();
+        thread::scope(|scope| {
+            let (done, ended) = channel();
+            let (documents, fake, stop) = (&documents, &fake, &stop);
+            scope.spawn(move || {
+                run(documents, fake, fake, TARGET, woken, stop, RETENTION);
+                done.send(()).unwrap();
+            });
+            let first = seen.recv_timeout(Duration::from_secs(5));
+            drop(wake);
+            let ended = ended.recv_timeout(Duration::from_secs(1));
+            if ended.is_err() {
+                stop.trigger();
+            }
+            assert_eq!(
+                ended,
+                Ok(()),
+                "the worker did not end on wake channel closure"
+            );
+            assert!(!stop.is_stopped());
+            assert_eq!(first, Ok(Call::Scan));
+            assert_eq!(seen.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        });
     }
 
     #[test]

@@ -251,6 +251,14 @@ fn connect_interruptibly(
             let _ = connected.send(connect(&host, port, timeout, &abandoned));
         })
         .map_err(|e| io_error("connect", &e))?;
+    wait_for_connect(result, stop, &abandon)
+}
+
+fn wait_for_connect(
+    result: mpsc::Receiver<Result<TcpStream, MailError>>,
+    stop: &Stop,
+    abandon: &Stop,
+) -> Result<TcpStream, MailError> {
     loop {
         match result.recv_timeout(STOP_CHECK) {
             Ok(connected) => {
@@ -585,6 +593,58 @@ impl<'a> Transport<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lost_connector_returns_a_connect_error_promptly() {
+        let (connected, result) = mpsc::sync_channel(1);
+        drop(connected);
+        let start = Instant::now();
+        let error = wait_for_connect(result, &Stop::new(), &Stop::new()).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                MailError::Connection {
+                    during: "connect",
+                    cause: ConnectionCause::Io(io::ErrorKind::Other),
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn an_interruptible_tls_write_without_pending_bytes_fails_after_starting() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ca =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../hex-server/tests/fixtures/tls/ca.pem");
+        let stop = Stop::new();
+        let mut transport = Transport::open(
+            "127.0.0.1",
+            listener.local_addr().unwrap().port(),
+            Duration::from_secs(1),
+            ServerName::try_from("127.0.0.1").unwrap(),
+            client_config(Some(&ca), true).unwrap(),
+            &stop,
+            Policy::Interruptible,
+        )
+        .unwrap();
+        // Drain the ClientHello so write_tls has no bytes left to write.
+        assert!(transport.stream.conn.write_tls(&mut io::sink()).unwrap() > 0);
+        let mut started = false;
+        let error = transport.write_tls("test write", &mut started).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                MailError::Connection {
+                    during: "test write",
+                    cause: ConnectionCause::Io(io::ErrorKind::WriteZero),
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(started);
+    }
 
     #[test]
     fn secret_debug_redacts_the_password() {

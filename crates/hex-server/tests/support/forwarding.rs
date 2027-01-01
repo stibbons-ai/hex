@@ -448,17 +448,17 @@ fn rejection_fails_one_document_but_refused_credentials_pause_one_target() {
 
 const DISABLED_HOST: &str = "disabled.invalid";
 const ENABLED_HOST: &str = "localhost";
-const RESOLVER_LOADED: &str = "(resolver loaded)\n";
+const TRACE_LOADED: &str = "(forwarding trace loaded)\n";
 
-struct ResolverTrace {
+struct ForwardingTrace {
     library: PathBuf,
     log: PathBuf,
 }
 
-impl ResolverTrace {
+impl ForwardingTrace {
     fn new(home: &Home) -> Self {
-        let library = home.path("resolver-trace.so");
-        let log = home.path("resolver-trace.log");
+        let library = home.path("forwarding-trace.so");
+        let log = home.path("forwarding-trace.log");
         let link = if cfg!(target_os = "macos") {
             "-dynamiclib"
         } else {
@@ -466,7 +466,7 @@ impl ResolverTrace {
         };
         let mut cc = Command::new("cc");
         cc.args([link, "-fPIC", "-Wall", "-Wextra", "-Werror"])
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/resolver_trace.c"))
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/forwarding_trace.c"))
             .arg("-o")
             .arg(&library);
         if cfg!(target_os = "linux") {
@@ -475,7 +475,7 @@ impl ResolverTrace {
         let output = cc.output().unwrap();
         assert!(
             output.status.success(),
-            "compiling resolver observer: {}",
+            "compiling Forwarding observer: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         Self { library, log }
@@ -491,18 +491,18 @@ impl ResolverTrace {
         Running(Some(
             home.command()
                 .env(preload, &self.library)
-                .env("HEX_TEST_RESOLVER_TRACE", &self.log)
+                .env("HEX_TEST_FORWARDING_TRACE", &self.log)
                 .stderr(fs::File::create(server_log).unwrap())
                 .spawn()
                 .unwrap(),
         ))
     }
 
-    fn assert_enabled_only(&self) {
+    fn assert_enabled_only(&self, home: &Home) {
         let trace = fs::read_to_string(&self.log).unwrap();
         assert!(
-            trace.starts_with(RESOLVER_LOADED),
-            "resolver observer did not load: {trace:?}"
+            trace.starts_with(TRACE_LOADED),
+            "Forwarding observer did not load: {trace:?}"
         );
         assert!(
             !trace.lines().any(|name| name == DISABLED_HOST),
@@ -511,6 +511,24 @@ impl ResolverTrace {
         assert!(
             trace.lines().any(|name| name == ENABLED_HOST),
             "resolver observer missed enabled host: {trace:?}"
+        );
+        let opens = |name| {
+            let path = home.path(name);
+            trace
+                .lines()
+                .filter_map(|line| line.strip_prefix("open "))
+                .filter(|opened| Path::new(opened) == path)
+                .count()
+        };
+        assert_eq!(
+            opens("sevdesk-password"),
+            1,
+            "expected one enabled password open: {trace:?}"
+        );
+        assert_eq!(
+            opens("paperless-ngx-password"),
+            0,
+            "opened disabled password: {trace:?}"
         );
     }
 }
@@ -525,21 +543,21 @@ fn forwarding_absent_or_disabled_never_connects_and_enabling_drains_the_backlog(
     let paper = SmtpPeer::start_as("server.pem", PAPER_LOGIN, |_, _| Action::Normal);
     let home = Home::new(&imap, "");
     let log_path = home.path("forwarding.log");
-    let resolver = ResolverTrace::new(&home);
+    let trace = ForwardingTrace::new(&home);
     let off = both(&home, &sev, &paper, false).replace("127.0.0.1", DISABLED_HOST);
     for (i, settings) in [String::new(), off].into_iter().enumerate() {
         setup(&home, &imap, &settings);
-        let running = resolver.spawn(&home, &log_path);
+        let running = trace.spawn(&home, &log_path);
         if i == 1 {
             imap.deliver(pdf("still-disabled"), vec![]);
         }
         wait_for_log(&log_path, |log| log.contains("extracted 1 Document(s)"));
         assert!(home.status().starts_with("status running"));
         running.stop();
-        let trace = fs::read_to_string(&resolver.log).unwrap();
+        let observed = fs::read_to_string(&trace.log).unwrap();
         assert_eq!(
-            trace, RESOLVER_LOADED,
-            "expected observer load only, got: {trace:?}"
+            observed, TRACE_LOADED,
+            "expected observer load only, got: {observed:?}"
         );
         let log = fs::read_to_string(&log_path).unwrap();
         assert!(
@@ -566,7 +584,7 @@ fn forwarding_absent_or_disabled_never_connects_and_enabling_drains_the_backlog(
         &(target(&home, "sevdesk", sev.port, SEV, true, 10).replace("127.0.0.1", ENABLED_HOST)
             + &unavailable),
     );
-    let running = resolver.spawn(&home, &log_path);
+    let running = trace.spawn(&home, &log_path);
     let mut sent = [0; 2].map(|_| {
         let message = sev.next();
         assert_envelope(&message, SEV, "sevdesk");
@@ -582,7 +600,7 @@ fn forwarding_absent_or_disabled_never_connects_and_enabling_drains_the_backlog(
             })
     });
     running.stop();
-    resolver.assert_enabled_only();
+    trace.assert_enabled_only(&home);
     let (store, _) = home.store(&imap);
     let mut waiting = store
         .pending_forwarding(ForwardingTarget::Paperless)
@@ -619,12 +637,12 @@ fn a_disabled_target_with_valid_credentials_stays_off_beside_an_enabled_one() {
             + &off),
     );
     let log_path = home.path("forwarding.log");
-    let resolver = ResolverTrace::new(&home);
-    let running = resolver.spawn(&home, &log_path);
+    let trace = ForwardingTrace::new(&home);
+    let running = trace.spawn(&home, &log_path);
     let sent = sev.next();
     wait_for_log(&log_path, |log| log.contains("SMTP handoff confirmed"));
     running.stop();
-    resolver.assert_enabled_only();
+    trace.assert_enabled_only(&home);
     let log = fs::read_to_string(&log_path).unwrap();
     assert!(log.contains("Forwarding paperless-ngx off"), "{log}");
     assert_eq!((sev.count(), paper.count()), (1, 0));
@@ -878,6 +896,7 @@ fn smtp_auth_challenges_when_the_initial_response_would_exceed_the_line_limit() 
             transient,
         ),
         (Stage::Password, Action::Close, transient),
+        (Stage::Password, Action::Hold, transient),
     ] {
         let peer = SmtpPeer::start_as("server.pem", (SEV_LOGIN.0, password), move |_, at| {
             if at == stage { action } else { Action::Normal }
@@ -965,6 +984,30 @@ fn smtp_does_not_finish_data_with_unsolicited_input() {
     assert!(
         peer.submissions.try_recv().is_err(),
         "peer received the DATA marker"
+    );
+}
+
+#[test]
+fn smtp_stopped_before_send_does_not_connect() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Stop::new();
+    stop.trigger();
+    let error = direct(port, 1, "ca.pem", None, PDF, &stop).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            SendError::Transient(SendCause::Connection(MailError::Stopped))
+        ),
+        "{error:?}"
+    );
+    // An erroneously spawned connector can outlive the returning send.
+    sleep(Duration::from_millis(100));
+    let accepted = listener.accept();
+    assert!(
+        matches!(&accepted, Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+        "stopped send reached listener: {accepted:?}"
     );
 }
 
