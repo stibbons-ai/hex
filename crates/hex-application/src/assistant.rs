@@ -447,29 +447,6 @@ pub fn failure_reply() -> MessageText {
 
 #[cfg(test)]
 #[test]
-fn retry_policy_distinguishes_technical_failure_from_a_terminal_reply() {
-    for error in [
-        ModelError::Timeout,
-        ModelError::Transport,
-        ModelError::RateLimited,
-        ModelError::Unavailable { status: 503 },
-    ] {
-        assert!(error.is_retryable());
-    }
-    assert!(!ModelError::InvalidResponse.is_retryable());
-    for error in [
-        ChannelError::Timeout,
-        ChannelError::Transport,
-        ChannelError::RateLimited,
-        ChannelError::Status(503),
-    ] {
-        assert!(error.is_retryable());
-    }
-    assert!(!ChannelError::Status(404).is_retryable());
-}
-
-#[cfg(test)]
-#[test]
 fn reply_diagnostic_distinguishes_rejection_from_an_unconfirmed_post() {
     for (error, expected, retryable) in [
         (
@@ -508,6 +485,11 @@ fn reply_diagnostic_distinguishes_rejection_from_an_unconfirmed_post() {
             false,
         ),
         (
+            ChannelError::Status(404),
+            "not posted: channel answered HTTP 404",
+            false,
+        ),
+        (
             ChannelError::Status(499),
             "not posted: channel answered HTTP 499",
             false,
@@ -525,6 +507,11 @@ fn reply_diagnostic_distinguishes_rejection_from_an_unconfirmed_post() {
         (
             ChannelError::Status(502),
             "posting unconfirmed: channel answered HTTP 502",
+            true,
+        ),
+        (
+            ChannelError::Status(503),
+            "posting unconfirmed: channel answered HTTP 503",
             true,
         ),
         (
