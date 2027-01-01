@@ -252,9 +252,13 @@ impl ChatClaims {
         None
     }
 
-    fn accepted(&self, result: &Result<bool, AcceptError>) {
+    fn needs_wake(result: &Result<bool, AcceptError>) -> bool {
         // Errors can leave acceptance uncertain; only a definite duplicate needs no wake.
-        if matches!(result, Ok(false)) {
+        !matches!(result, Ok(false))
+    }
+
+    fn accepted(&self, result: &Result<bool, AcceptError>) {
+        if !Self::needs_wake(result) {
             return;
         }
         // Serialize the notification with idle workers checking the store and going to sleep.
@@ -679,7 +683,19 @@ mod tests {
     }
 
     #[test]
-    fn definite_duplicates_do_not_wake_idle_claims() {
+    fn only_a_definite_duplicate_needs_no_wake() {
+        assert!(!ChatClaims::needs_wake(&Ok(false)));
+        assert!(ChatClaims::needs_wake(&Ok(true)));
+        assert!(ChatClaims::needs_wake(&Err(AcceptError::Failed(
+            LedgerError::InUse
+        ))));
+        assert!(ChatClaims::needs_wake(&Err(AcceptError::Undetermined(
+            LedgerError::InUse
+        ))));
+    }
+
+    #[test]
+    fn uncertain_errors_and_new_acceptances_wake_idle_claims() {
         let claims = ChatClaims::default();
         let shutdown = ShutdownSignal::install().unwrap();
         let (listed, listing) = mpsc::channel();
@@ -693,8 +709,6 @@ mod tests {
             });
             let bound = Duration::from_secs(2);
             let initial = listing.recv_timeout(bound);
-            claims.accepted(&Ok(false));
-            let duplicate = listing.recv_timeout(Duration::from_millis(100));
             claims.accepted(&Err(AcceptError::Failed(LedgerError::Storage {
                 during: "commit the question",
                 cause: hex_application::StorageCause::Io,
@@ -705,11 +719,6 @@ mod tests {
             claims.stop();
 
             assert_eq!(initial, Ok(()), "initial listing");
-            assert_eq!(
-                duplicate,
-                Err(mpsc::RecvTimeoutError::Timeout),
-                "duplicate wake"
-            );
             assert_eq!(uncertain, Ok(()), "uncertain acceptance wake");
             assert_eq!(accepted, Ok(()), "new acceptance wake");
         });
