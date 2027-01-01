@@ -306,8 +306,9 @@ fn io_error(during: &'static str, e: &io::Error) -> MailError {
     connection(during, cause)
 }
 
-/// A command's time bounds: it fails after `quiet` without a byte, or at `deadline`, which
-/// starts `timeout` ahead and moves on by `1 / MIN_RATE` s per byte received, up to `cap`.
+/// A command's time bounds: each I/O waits at most `quiet`. The deadline starts `timeout`
+/// ahead and advances by `1 / MIN_RATE` s per credited byte (TLS reads or SMTP body
+/// writes), up to a fixed cap of `timeout` plus the initial byte allowance's earned time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Budget {
     quiet: Duration,
@@ -316,7 +317,7 @@ pub(crate) struct Budget {
 }
 
 impl Budget {
-    /// From `now`: `timeout` of silence or in total, extended for up to `bytes` received.
+    /// From `now`: `timeout` of silence or in total, extended for up to `bytes` credited.
     pub(crate) fn new(now: Instant, timeout: Duration, bytes: u64) -> Self {
         let deadline = now + timeout;
         Self {
@@ -584,6 +585,12 @@ impl<'a> Transport<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secret_debug_redacts_the_password() {
+        let secret = Secret("SENTINEL-smtp-password".into());
+        assert!(!format!("{secret:?}").contains(&secret.0));
+    }
 
     #[test]
     fn a_command_may_run_long_while_bytes_arrive_but_not_past_its_cap() {

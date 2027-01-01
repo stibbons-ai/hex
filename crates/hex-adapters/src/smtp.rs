@@ -120,8 +120,8 @@ impl SendDocument for Smtp<'_> {
                 &default_name
             }
         };
-        // Bound by the transfer's encoded bytes plus small fixed overhead and at most three
-        // octets per name byte plus the continuation syntax. Time is earned only as sent.
+        // The fixed cap allows for the encoded message, including name escapes and headers.
+        // Body writes and TLS bytes read during the pre-marker probe both earn time to that cap.
         session.start_budget(2 * document.bytes.len() as u64 + 6 * name.len() as u64 + 2048);
         session.body(header.as_bytes())?;
         filename(name, |line| session.body(line))?;

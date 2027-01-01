@@ -38,6 +38,7 @@ pub(super) enum Stage {
 pub(super) enum Action {
     Normal,
     Reply(&'static str),
+    ReplyAndExpectClose(&'static str),
     DuringBody(&'static str),
     Close,
     Hold,
@@ -178,6 +179,20 @@ fn dialog(
         let (reply, proceed) = match script(at) {
             Action::Normal => (normal, true),
             Action::Reply(text) => (text, false),
+            Action::ReplyAndExpectClose(text) => {
+                write_reply(wire, text)?;
+                match wire.fill_buf() {
+                    Ok(bytes) => assert!(bytes.is_empty(), "SMTP client sent bytes after refusal"),
+                    Err(error) => assert!(
+                        matches!(
+                            error.kind(),
+                            io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                        ),
+                        "expected client disconnect: {error}"
+                    ),
+                }
+                return Ok(false);
+            }
             Action::DuringBody(_) => unreachable!("only valid during DATA transfer"),
             Action::Close => return Ok(false),
             Action::Hold => {
@@ -237,6 +252,7 @@ fn dialog(
             write_reply(wire, text)?;
             return Ok(());
         }
+        Action::ReplyAndExpectClose(_) => unreachable!("only valid at a reply stage"),
     }
     let mut message = Vec::new();
     let mut line = Vec::new();

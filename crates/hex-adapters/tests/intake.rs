@@ -1124,8 +1124,16 @@ fn early_stale_and_finished_forwarding_claims_change_nothing() {
 
 #[test]
 fn forwarding_is_per_target_guarded_bounded_and_durable() {
+    use std::time::Duration;
+
+    use hex_adapters::clock::SystemClock;
+    use hex_adapters::documents::SqliteDocumentStore;
     use hex_adapters::intake::ForwardingState;
-    use hex_application::forwarding::ForwardingStore;
+    use hex_application::Document;
+    use hex_application::forwarding::{
+        ForwardDocument, ForwardingAttempt, ForwardingOutcome, ForwardingStore, PendingForwarding,
+        SendDocument, SendError,
+    };
     use hex_domain::{
         ForwardingFailure,
         ForwardingTarget::{Paperless, SevDesk},
@@ -1174,13 +1182,34 @@ fn forwarding_is_per_target_guarded_bounded_and_durable() {
     ));
     let after = pending(&store, SevDesk)[1];
     assert_eq!(after.due, at(100));
+    store
+        .defer_forwarding(SevDesk, second, initial, at(150))
+        .unwrap();
+    drop(store);
+
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    let deferred = pending(&store, SevDesk)[1];
+    assert_eq!(
+        deferred,
+        PendingForwarding {
+            due: at(150),
+            ..after
+        }
+    );
+    assert_eq!(
+        deferred.attempt,
+        Some(ForwardingAttempt {
+            run: initial,
+            count: 1
+        })
+    );
     assert!(matches!(
-        store.begin_forwarding(SevDesk, after, RunId::generate(), at(99), at(200)),
+        store.begin_forwarding(SevDesk, deferred, RunId::generate(), at(100), at(200)),
         Err(LedgerError::NotPending)
     ));
     let replacement = RunId::generate();
     store
-        .begin_forwarding(SevDesk, after, replacement, at(100), at(200))
+        .begin_forwarding(SevDesk, deferred, replacement, at(150), at(200))
         .unwrap();
     assert!(matches!(
         store.finish_forwarding(SevDesk, second, initial, None),
@@ -1208,11 +1237,15 @@ fn forwarding_is_per_target_guarded_bounded_and_durable() {
         store.forwarding_state(SevDesk, second).unwrap().unwrap().2,
         ForwardingState::Succeeded
     );
+    let sibling_run = RunId::generate();
+    store
+        .begin_forwarding(Paperless, snapshot[1], sibling_run, at(20), at(100))
+        .unwrap();
+    store
+        .finish_forwarding(Paperless, first, sibling_run, None)
+        .unwrap();
     for count in 1..=8 {
-        let current = pending(&store, Paperless)
-            .into_iter()
-            .find(|row| row.document == second)
-            .unwrap();
+        let current = pending(&store, Paperless)[0];
         let run = RunId::generate();
         store
             .begin_forwarding(Paperless, current, run, at(100), at(100))
@@ -1227,18 +1260,49 @@ fn forwarding_is_per_target_guarded_bounded_and_durable() {
             count
         );
     }
-    let current = pending(&store, Paperless)[1];
+    let current = pending(&store, Paperless)[0];
     assert!(matches!(
         store.begin_forwarding(Paperless, current, RunId::generate(), at(100), at(101)),
         Err(LedgerError::NotPending)
     ));
-    store
-        .finish_forwarding(
-            Paperless,
-            second,
-            current.attempt.unwrap().run,
-            Some(ForwardingFailure::Exhausted),
-        )
-        .unwrap();
-    assert_eq!(pending(&store, Paperless), [snapshot[1]]);
+    let eighth = current.attempt.unwrap();
+    drop(store);
+
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    let current = pending(&store, Paperless)[0];
+    struct MustNotSend;
+    impl SendDocument for MustNotSend {
+        fn send(&self, _: DocumentId, _: &Document<'_>, _: OccurredAt) -> Result<(), SendError> {
+            panic!("exhausted Document was sent");
+        }
+    }
+    let documents = SqliteDocumentStore::open(dir.path()).unwrap();
+    let (run, outcome) = ForwardDocument {
+        store: &store,
+        documents: &documents,
+        sender: &MustNotSend,
+        clock: &SystemClock,
+        target: Paperless,
+        retention: Duration::from_secs(86_400),
+    }
+    .forward(current)
+    .unwrap();
+    assert_eq!(run, eighth.run);
+    assert!(matches!(
+        outcome,
+        ForwardingOutcome::Failed {
+            failure: ForwardingFailure::Exhausted,
+            error: None
+        }
+    ));
+    let (attempt, _, state) = store.forwarding_state(Paperless, second).unwrap().unwrap();
+    assert_eq!(
+        attempt,
+        ForwardingAttempt {
+            run: eighth.run,
+            count: 8
+        }
+    );
+    assert_eq!(state, ForwardingState::Failed(ForwardingFailure::Exhausted));
+    assert!(pending(&store, Paperless).is_empty());
 }

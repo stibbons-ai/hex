@@ -171,7 +171,6 @@ mod tests {
     struct Fake<'a> {
         calls: Sender<Call>,
         pending: Vec<Result<PendingForwarding, &'static str>>,
-        /// Refuses the credentials instead.
         accept: bool,
         /// Triggered while sending.
         stop: Option<&'a Stop>,

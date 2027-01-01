@@ -345,11 +345,19 @@ fn killed_after_end_of_data_counts_the_attempt_and_does_not_resend_its_sibling()
 
 #[test]
 fn rejection_fails_one_document_but_refused_credentials_pause_one_target() {
+    let named_pdf = |id| {
+        [
+            b"Content-Disposition: attachment; filename*=utf-8''SENTINEL-caf%C3%A9.pdf\r\n"
+                .as_slice(),
+            &pdf(id),
+        ]
+        .concat()
+    };
     let imap = Peer::start(
         "IMAP4rev1 MOVE IDLE",
         vec![
-            message(1, vec![], pdf("rejected")),
-            message(2, vec![], pdf("sibling")),
+            message(1, vec![], named_pdf("rejected")),
+            message(2, vec![], named_pdf("sibling")),
         ],
     );
     let sev = SmtpPeer::start(|i, at| {
@@ -391,6 +399,37 @@ fn rejection_fails_one_document_but_refused_credentials_pause_one_target() {
         ForwardingState::Failed(ForwardingFailure::Unauthorized)
     );
     assert_eq!(paper.count(), 1);
+    assert_eq!(attachment(&rejected).0, NAME);
+    assert_eq!(attachment(&sibling).0, NAME);
+    {
+        use rusqlite::types::ValueRef::{Blob, Text};
+
+        let db = rusqlite::Connection::open_with_flags(
+            home.path("state").join(hex_adapters::intake::FILE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let mut query = db.prepare("SELECT * FROM forwarding").unwrap();
+        let columns = query.column_count();
+        let mut rows = query.query([]).unwrap();
+        let mut count = 0;
+        while let Some(row) = rows.next().unwrap() {
+            count += 1;
+            for column in 0..columns {
+                if let Text(bytes) | Blob(bytes) = row.get_ref(column).unwrap() {
+                    for sentinel in PRIVATE {
+                        assert!(
+                            !bytes
+                                .windows(sentinel.len())
+                                .any(|part| part == sentinel.as_bytes()),
+                            "private data in Forwarding column {column}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(count, 3);
+    }
 
     let running = home.spawn_logged(&log_path);
     let recovered = paper.next();
@@ -454,13 +493,35 @@ fn forwarding_absent_or_disabled_never_connects_and_enabling_drains_the_backlog(
         &(target(&home, "sevdesk", sev.port, SEV, true, 10) + &unavailable),
     );
     let running = home.spawn_logged(&log_path);
-    for _ in 0..2 {
-        assert_envelope(&sev.next(), SEV, "sevdesk");
-    }
+    let mut sent = [0; 2].map(|_| {
+        let message = sev.next();
+        assert_envelope(&message, SEV, "sevdesk");
+        header(&message, "Subject: hex: Document ")
+            .parse::<DocumentId>()
+            .unwrap()
+    });
     wait_for_log(&log_path, |log| {
         log.matches("SMTP handoff confirmed").count() == 2
+            && log.lines().any(|line| {
+                line.contains("Forwarding paperless-ngx unavailable until restart:")
+                    && line.contains("cannot read `password_file`")
+            })
     });
     running.stop();
+    let (store, _) = home.store(&imap);
+    let mut waiting = store
+        .pending_forwarding(ForwardingTarget::Paperless)
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            let row = row.unwrap();
+            assert_eq!(row.attempt, None);
+            row.document
+        })
+        .collect::<Vec<_>>();
+    waiting.sort_unstable_by_key(|id| id.to_bytes());
+    sent.sort_unstable_by_key(|id| id.to_bytes());
+    assert_eq!(waiting, sent);
     assert_eq!((sev.count(), paper.count()), (2, 0));
 }
 
@@ -701,21 +762,36 @@ fn smtp_small_message_literal_and_filenames_round_trip_without_injection() {
 
 #[test]
 fn smtp_auth_challenges_when_the_initial_response_would_exceed_the_line_limit() {
+    use SendDisposition::{Transient, Unauthorized};
+
     let password = std::str::from_utf8(&[b'x'; 1024]).unwrap();
-    for (reply, expected) in [
-        (None, None),
-        (Some("535 refused\r\n"), Some(SendDisposition::Unauthorized)),
-        (Some("454 later\r\n"), Some(SendDisposition::Transient)),
+    for (stage, action, expected) in [
+        (Stage::Password, Action::Normal, None),
+        (
+            Stage::Auth,
+            Action::ReplyAndExpectClose("235 accepted\r\n"),
+            Some(Transient),
+        ),
+        (
+            Stage::Password,
+            Action::Reply("535 refused\r\n"),
+            Some(Unauthorized),
+        ),
+        (
+            Stage::Password,
+            Action::Reply("454 later\r\n"),
+            Some(Transient),
+        ),
+        (
+            Stage::Password,
+            Action::Reply("23x malformed\r\n"),
+            Some(Transient),
+        ),
+        (Stage::Password, Action::Close, Some(Transient)),
     ] {
-        let peer =
-            SmtpPeer::start_as(
-                "server.pem",
-                (SEV_LOGIN.0, password),
-                move |_, at| match reply {
-                    Some(text) if at == Stage::Password => Action::Reply(text),
-                    _ => Action::Normal,
-                },
-            );
+        let peer = SmtpPeer::start_as("server.pem", (SEV_LOGIN.0, password), move |_, at| {
+            if at == stage { action } else { Action::Normal }
+        });
         let (home, settings) = direct_settings(peer.port, 1, "ca.pem");
         fs::write(home.path("sevdesk-password"), password).unwrap();
         let result = Smtp::new(&settings.forwarding[0], &Stop::new())
@@ -729,7 +805,7 @@ fn smtp_auth_challenges_when_the_initial_response_would_exceed_the_line_limit() 
                 },
                 OccurredAt::from_unix_millis(0),
             );
-        peer.reached(Stage::Password);
+        peer.reached(stage);
         assert_eq!(result.err().map(|error| error.disposition), expected);
         if expected.is_none() {
             assert_envelope(&peer.next(), SEV, "sevdesk");
@@ -904,6 +980,9 @@ fn smtp_classifies_scripted_faults_at_every_reply_stage() {
                     (Action::Reply(long_line), lost, failed(protocol)),
                     (Action::Reply(long_reply), lost, failed(protocol)),
                     (Action::Reply("2x0 digits\r\n"), lost, failed(protocol)),
+                    (Action::Reply("260 digit class\r\n"), lost, failed(protocol)),
+                    (Action::Reply("25x digits\r\n"), lost, failed(protocol)),
+                    (Action::Reply("25\r\n"), lost, failed(protocol)),
                     (Action::Reply("650 class\r\n"), lost, failed(protocol)),
                     (Action::Reply("250_separator\r\n"), lost, failed(protocol)),
                     (Action::Reply("250 bare\nLF\r\n"), lost, failed(protocol)),
@@ -953,8 +1032,15 @@ fn smtp_accepts_any_positive_final_reply_whatever_quit_gets() {
 fn smtp_refuses_unusable_password_and_ca_files_promptly() {
     use std::os::unix::ffi::OsStrExt;
 
+    fn replace_with_fifo(path: &Path) {
+        fs::remove_file(path).unwrap();
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    }
+
     type Spoil = fn(&Path, &Path);
-    let cases: [(&str, Spoil); 5] = [
+    let cases: [(&str, Spoil); 10] = [
         ("PasswordFileNotPrivate", |password, _| {
             fs::set_permissions(password, fs::Permissions::from_mode(0o640)).unwrap();
         }),
@@ -966,14 +1052,28 @@ fn smtp_refuses_unusable_password_and_ca_files_promptly() {
         ("InvalidPassword", |password, _| {
             fs::write(password, "two\nlines").unwrap();
         }),
-        ("InvalidCaFile", |_, ca| {
-            fs::remove_file(ca).unwrap();
-            let name = std::ffi::CString::new(ca.as_os_str().as_bytes()).unwrap();
-            // SAFETY: a valid NUL-terminated path.
-            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        ("PasswordFileNotPrivate", |password, _| {
+            replace_with_fifo(password)
         }),
+        ("InvalidPassword", |password, _| {
+            fs::write(password, "").unwrap()
+        }),
+        ("InvalidPassword", |password, _| {
+            fs::write(password, [b'x'; 1025]).unwrap()
+        }),
+        (r#"Read("ca_file", NotFound)"#, |_, ca| {
+            fs::remove_file(ca).unwrap()
+        }),
+        ("InvalidCaFile", |_, ca| replace_with_fifo(ca)),
         ("InvalidCaFile", |_, ca| {
             fs::write(ca, "no certificate").unwrap();
+        }),
+        ("InvalidCaFile", |_, ca| {
+            fs::write(
+                ca,
+                "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n",
+            )
+            .unwrap();
         }),
     ];
     for (expected, spoil) in cases {

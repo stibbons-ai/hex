@@ -654,6 +654,13 @@ mod tests {
         }
         let no_mailbox = format!("socket = '/tmp/hex.sock'\n{FORWARDING_TARGET}");
         assert_eq!(err(&no_mailbox), ConfigError::Missing("mailbox"));
+        assert_eq!(
+            err(&format!("forwarding = 1\n{FORWARDING_MAILBOX}")),
+            ConfigError::Invalid {
+                setting: "forwarding",
+                reason: "must be a table"
+            }
+        );
     }
 
     #[test]
