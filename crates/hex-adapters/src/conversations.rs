@@ -260,11 +260,11 @@ impl SqliteConversationStore {
             .map_err(storage(during))?;
         while let Some(row) = rows.next().map_err(storage(during))? {
             let decoded = (|| {
-                let key = id(
-                    column(row, 1, during)?,
-                    ConversationId::from_bytes,
-                    "conversation id",
-                )?;
+                let key = column(row, 1, during)?;
+                if key == ValueRef::Null {
+                    return Err(LedgerError::Corrupt("missing conversation"));
+                }
+                let key = id(key, ConversationId::from_bytes, "conversation id")?;
                 if busy.contains(&key) {
                     return Ok(None);
                 }

@@ -872,7 +872,8 @@ fn damaged_conversation(damage: Damage) {
     assert_clean(&log);
     let field = match damage {
         Damage::Root => "conversation root",
-        Damage::MissingParent | Damage::ConversationKey => "conversation id",
+        Damage::MissingParent => "missing conversation",
+        Damage::ConversationKey => "conversation id",
         Damage::MessageId => "message id",
     };
     let skipped: Vec<_> = log
