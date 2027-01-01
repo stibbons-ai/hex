@@ -1,6 +1,6 @@
 //! Private Conversation state. Questions and model, tool and reply checkpoints commit separately.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -103,6 +103,7 @@ pub enum AcceptError {
 pub struct SqliteConversationStore {
     connection: Mutex<Connection>,
     reported_corruption: Mutex<HashSet<i64>>,
+    checked_call_positions: Mutex<HashMap<[u8; 16], u32>>,
 }
 
 impl SqliteConversationStore {
@@ -142,6 +143,7 @@ impl SqliteConversationStore {
         Ok(Self {
             connection: Mutex::new(connection),
             reported_corruption: Mutex::default(),
+            checked_call_positions: Mutex::default(),
         })
     }
 
@@ -242,7 +244,7 @@ impl SqliteConversationStore {
 
     /// Finds the oldest claimable message in scope. A thread head with an invalid message
     /// ID, an invalid Conversation root or ID, or a missing Conversation row is skipped
-    /// unchanged and reported once per process. Later messages in that thread stay blocked.
+    /// unchanged and reported once per store opening. Later messages in that thread stay blocked.
     /// A missing Conversation row has no scope to check.
     /// The scheduler serializes this with changes to `busy`.
     pub fn claim(
@@ -405,16 +407,26 @@ impl ConversationStore for SqliteConversationStore {
                     {
                         return Err(LedgerError::Corrupt("turn position"));
                     }
-                    let contiguous: bool = connection
-                        .query_row(
-                            "SELECT min(position) = 0 AND max(position) = count(*) - 1
-                             FROM calls WHERE message = ?1 AND turn = ?2",
-                            (message, turn),
-                            |row| row.get(0),
-                        )
-                        .map_err(storage(during))?;
-                    if !contiguous {
-                        return Err(LedgerError::Corrupt("call position"));
+                    {
+                        // Only outcomes change after a turn is recorded. Lock the connection first.
+                        let mut checked = self
+                            .checked_call_positions
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if checked.get(&message) != Some(&turn) {
+                            let contiguous: bool = connection
+                                .query_row(
+                                    "SELECT min(position) = 0 AND max(position) = count(*) - 1
+                                     FROM calls WHERE message = ?1 AND turn = ?2",
+                                    (message, turn),
+                                    |row| row.get(0),
+                                )
+                                .map_err(storage(during))?;
+                            if !contiguous {
+                                return Err(LedgerError::Corrupt("call position"));
+                            }
+                            checked.insert(message, turn);
+                        }
                     }
                     let position = row.get(0).map_err(storage(during))?;
                     let call = tool_call(row, during)?;
@@ -662,10 +674,17 @@ impl ConversationStore for SqliteConversationStore {
     }
 
     fn close(&self, id: MessageId) -> Result<(), LedgerError> {
-        changed(self.connection()?.execute(
+        let connection = self.connection()?;
+        let message = id.to_bytes();
+        changed(connection.execute(
             "UPDATE messages SET state = 'closed', attempts = 0 WHERE id = ?1 AND state IN ('replying', 'closed')",
-            [id.to_bytes()],
-        ), "close a chat message", "replying message")
+            [message],
+        ), "close a chat message", "replying message")?;
+        self.checked_call_positions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&message);
+        Ok(())
     }
 }
 

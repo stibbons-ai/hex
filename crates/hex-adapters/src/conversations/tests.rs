@@ -298,6 +298,91 @@ fn acceptance_rolls_back_when_preparing_the_conversation_fails() {
     }
 }
 
+#[test]
+fn call_positions_are_checked_once_per_turn_and_store_opening() {
+    let (dir, store, request) = acceptance_fixture();
+    store.accept(&request).unwrap();
+    let id = request.id();
+    let message = id.to_bytes();
+    let calls = ["first", "second", "third", "fourth"].map(|provider_id| ToolCall {
+        provider_id: ProviderCallId::parse(provider_id).unwrap(),
+        name: "test".into(),
+        arguments: "{}".into(),
+    });
+    let turn = Turn::Tools {
+        text: None,
+        calls: ToolCalls::new(calls.to_vec()).unwrap(),
+        continuation: None,
+    };
+    let delete_call = |store: &SqliteConversationStore, turn: u32| {
+        assert_eq!(
+            store
+                .connection()
+                .unwrap()
+                .execute(
+                    "DELETE FROM calls WHERE message = ?1 AND turn = ?2 AND position = 2",
+                    (message, turn),
+                )
+                .unwrap(),
+            1
+        );
+    };
+    let assert_pending = |store: &SqliteConversationStore, position: u32| {
+        assert_eq!(
+            store.load(id).unwrap().state,
+            ChatState::AwaitingTool(PendingCall {
+                turn: 0,
+                position,
+                call: calls[position as usize].clone(),
+            })
+        );
+    };
+    let outcome = ToolOutcome::Succeeded("effect".into());
+
+    store.record_turn(id, 0, &turn).unwrap();
+    assert_pending(&store, 0);
+    delete_call(&store, 0);
+    store.record_outcome(id, 0, 0, &outcome).unwrap();
+    assert_pending(&store, 1);
+    drop(store);
+
+    let store = SqliteConversationStore::open(dir.path()).unwrap();
+    assert!(matches!(
+        store.load(id),
+        Err(LedgerError::Corrupt("call position"))
+    ));
+    assert!(matches!(
+        store.load(id),
+        Err(LedgerError::Corrupt("call position"))
+    ));
+
+    // Restore the deleted fixture call, then complete the validated first turn.
+    store
+        .connection()
+        .unwrap()
+        .execute(
+            "INSERT INTO calls (message, turn, position, provider_id, name, arguments)
+         VALUES (?1, 0, 2, 'third', 'test', '{}')",
+            [message],
+        )
+        .unwrap();
+    assert_pending(&store, 1);
+    for position in 1..4 {
+        store.record_outcome(id, 0, position, &outcome).unwrap();
+    }
+
+    store.record_turn(id, 1, &turn).unwrap();
+    delete_call(&store, 1);
+    assert!(matches!(
+        store.load(id),
+        Err(LedgerError::Corrupt("call position"))
+    ));
+
+    store.record_failure(id).unwrap();
+    store.close(id).unwrap();
+    assert!(store.checked_call_positions.lock().unwrap().is_empty());
+}
+
 fn assert_second_update_rolls_back(
     denial: &'static Denial,
     during: &'static str,
