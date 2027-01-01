@@ -84,7 +84,7 @@ pub fn run(config_path: &Path, operations: Option<Operations<'_>>) -> ExitCode {
                 match Smtp::new(config, &stop) {
                     Ok(sender) => {
                         diagnose!("hex-server: Forwarding {target} enabled");
-                        smtp.push((target, sender));
+                        smtp.push(sender);
                     }
                     Err(error) => {
                         diagnose!(
@@ -220,7 +220,7 @@ fn serve(
     settings: &Settings,
     stop: &Stop,
     mailbox: Option<(&MailboxSettings, ImapMailbox<'_>)>,
-    smtp: &[(ForwardingTarget, Smtp<'_>)],
+    smtp: &[Smtp<'_>],
     assistant: Option<&Assistant<'_>>,
     operations: Option<Operations<'_>>,
 ) -> Result<(), ()> {
@@ -261,7 +261,8 @@ fn serve(
         }
         if let Some((store, imap, mailbox, documents)) = &mail {
             let mut forward = Vec::new();
-            for &(target, ref sender) in smtp {
+            for sender in smtp {
+                let target = sender.target();
                 let (wake, woken) = mpsc::sync_channel(1);
                 start_worker(scope, target.as_str(), move || {
                     forwarding::run(

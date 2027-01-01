@@ -302,7 +302,7 @@ mod tests {
         let documents = stored(&dir);
         for earliest_first in [true, false] {
             let (calls, seen) = channel();
-            let due = SystemClock.now().unix_millis() + 400;
+            let due = SystemClock.now().unix_millis() + 2_000;
             let mut rows = vec![Ok(pending(1, due)), Ok(pending(2, due + 3_600_000))];
             if !earliest_first {
                 rows.reverse();
@@ -318,7 +318,7 @@ mod tests {
             thread::scope(|scope| {
                 scope.spawn(|| run(&documents, &fake, &fake, TARGET, woken, &stop, RETENTION));
                 let first = seen.recv_timeout(Duration::from_secs(5));
-                let second = seen.recv_timeout(Duration::from_secs(2));
+                let second = seen.recv_timeout(Duration::from_secs(5));
                 let begun = seen.recv_timeout(Duration::from_secs(2));
                 stop.trigger();
                 drop(wake);

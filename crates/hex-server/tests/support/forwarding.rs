@@ -928,10 +928,10 @@ fn smtp_auth_challenges_when_the_initial_response_would_exceed_the_line_limit() 
 
 #[test]
 fn smtp_refused_connection_is_transient() {
-    let port = {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    // The client owns an ephemeral local port but does not listen on it.
+    let connected = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let port = connected.local_addr().unwrap().port();
     let error = direct(port, 1, "ca.pem", None, PDF, &Stop::new()).unwrap_err();
     assert!(
         matches!(

@@ -892,7 +892,6 @@ mod tests {
     use super::*;
     use hex_application::InboxSession;
     use rustls::StreamOwned;
-    use rustls::pki_types::{CertificateDer, pem::PemObject};
     use std::fs;
     use std::{
         io::{self, Read, Write},
@@ -1178,22 +1177,7 @@ mod tests {
         + Send
         + 'static,
     ) -> (u16, Received, std::thread::JoinHandle<()>) {
-        use rustls::pki_types::PrivateKeyDer;
-        let fixtures =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../hex-server/tests/fixtures/tls");
-        let certs = CertificateDer::pem_file_iter(fixtures.join("server.pem"))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let key = PrivateKeyDer::from_pem_file(fixtures.join("server.key")).unwrap();
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
-        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .unwrap();
+        let tls = crate::mail_transport::fixture_server_config();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let received = Received::default();
@@ -1201,7 +1185,7 @@ mod tests {
         let thread = std::thread::spawn(move || {
             let socket = listener.accept().unwrap().0;
             socket.set_nodelay(true).unwrap();
-            let conn = rustls::ServerConnection::new(Arc::new(tls)).unwrap();
+            let conn = rustls::ServerConnection::new(tls).unwrap();
             let mut stream = StreamOwned::new(conn, socket);
             let (mut buf, mut tag) = (Vec::new(), String::new());
             let mut chunk = [0u8; 4096];

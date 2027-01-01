@@ -20,7 +20,8 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 /// Largest password or CA file read.
 const MAX_FILE: u64 = 1024 * 1024;
 /// Least average transfer rate, in bytes per second, a command must keep once its
-/// `timeout_secs` are spent: each byte received extends its deadline by `1 / MIN_RATE` s.
+/// `timeout_secs` are spent: each credited byte (TLS bytes read or SMTP body bytes written)
+/// extends its deadline by `1 / MIN_RATE` s.
 const MIN_RATE: u64 = 16 * 1024;
 /// How soon an interruptible connect notices [`Stop`].
 const STOP_CHECK: Duration = Duration::from_millis(50);
@@ -211,7 +212,7 @@ pub(crate) fn client_config(
         }
     }
     // ring keeps the build to one small C/asm crate (aws-lc-rs vendors AWS-LC). Deprecated
-    // only for lacking post-quantum key exchange, which IMAP servers do not require.
+    // only for lacking post-quantum key exchange, which IMAP and SMTP servers do not require.
     // shortcut: classical key exchange; switch to aws-lc-rs once post-quantum TLS matters.
     #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
@@ -221,6 +222,28 @@ pub(crate) fn client_config(
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(Arc::new(tls))
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_server_config() -> Arc<rustls::ServerConfig> {
+    use rustls::pki_types::PrivateKeyDer;
+
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../hex-server/tests/fixtures/tls");
+    let certs = CertificateDer::pem_file_iter(fixtures.join("server.pem"))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let key = PrivateKeyDer::from_pem_file(fixtures.join("server.key")).unwrap();
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap(),
+    )
 }
 
 /// What bounds connecting and writing, chosen once per connection.
@@ -339,7 +362,7 @@ impl Budget {
         self.deadline = (self.deadline + earned(bytes as u64)).min(self.cap);
     }
 
-    /// How long the next read may wait from `now`; zero once the deadline passed.
+    /// How long the next read or bounded write may wait from `now`; zero past the deadline.
     pub(crate) fn wait(&self, now: Instant) -> Duration {
         self.deadline.saturating_duration_since(now).min(self.quiet)
     }
@@ -592,7 +615,32 @@ impl<'a> Transport<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::net::TcpListener;
+
     use super::*;
+
+    #[test]
+    fn registering_a_socket_after_stop_refuses_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let stop = Stop::new();
+        stop.trigger();
+        assert!(matches!(stop.watch(&socket), Err(MailError::Stopped)));
+    }
+
+    #[test]
+    fn a_connected_socket_already_queued_when_stopped_is_not_returned() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (connected, result) = mpsc::sync_channel(1);
+        connected.send(Ok(socket)).unwrap();
+        let stop = Stop::new();
+        stop.trigger();
+        assert!(matches!(
+            wait_for_connect(result, &stop, &Stop::new()),
+            Err(MailError::Stopped)
+        ));
+    }
 
     #[test]
     fn a_lost_connector_returns_a_connect_error_promptly() {

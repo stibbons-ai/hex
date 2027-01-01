@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hex_application::forwarding::{SendCause, SendDocument, SendError};
 use hex_application::{ConnectionCause, Document, MailError};
-use hex_domain::{DocumentId, OccurredAt};
+use hex_domain::{DocumentId, ForwardingTarget, OccurredAt};
 use mail_parser::DateTime;
 use rustls::ClientConfig;
 
@@ -41,6 +41,10 @@ impl<'a> Smtp<'a> {
             tls,
             stop,
         })
+    }
+
+    pub fn target(&self) -> ForwardingTarget {
+        self.settings.target
     }
 }
 
@@ -307,11 +311,11 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
-    use rustls::pki_types::pem::PemObject;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-    use rustls::{ServerConfig, ServerConnection, StreamOwned};
+    use rustls::pki_types::ServerName;
+    use rustls::{ServerConnection, StreamOwned};
 
     use super::*;
+    use crate::mail_transport::fixture_server_config;
 
     const TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -339,25 +343,13 @@ mod tests {
     ) -> Session<'_> {
         let fixtures =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../hex-server/tests/fixtures/tls");
-        let certs = CertificateDer::pem_file_iter(fixtures.join("server.pem"))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let key = PrivateKeyDer::from_pem_file(fixtures.join("server.key")).unwrap();
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
-        let tls = ServerConfig::builder_with_provider(Arc::new(provider))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .unwrap();
+        let tls = fixture_server_config();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         shrink(&listener, libc::SO_RCVBUF);
         let port = listener.local_addr().unwrap().port();
         thread::spawn(move || {
             let socket = listener.accept().unwrap().0;
-            let tls = ServerConnection::new(Arc::new(tls)).unwrap();
+            let tls = ServerConnection::new(tls).unwrap();
             let mut stream = StreamOwned::new(tls, socket);
             stream.write_all(b"220 ready\r\n").unwrap();
             serve(stream);

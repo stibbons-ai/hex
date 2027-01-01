@@ -280,7 +280,7 @@ impl SqliteIntakeStore {
     }
 }
 
-/// Durable Forwarding state, including the attempt recovery would use.
+/// Recorded Forwarding outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForwardingState {
     Pending,
@@ -289,6 +289,7 @@ pub enum ForwardingState {
 }
 
 impl SqliteIntakeStore {
+    /// The recorded state, including the attempt recovery would use.
     pub fn forwarding_state(
         &self,
         target: ForwardingTarget,
@@ -859,9 +860,7 @@ impl IntakeWork for SqliteIntakeStore {
                 (id.to_bytes(), run.to_bytes()),
             )
             .map_err(storage(during))?;
-        if changed != 1 {
-            return Err(LedgerError::NotPending);
-        }
+        updated(changed)?;
         // SQLite returns a row per reclaimed page; execute_batch steps only once.
         tx.pragma_query(None, "incremental_vacuum", |_| Ok(()))
             .map_err(storage("reclaim released Intake space"))?;
@@ -886,10 +885,7 @@ impl IntakeWork for SqliteIntakeStore {
                 (id.to_bytes(), run.to_bytes(), cause),
             )
             .map_err(storage("record failed extraction"))?;
-        if changed != 1 {
-            return Err(LedgerError::NotPending);
-        }
-        Ok(())
+        updated(changed)
     }
 }
 
