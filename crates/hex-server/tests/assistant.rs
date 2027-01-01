@@ -727,6 +727,59 @@ fn a_damaged_conversation_is_reported_once_and_does_not_delay_other_work() {
 }
 
 #[test]
+fn each_damaged_thread_head_is_reported_once_without_reporting_its_sibling() {
+    let posts = "/api/chat.postMessage";
+    let ws = WsPeer::start();
+    let peer = HttpPeer::start(ws.port);
+    let home = Home::default();
+    let config = home.configure(peer.port, |c| c);
+    let db = seed_pending_questions(
+        &home,
+        &[
+            ("1.1", "1.1", "QUESTION-damaged one"),
+            ("1.1", "1.2", "QUESTION-blocked one"),
+            ("2.1", "2.1", "QUESTION-damaged two"),
+            ("2.1", "2.2", "QUESTION-blocked two"),
+            ("3.1", "3.1", "QUESTION-healthy"),
+        ],
+    );
+    db.execute(
+        "UPDATE conversations SET root = 'bad' WHERE root IN ('1.1', '2.1')",
+        [],
+    )
+    .unwrap();
+    drop(db);
+
+    let service = home.spawn(&config, &TOKENS);
+    let mut slack = ws.next();
+    assert_eq!(
+        peer.wait_for(posts, 1)[0].body,
+        json!({"channel": DM, "thread_ts": "3.1", "text": "ANSWER-1 from the model: &lt;!here&gt; &amp; co"})
+    );
+    slack.dm(USER, "QUESTION-arrived later", "3.2", Some("3.1"));
+    assert_eq!(
+        peer.wait_for(posts, 2)[1].body,
+        json!({"channel": DM, "thread_ts": "3.1", "text": "ANSWER-2 from the model: &lt;!here&gt; &amp; co"})
+    );
+    service.stop();
+
+    let log = home.stderr();
+    assert_clean(&log);
+    let skipped: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("skipping message at position"))
+        .collect();
+    assert_eq!(
+        skipped,
+        [
+            "hex-server: assistant: skipping message at position 1: stored conversation root is invalid",
+            "hex-server: assistant: skipping message at position 3: stored conversation root is invalid",
+        ],
+        "{log}"
+    );
+}
+
+#[test]
 fn a_missing_parent_is_reported_once_and_refuses_new_questions_until_repaired() {
     damaged_conversation(Damage::MissingParent);
 }
