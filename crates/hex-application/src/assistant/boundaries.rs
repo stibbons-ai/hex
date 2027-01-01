@@ -114,6 +114,7 @@ pub struct ToolDescription {
 pub struct ToolUnavailable;
 
 pub trait Tool {
+    /// Return the same metadata on every call: startup checks it, then each worker reads it again.
     fn description(&self) -> &ToolDescription;
     /// A tool must enforce its own deadline and deduplicate its effects by `id`.
     fn run(&self, id: ToolCallId, arguments: &str) -> Result<ToolOutcome, ToolUnavailable>;

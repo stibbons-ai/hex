@@ -218,8 +218,10 @@ of recorded questions are ignored. The loop can run tools, but none are enabled 
   bounded to 10 seconds; a silent connection is pinged after 30 seconds and replaced after 60,
   reconnecting with backoff up to 30 seconds.
 - Startup resumes accepted work for the configured workspace and channel without waiting for
-  redelivery. Other pending Conversations stay untouched. Hex skips a pending message if its
-  ID, or its Conversation's root or ID, is invalid, or the Conversation row is missing. Hex
+  redelivery. Other pending Conversations stay untouched. Changing only `allowed_users`
+  affects new messages; after restart, already accepted questions from the previous user
+  are still answered in the same DM. Hex skips a pending message if its ID, or its
+  Conversation's root or ID, is invalid, or the Conversation row is missing. Hex
   reports the first blocked message of each such thread once per start and leaves it unchanged;
   later messages in the thread wait behind it. Hex refuses new questions if an existing thread's
   row is missing, has the wrong ID, or the ID points to a different thread. It attempts one
