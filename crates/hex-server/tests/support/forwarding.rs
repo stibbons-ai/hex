@@ -733,6 +733,7 @@ fn smtp_small_message_literal_and_filenames_round_trip_without_injection() {
         Content-Disposition: attachment;\r\n filename=\"tiny.pdf\"\r\n\r\nYQD/\r\n--hex-document--\r\n");
     let long = format!("{}-café-\r\n\".pdf", "😀".repeat(350));
     for name in [
+        Some("bill\r\nBcc: extra@example.test.pdf"),
         Some("x\r\nBcc: extra@example.test\\\".pdf"),
         Some(r#"x"; filename="other.pdf"#),
         Some(r"a\b.pdf"),
