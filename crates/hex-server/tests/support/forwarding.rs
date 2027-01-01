@@ -6,8 +6,8 @@ use hex_adapters::config;
 use hex_adapters::intake::ForwardingState;
 use hex_adapters::mail_transport::Stop;
 use hex_adapters::smtp::Smtp;
-use hex_application::ReadEmail;
-use hex_application::forwarding::{ForwardingStore, SendCause, SendDisposition, SendDocument};
+use hex_application::forwarding::{ForwardingStore, SendCause, SendDocument, SendError};
+use hex_application::{ConnectionCause, MailError, ReadEmail};
 use hex_domain::{ForwardingFailure, ForwardingTarget};
 
 use super::smtp_peer::{Action, PAPER_LOGIN, SEV_LOGIN, SmtpPeer, Stage, Submission};
@@ -746,7 +746,7 @@ fn direct(
     name: Option<&str>,
     bytes: &[u8],
     stop: &Stop,
-) -> Result<(), hex_application::forwarding::SendError> {
+) -> Result<(), SendError> {
     let (_home, settings) = direct_settings(port, timeout, ca);
     Smtp::new(&settings.forwarding[0], stop).unwrap().send(
         document_id(),
@@ -848,32 +848,36 @@ fn smtp_small_message_literal_and_filenames_round_trip_without_injection() {
 
 #[test]
 fn smtp_auth_challenges_when_the_initial_response_would_exceed_the_line_limit() {
-    use SendDisposition::{Transient, Unauthorized};
+    use std::mem::discriminant;
 
     let password = std::str::from_utf8(&[b'x'; 1024]).unwrap();
+    let transient = Some(discriminant(&SendError::Transient(SendCause::Reply {
+        stage: "SMTP AUTH",
+        code: 454,
+    })));
+    let unauthorized = Some(discriminant(&SendError::Unauthorized {
+        stage: "SMTP AUTH",
+        code: 535,
+    }));
     for (stage, action, expected) in [
         (Stage::Password, Action::Normal, None),
         (
             Stage::Auth,
             Action::ReplyAndExpectClose("235 accepted\r\n"),
-            Some(Transient),
+            transient,
         ),
         (
             Stage::Password,
             Action::Reply("535 refused\r\n"),
-            Some(Unauthorized),
+            unauthorized,
         ),
-        (
-            Stage::Password,
-            Action::Reply("454 later\r\n"),
-            Some(Transient),
-        ),
+        (Stage::Password, Action::Reply("454 later\r\n"), transient),
         (
             Stage::Password,
             Action::Reply("23x malformed\r\n"),
-            Some(Transient),
+            transient,
         ),
-        (Stage::Password, Action::Close, Some(Transient)),
+        (Stage::Password, Action::Close, transient),
     ] {
         let peer = SmtpPeer::start_as("server.pem", (SEV_LOGIN.0, password), move |_, at| {
             if at == stage { action } else { Action::Normal }
@@ -892,7 +896,11 @@ fn smtp_auth_challenges_when_the_initial_response_would_exceed_the_line_limit() 
                 OccurredAt::from_unix_millis(0),
             );
         peer.reached(stage);
-        assert_eq!(result.err().map(|error| error.disposition), expected);
+        assert_eq!(
+            result.as_ref().err().map(discriminant),
+            expected,
+            "{result:?}"
+        );
         if expected.is_none() {
             assert_envelope(&peer.next(), SEV, "sevdesk");
         }
@@ -906,14 +914,13 @@ fn smtp_refused_connection_is_transient() {
         listener.local_addr().unwrap().port()
     };
     let error = direct(port, 1, "ca.pem", None, PDF, &Stop::new()).unwrap_err();
-    assert_eq!(error.disposition, SendDisposition::Transient);
     assert!(
         matches!(
-            error.cause,
-            SendCause::Connection(hex_application::MailError::Connection {
+            error,
+            SendError::Transient(SendCause::Connection(MailError::Connection {
                 during: "connect",
-                cause: hex_application::ConnectionCause::Io(io::ErrorKind::ConnectionRefused),
-            })
+                cause: ConnectionCause::Io(io::ErrorKind::ConnectionRefused),
+            }))
         ),
         "{error:?}"
     );
@@ -926,13 +933,12 @@ fn smtp_rejects_an_extra_reply_before_the_end_of_data() {
         _ => Action::Normal,
     });
     let error = direct(peer.port, 1, "ca.pem", None, PDF, &Stop::new()).unwrap_err();
-    assert_eq!(error.disposition, SendDisposition::Transient);
     assert!(matches!(
-        error.cause,
-        SendCause::Connection(hex_application::MailError::Connection {
+        error,
+        SendError::Transient(SendCause::Connection(MailError::Connection {
             during: "SMTP DATA",
-            cause: hex_application::ConnectionCause::Protocol,
-        })
+            cause: ConnectionCause::Protocol,
+        }))
     ));
 }
 
@@ -945,14 +951,13 @@ fn smtp_does_not_finish_data_with_unsolicited_input() {
     });
     let bytes = vec![b'x'; 4 * 1024 * 1024];
     let error = direct(peer.port, 2, "ca.pem", None, &bytes, &Stop::new()).unwrap_err();
-    assert_eq!(error.disposition, SendDisposition::Transient);
     assert!(
         matches!(
-            error.cause,
-            SendCause::Connection(hex_application::MailError::Connection {
+            error,
+            SendError::Transient(SendCause::Connection(MailError::Connection {
                 during: "SMTP end of DATA",
-                cause: hex_application::ConnectionCause::Protocol,
-            })
+                cause: ConnectionCause::Protocol,
+            }))
         ),
         "{error:?}"
     );
@@ -1007,10 +1012,9 @@ fn smtp_stop_interrupts_a_pending_loopback_connect() {
             .recv_timeout(Duration::from_secs(1))
             .expect("Stop did not interrupt the pending connect")
             .unwrap_err();
-        assert_eq!(error.disposition, SendDisposition::Transient);
         assert!(matches!(
-            error.cause,
-            SendCause::Connection(hex_application::MailError::Stopped)
+            error,
+            SendError::Transient(SendCause::Connection(MailError::Stopped))
         ));
     });
     drop(home);
@@ -1018,7 +1022,9 @@ fn smtp_stop_interrupts_a_pending_loopback_connect() {
 
 #[test]
 fn smtp_classifies_scripted_faults_at_every_reply_stage() {
-    use SendDisposition::{Rejected, Transient, Unauthorized, Uncertain};
+    use std::mem::discriminant;
+
+    use SendError::{Rejected, Transient, Unauthorized, Uncertain};
     let long_line: &str = format!("250 {}\r\n", "x".repeat(507)).leak();
     let long_reply: &str =
         (format!("250-{}\r\n", "x".repeat(500)).repeat(33) + "250 end\r\n").leak();
@@ -1035,19 +1041,33 @@ fn smtp_classifies_scripted_faults_at_every_reply_stage() {
         ] {
             scope.spawn(move || {
                 let last = stage == Stage::End;
-                let lost = if last { Uncertain } else { Transient };
-                let refused = if stage == Stage::Auth {
-                    Unauthorized
+                let transient = discriminant(&Transient(SendCause::Reply {
+                    stage: name,
+                    code: 451,
+                }));
+                let uncertain = discriminant(&Uncertain(SendCause::Reply {
+                    stage: name,
+                    code: unexpected,
+                }));
+                let lost = if last { uncertain } else { transient };
+                let refused = discriminant(&if stage == Stage::Auth {
+                    Unauthorized {
+                        stage: name,
+                        code: 535,
+                    }
                 } else {
-                    Rejected
-                };
+                    Rejected {
+                        stage: name,
+                        code: 535,
+                    }
+                });
                 let reply = |code: u16| format!("{name}: reply {code}");
                 let failed = |cause| format!("cannot {name}: {cause}");
                 let wrong_class: &str = format!("{unexpected} SENTINEL-smtp-reply\r\n").leak();
                 for (action, disposition, cause) in [
                     (
                         Action::Reply("451 SENTINEL-smtp-reply\r\n"),
-                        Transient,
+                        transient,
                         reply(451),
                     ),
                     (
@@ -1084,13 +1104,13 @@ fn smtp_classifies_scripted_faults_at_every_reply_stage() {
                     );
                     let error =
                         direct(peer.port, 1, "ca.pem", None, PDF, &Stop::new()).unwrap_err();
-                    let suffix = if disposition == Uncertain {
+                    let suffix = if disposition == uncertain {
                         " (acceptance uncertain)"
                     } else {
                         ""
                     };
                     assert_eq!(
-                        (error.disposition, error.to_string()),
+                        (discriminant(&error), error.to_string()),
                         (disposition, cause + suffix)
                     );
                     assert!(!format!("{error:?}").contains(SERVER_TEXT));
@@ -1209,7 +1229,7 @@ fn smtp_times_out_a_trickled_tls_handshake() {
     let start = Instant::now();
     let error = direct(port, 1, "ca.pem", None, PDF, &Stop::new()).unwrap_err();
     let elapsed = start.elapsed();
-    assert_eq!(error.disposition, SendDisposition::Transient);
+    assert!(matches!(error, SendError::Transient(_)));
     assert_eq!(error.to_string(), "cannot SMTP greeting: timed out");
     assert!(
         (Duration::from_secs(1)..Duration::from_secs(2)).contains(&elapsed),
@@ -1229,11 +1249,11 @@ fn smtp_never_sends_credentials_to_untrusted_or_wrong_name_peers() {
         let peer = SmtpPeer::start_as(leaf, SEV_LOGIN, |_, _| Action::Normal);
         let error = direct(peer.port, 1, ca, None, PDF, &Stop::new()).unwrap_err();
         assert!(matches!(
-            error.cause,
-            SendCause::Connection(hex_application::MailError::Connection {
-                cause: hex_application::ConnectionCause::Tls,
+            error,
+            SendError::Transient(SendCause::Connection(MailError::Connection {
+                cause: ConnectionCause::Tls,
                 ..
-            })
+            }))
         ));
         let stage = || peer.stages.recv_timeout(BOUND).unwrap().1;
         assert_eq!([stage(), stage()], [Stage::Greeting, Stage::Closed]);
@@ -1271,21 +1291,19 @@ fn smtp_body_write_is_bounded_and_interruptible_before_the_marker() {
             for send in sends {
                 let error = send.join().unwrap().unwrap_err();
                 assert!(start.elapsed() < Duration::from_secs(4));
-                assert_eq!(error.disposition, SendDisposition::Transient);
-                if cancel {
-                    assert!(matches!(
-                        error.cause,
-                        SendCause::Connection(hex_application::MailError::Stopped)
-                    ));
-                } else {
-                    assert!(matches!(
-                        error.cause,
-                        SendCause::Connection(hex_application::MailError::Connection {
-                            cause: hex_application::ConnectionCause::TimedOut,
+                assert!(matches!(
+                    (cancel, error),
+                    (
+                        true,
+                        SendError::Transient(SendCause::Connection(MailError::Stopped))
+                    ) | (
+                        false,
+                        SendError::Transient(SendCause::Connection(MailError::Connection {
+                            cause: ConnectionCause::TimedOut,
                             ..
-                        })
-                    ));
-                }
+                        }))
+                    )
+                ));
             }
         });
         assert!(peer.submissions.try_recv().is_err());

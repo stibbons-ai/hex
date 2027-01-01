@@ -73,36 +73,38 @@ pub trait SendDocument {
     ) -> Result<(), SendError>;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SendDisposition {
-    Transient,
-    Uncertain,
-    Unauthorized,
-    Rejected,
-}
-
 #[derive(Debug)]
 pub enum SendCause {
     Connection(MailError),
     Reply { stage: &'static str, code: u16 },
 }
 
+impl fmt::Display for SendCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Connection(error) => error.fmt(f),
+            Self::Reply { stage, code } => write!(f, "{stage}: reply {code}"),
+        }
+    }
+}
+
 #[derive(Debug)]
-pub struct SendError {
-    pub disposition: SendDisposition,
-    pub cause: SendCause,
+pub enum SendError {
+    Transient(SendCause),
+    Uncertain(SendCause),
+    Unauthorized { stage: &'static str, code: u16 },
+    Rejected { stage: &'static str, code: u16 },
 }
 
 impl fmt::Display for SendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.cause {
-            SendCause::Connection(error) => error.fmt(f)?,
-            SendCause::Reply { stage, code } => write!(f, "{stage}: reply {code}")?,
+        match self {
+            Self::Transient(cause) => cause.fmt(f),
+            Self::Uncertain(cause) => write!(f, "{cause} (acceptance uncertain)"),
+            Self::Unauthorized { stage, code } | Self::Rejected { stage, code } => {
+                SendCause::Reply { stage, code: *code }.fmt(f)
+            }
         }
-        if self.disposition == SendDisposition::Uncertain {
-            f.write_str(" (acceptance uncertain)")?;
-        }
-        Ok(())
     }
 }
 
@@ -222,14 +224,14 @@ impl ForwardDocument<'_> {
                     }
                     Ok(Some(stored)) => match self.sender.send(document, &stored.document, now) {
                         Ok(()) => ForwardingOutcome::Succeeded,
-                        Err(error) => match error.disposition {
-                            SendDisposition::Unauthorized => {
+                        Err(error) => match error {
+                            SendError::Unauthorized { .. } => {
                                 failed(Failure::Unauthorized, Some(ForwardingError::Send(error)))
                             }
-                            SendDisposition::Rejected => {
+                            SendError::Rejected { .. } => {
                                 failed(Failure::Rejected, Some(ForwardingError::Send(error)))
                             }
-                            SendDisposition::Transient | SendDisposition::Uncertain => {
+                            SendError::Transient(_) | SendError::Uncertain(_) => {
                                 retry(ForwardingError::Send(error))
                             }
                         },
@@ -289,7 +291,7 @@ mod tests {
         events: RefCell<Vec<Event>>,
         time: Cell<u64>,
         stored_at: Option<u64>,
-        send: Option<SendDisposition>,
+        send: Option<fn() -> SendError>,
         read: Read,
         refuse_count: bool,
         refuse_write: bool,
@@ -431,17 +433,19 @@ mod tests {
             assert_eq!(document.bytes.as_ref(), b"unchanged");
             self.events.borrow_mut().push(Event::Send);
             self.time.set(self.time.get() + 42);
-            match self.send {
-                None => Ok(()),
-                Some(disposition) => Err(SendError {
-                    disposition,
-                    cause: SendCause::Connection(MailError::Connection {
-                        during: "test send",
-                        cause: ConnectionCause::Closed,
-                    }),
-                }),
-            }
+            self.send.map_or(Ok(()), |error| Err(error()))
         }
+    }
+
+    fn closed() -> SendCause {
+        SendCause::Connection(MailError::Connection {
+            during: "test send",
+            cause: ConnectionCause::Closed,
+        })
+    }
+
+    fn uncertain() -> SendError {
+        SendError::Uncertain(closed())
     }
 
     #[test]
@@ -510,12 +514,15 @@ mod tests {
                 "SMTP handoff confirmed but not recorded, may be sent again",
             ),
             (
-                Some(SendDisposition::Uncertain),
+                Some(uncertain as fn() -> SendError),
                 "cannot test send: closed by the server (acceptance uncertain); retry not recorded",
             ),
             (
-                Some(SendDisposition::Unauthorized),
-                "credentials refused; cannot test send: closed by the server; failure not recorded",
+                Some(|| SendError::Unauthorized {
+                    stage: "SMTP AUTH",
+                    code: 535,
+                }),
+                "credentials refused; SMTP AUTH: reply 535; failure not recorded",
             ),
         ] {
             let fake = Fixture {
@@ -529,14 +536,14 @@ mod tests {
                 format!("{expected}: the state is in use by another process")
             );
             assert!(matches!(
-                (send, &error.outcome),
+                (send.map(|error| error()), &error.outcome),
                 (None, Some(ForwardingOutcome::Succeeded))
                     | (
-                        Some(SendDisposition::Uncertain),
+                        Some(SendError::Uncertain(_)),
                         Some(ForwardingOutcome::Retry { .. })
                     )
                     | (
-                        Some(SendDisposition::Unauthorized),
+                        Some(SendError::Unauthorized { .. }),
                         Some(ForwardingOutcome::Failed {
                             failure: ForwardingFailure::Unauthorized,
                             ..
@@ -552,12 +559,9 @@ mod tests {
 
     #[test]
     fn smtp_reply_diagnostics_name_the_protocol_once() {
-        let error = SendError {
-            disposition: SendDisposition::Unauthorized,
-            cause: SendCause::Reply {
-                stage: "SMTP AUTH",
-                code: 535,
-            },
+        let error = SendError::Unauthorized {
+            stage: "SMTP AUTH",
+            code: 535,
         };
         assert_eq!(error.to_string(), "SMTP AUTH: reply 535");
     }
@@ -569,7 +573,7 @@ mod tests {
         ];
         for (used, delay) in (0..).zip(expected) {
             let fake = Fixture {
-                send: Some(SendDisposition::Uncertain),
+                send: Some(uncertain),
                 ..Fixture::default()
             };
             let (run, result) = fake.forward(used).unwrap();
@@ -589,7 +593,7 @@ mod tests {
         let exhausted = Some(ForwardingFailure::Exhausted);
         for count in [7, 8] {
             let fake = Fixture {
-                send: Some(SendDisposition::Transient),
+                send: Some(|| SendError::Transient(closed())),
                 ..Fixture::default()
             };
             let (run, result) = fake.forward(count).unwrap();

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use hex_application::forwarding::{SendCause, SendDisposition, SendDocument, SendError};
+use hex_application::forwarding::{SendCause, SendDocument, SendError};
 use hex_application::{ConnectionCause, Document, MailError};
 use hex_domain::{DocumentId, OccurredAt};
 use mail_parser::DateTime;
@@ -244,16 +244,13 @@ impl Session<'_> {
             }
             return Ok(());
         }
-        let disposition = match code / 100 {
-            4 => SendDisposition::Transient,
-            5 if stage == AUTH => SendDisposition::Unauthorized,
-            5 => SendDisposition::Rejected,
-            _ if final_reply => SendDisposition::Uncertain,
-            _ => SendDisposition::Transient,
-        };
-        Err(SendError {
-            disposition,
-            cause: SendCause::Reply { stage, code },
+        let reply = SendCause::Reply { stage, code };
+        Err(match code / 100 {
+            4 => SendError::Transient(reply),
+            5 if stage == AUTH => SendError::Unauthorized { stage, code },
+            5 => SendError::Rejected { stage, code },
+            _ if final_reply => SendError::Uncertain(reply),
+            _ => SendError::Transient(reply),
         })
     }
 
@@ -292,13 +289,11 @@ fn transient(error: MailError) -> SendError {
 }
 
 fn wire_error(error: MailError, uncertain: bool) -> SendError {
-    SendError {
-        disposition: if uncertain {
-            SendDisposition::Uncertain
-        } else {
-            SendDisposition::Transient
-        },
-        cause: SendCause::Connection(error),
+    let cause = SendCause::Connection(error);
+    if uncertain {
+        SendError::Uncertain(cause)
+    } else {
+        SendError::Transient(cause)
     }
 }
 
@@ -432,16 +427,12 @@ mod tests {
             let stop = Stop::new();
             let (mut session, _over) = faulty(&stop, fault);
             let error = session.complete().unwrap_err();
-            let SendCause::Connection(actual) = error.cause else {
-                panic!("no reply was sent");
+            let actual = match (tried, error) {
+                (true, SendError::Uncertain(SendCause::Connection(error)))
+                | (false, SendError::Transient(SendCause::Connection(error))) => error,
+                (_, error) => panic!("unexpected error: {error:?}; socket write tried: {tried}"),
             };
             assert_eq!(format!("{actual:?}"), cause);
-            let expected = if tried {
-                SendDisposition::Uncertain
-            } else {
-                SendDisposition::Transient
-            };
-            assert_eq!(error.disposition, expected, "{cause}");
         }
     }
 
@@ -456,7 +447,7 @@ mod tests {
         });
         done.recv_timeout(TIMEOUT).unwrap();
         let error = session.complete().unwrap_err();
-        assert_eq!(error.disposition, SendDisposition::Transient);
+        assert!(matches!(error, SendError::Transient(_)));
         assert_eq!(
             error.to_string(),
             "cannot SMTP end of DATA: closed by the server"
@@ -550,7 +541,7 @@ mod tests {
             "the marker reached the peer, cut {cut}: {result:?}"
         );
         let error = result.unwrap_err();
-        assert_eq!(error.disposition, SendDisposition::Transient);
+        assert!(matches!(error, SendError::Transient(_)));
         assert_eq!(
             error.to_string(),
             "cannot SMTP end of DATA: unexpected server response"
@@ -617,7 +608,7 @@ mod tests {
                 "the marker reached the peer, cut {cut}: {result:?}"
             );
             let error = result.unwrap_err();
-            assert_eq!(error.disposition, SendDisposition::Transient);
+            assert!(matches!(error, SendError::Transient(_)));
             assert_eq!(error.to_string(), "cannot SMTP end of DATA: timed out");
             assert!(elapsed < 2 * TIMEOUT, "{elapsed:?}");
         }
@@ -701,7 +692,7 @@ mod tests {
             sent > 0 && elapsed >= TIMEOUT,
             "{sent} bytes in {elapsed:?}"
         );
-        assert_eq!(error.disposition, SendDisposition::Transient);
+        assert!(matches!(error, SendError::Transient(_)));
         assert_eq!(error.to_string(), "cannot SMTP message: timed out");
         let bound = TIMEOUT + Duration::from_secs_f64(sent as f64 / (16.0 * 1024.0));
         assert!(

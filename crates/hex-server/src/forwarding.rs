@@ -149,7 +149,7 @@ mod tests {
     use std::time::Instant;
 
     use hex_adapters::documents::SqliteDocumentStore;
-    use hex_application::forwarding::{PendingForwarding, SendCause, SendDisposition, SendError};
+    use hex_application::forwarding::{PendingForwarding, SendError};
     use hex_application::{Document, DocumentStore, LedgerError};
     use hex_domain::{DocumentId, DocumentType, IntakeId, PartPosition, RunId};
     use tempfile::TempDir;
@@ -231,12 +231,9 @@ mod tests {
             if self.accept {
                 return Ok(());
             }
-            Err(SendError {
-                disposition: SendDisposition::Unauthorized,
-                cause: SendCause::Reply {
-                    stage: "SMTP AUTH",
-                    code: 535,
-                },
+            Err(SendError::Unauthorized {
+                stage: "SMTP AUTH",
+                code: 535,
             })
         }
     }
