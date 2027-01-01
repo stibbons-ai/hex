@@ -156,6 +156,7 @@ fn a_held_tool_does_not_delay_another_conversation() {
     let ws = WsPeer::start();
     let (release, released) = std::sync::mpsc::channel();
     let released = Mutex::new(released);
+    let (hold_result, held) = std::sync::mpsc::channel();
     let peer = HttpPeer::scripted(ws.port, move |request| match request.path.as_str() {
         MODEL
             if request.body["messages"].as_array().unwrap().last().unwrap()["content"]
@@ -169,11 +170,11 @@ fn a_held_tool_does_not_delay_another_conversation() {
             ))
         }
         TOOL => {
-            released
+            let result = released
                 .lock()
                 .unwrap()
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap();
+                .recv_timeout(Duration::from_secs(5));
+            let _ = hold_result.send(result);
             Some((200, json!(OUTCOME)))
         }
         _ => None,
@@ -186,11 +187,23 @@ fn a_held_tool_does_not_delay_another_conversation() {
     peer.wait_for(TOOL, 1);
     slack.dm(USER, "QUESTION-independent", "200.000100", None);
     let posts = peer.wait_for_within(POST, 1, Duration::from_secs(4));
-    assert_eq!(posts[0].body["thread_ts"], "200.000100");
     release.send(()).unwrap();
+    held.recv_timeout(Duration::from_secs(10))
+        .expect("held tool handler must report how it resumed")
+        .expect("held tool handler must be deliberately released");
+    assert_eq!(posts[0].body["thread_ts"], "200.000100");
+    assert_eq!(
+        posts[0].body["text"],
+        "ANSWER-1 from the model: &lt;!here&gt; &amp; co"
+    );
     let posts = peer.wait_for(POST, 2);
     assert_eq!(posts[1].body["thread_ts"], ROOT);
+    assert_eq!(
+        posts[1].body["text"],
+        "ANSWER-2 from the model: &lt;!here&gt; &amp; co"
+    );
     service.stop();
+    assert_eq!(peer.seen(TOOL).len(), 1);
     assert_clean(&home.stderr());
 }
 
@@ -346,7 +359,7 @@ fn sigkill_resumes_the_first_unrecorded_step_and_reuses_tool_identity() {
         service.kill();
         assert!(
             !script.state.lock().unwrap().hold_expired,
-            "{cut:?}: verification peer hold expired before kill"
+            "{cut:?}: verification peer hold expired before the controller checked the cut"
         );
         let observed_before = counts(&http, &script, id);
         assert_eq!(observed_before, before, "{cut:?} before restart");

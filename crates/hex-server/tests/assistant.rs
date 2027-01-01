@@ -1424,18 +1424,16 @@ fn damage_freelist(home: &Home) {
 fn held_apology_or_answer_does_not_delay_another_conversation() {
     for accept_fails in [true, false] {
         let ws = WsPeer::start();
-        let (release, released) = std::sync::mpsc::channel();
+        let (release, released) = mpsc::channel();
         let released = Mutex::new(released);
+        let (hold_result, held) = mpsc::channel();
         let peer = HttpPeer::scripted(ws.port, move |request| {
             if request.path == "/api/chat.postMessage" && request.body["thread_ts"] == "1.1" {
-                assert!(
-                    released
-                        .lock()
-                        .unwrap()
-                        .recv_timeout(Duration::from_secs(8))
-                        .is_ok(),
-                    "another Conversation did not finish before the held post"
-                );
+                let result = released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(8));
+                let _ = hold_result.send(result);
                 if accept_fails {
                     return Some((200, json!({"ok":false,"error":"internal_error"})));
                 }
@@ -1460,6 +1458,11 @@ fn held_apology_or_answer_does_not_delay_another_conversation() {
         let posts = peer.wait_for_within("/api/chat.postMessage", 2, Duration::from_secs(4));
         assert_eq!(posts[1].body["thread_ts"], "2.1");
         release.send(()).unwrap();
+        held.recv_timeout(Duration::from_secs(10))
+            .expect("held post handler must report how it resumed")
+            .unwrap_or_else(|e| {
+                panic!("held post must be deliberately released (accept_fails={accept_fails}): {e}")
+            });
         service.stop();
         assert_eq!(peer.seen("/api/chat.postMessage").len(), 2);
         assert_eq!(peer.seen("/api/apps.connections.open").len(), 1);
