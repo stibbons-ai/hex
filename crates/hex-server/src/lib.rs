@@ -579,6 +579,7 @@ mod tests {
         const CHILD: &str = "HEX_TEST_CHAT_PANIC_HOOK";
         if std::env::var_os(CHILD).is_some() {
             assert!(!run_chat(|| panic!("private chat panic payload")));
+            assert!(panic::catch_unwind(|| panic!("same-thread ordinary panic")).is_err());
             assert!(
                 std::thread::spawn(|| panic!("ordinary panic payload"))
                     .join()
@@ -598,6 +599,7 @@ mod tests {
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(output.status.success(), "{stderr}");
         assert!(!stderr.contains("private chat panic payload"));
+        assert!(stderr.contains("same-thread ordinary panic"), "{stderr}");
         assert!(stderr.contains("ordinary panic payload"), "{stderr}");
     }
 
