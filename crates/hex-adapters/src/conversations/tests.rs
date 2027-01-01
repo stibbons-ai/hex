@@ -68,60 +68,10 @@ fn an_uncertain_commit_is_accepted_only_if_its_message_can_be_read() {
     ));
 }
 
-fn deny_transaction(store: &SqliteConversationStore, operation: Option<&'static &CStr>) {
-    unsafe extern "C" fn authorize(
-        denied: *mut c_void,
-        action: c_int,
-        operation: *const c_char,
-        _: *const c_char,
-        _: *const c_char,
-        _: *const c_char,
-    ) -> c_int {
-        if action == ffi::SQLITE_TRANSACTION {
-            // SAFETY: For SQLITE_TRANSACTION SQLite passes a NUL-terminated operation name.
-            let name = unsafe { CStr::from_ptr(operation) };
-            // SAFETY: The installed callback's context points to a static C-string reference.
-            if name == c"COMMIT" || name == unsafe { *denied.cast::<&CStr>() } {
-                return ffi::SQLITE_DENY;
-            }
-        }
-        ffi::SQLITE_OK
-    }
-
-    set_test_authorizer(store, authorize, operation);
-}
-
-fn set_test_authorizer<T>(
-    store: &SqliteConversationStore,
-    callback: unsafe extern "C" fn(
-        *mut c_void,
-        c_int,
-        *const c_char,
-        *const c_char,
-        *const c_char,
-        *const c_char,
-    ) -> c_int,
-    context: Option<&'static T>,
-) {
-    let connection = store.connection.lock().unwrap();
-    // SAFETY: The guard holds the live connection exclusively. If installed, the callback
-    // receives a pointer to its static context, which it only reads.
-    let result = unsafe {
-        ffi::sqlite3_set_authorizer(
-            connection.handle(),
-            context.map(|_| callback),
-            context.map_or(std::ptr::null_mut(), |context| {
-                std::ptr::from_ref(context).cast_mut().cast()
-            }),
-        )
-    };
-    assert_eq!(result, ffi::SQLITE_OK);
-}
-
 #[test]
 fn acceptance_is_undetermined_when_the_transaction_cannot_start() {
     let (_dir, store, request) = acceptance_fixture();
-    deny_transaction(&store, Some(&c"BEGIN"));
+    deny_statement(&store, Some(&(ffi::SQLITE_TRANSACTION, c"BEGIN", None)));
     assert!(matches!(
         store.accept(&request),
         Err(AcceptError::Undetermined(LedgerError::Storage {
@@ -138,12 +88,12 @@ fn a_failed_commit_without_rollback_cannot_accept_a_phantom_question() {
         let c = &request.conversation;
         let claim =
             |store: &SqliteConversationStore| store.claim(c.adapter, &c.workspace, &c.channel, &[]);
-        deny_transaction(
+        deny_statement(
             &store,
             Some(if deny_rollback {
-                &c"ROLLBACK"
+                &(ffi::SQLITE_TRANSACTION, c"ROLLBACK", None)
             } else {
-                &c"COMMIT"
+                &(ffi::SQLITE_TRANSACTION, c"COMMIT", None)
             }),
         );
         let accepted = store.accept(&request);
@@ -173,7 +123,7 @@ fn a_failed_commit_without_rollback_cannot_accept_a_phantom_question() {
             ));
         }
 
-        deny_transaction(&store, None);
+        deny_statement(&store, None);
         assert!(claim(&store).unwrap().is_none());
         assert!(store.accept(&request).unwrap());
         assert_eq!(claim(&store).unwrap().unwrap().id, request.id());
@@ -204,12 +154,18 @@ fn deny_statement(store: &SqliteConversationStore, denial: Option<&'static Denia
     ) -> c_int {
         // SAFETY: The installed callback's context points to a static Denial.
         let (denied_action, denied_table, denied_column) = unsafe { *context.cast::<Denial>() };
+        if action != denied_action || table.is_null() {
+            return ffi::SQLITE_OK;
+        }
         // SAFETY: Non-null SQLite authorizer strings are NUL-terminated for the callback.
-        if action == denied_action
-            && !table.is_null()
-            && unsafe { CStr::from_ptr(table) } == denied_table
-            && denied_column
-                .is_none_or(|name| !column.is_null() && unsafe { CStr::from_ptr(column) } == name)
+        let name = unsafe { CStr::from_ptr(table) };
+        // Fail COMMIT first so SQLite attempts the ROLLBACK under test.
+        if action == ffi::SQLITE_TRANSACTION && name == c"COMMIT"
+            || name == denied_table
+                && denied_column.is_none_or(|name| {
+                    // SAFETY: A non-null column has the same SQLite string guarantee.
+                    !column.is_null() && unsafe { CStr::from_ptr(column) } == name
+                })
         {
             ffi::SQLITE_DENY
         } else {
@@ -217,7 +173,23 @@ fn deny_statement(store: &SqliteConversationStore, denial: Option<&'static Denia
         }
     }
 
-    set_test_authorizer(store, authorize, denial);
+    let connection = store.connection.lock().unwrap();
+    // SAFETY: The guard holds the live connection exclusively. The callback, when installed,
+    // receives a pointer to the static Denial that it only reads.
+    let result = unsafe {
+        ffi::sqlite3_set_authorizer(
+            connection.handle(),
+            if denial.is_some() {
+                Some(authorize)
+            } else {
+                None
+            },
+            denial.map_or(std::ptr::null_mut(), |denial| {
+                std::ptr::from_ref(denial).cast_mut().cast()
+            }),
+        )
+    };
+    assert_eq!(result, ffi::SQLITE_OK);
 }
 
 #[test]
@@ -436,7 +408,7 @@ fn standalone_writes_cannot_succeed_inside_a_leftover_transaction() {
     store.record_failure(request.id()).unwrap();
     let mut phantom = request.clone();
     phantom.ts = MessageTs::parse("1.2").unwrap();
-    deny_transaction(&store, Some(&c"ROLLBACK"));
+    deny_statement(&store, Some(&(ffi::SQLITE_TRANSACTION, c"ROLLBACK", None)));
     let _ = store.accept(&phantom);
     assert!(!store.connection.lock().unwrap().is_autocommit());
     assert!(matches!(
@@ -448,7 +420,7 @@ fn standalone_writes_cannot_succeed_inside_a_leftover_transaction() {
         Err(LedgerError::Storage { .. })
     ));
 
-    deny_transaction(&store, None);
+    deny_statement(&store, None);
     assert_eq!(store.load(request.id()).unwrap().attempts, 0);
     store.count_attempt(request.id(), 0).unwrap();
     drop(store);
