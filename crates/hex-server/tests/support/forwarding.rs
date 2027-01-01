@@ -448,6 +448,7 @@ fn rejection_fails_one_document_but_refused_credentials_pause_one_target() {
 
 const DISABLED_HOST: &str = "disabled.invalid";
 const ENABLED_HOST: &str = "localhost";
+const RESOLVER_LOADED: &str = "(resolver loaded)\n";
 
 struct ResolverTrace {
     library: PathBuf,
@@ -500,6 +501,10 @@ impl ResolverTrace {
     fn assert_enabled_only(&self) {
         let trace = fs::read_to_string(&self.log).unwrap();
         assert!(
+            trace.starts_with(RESOLVER_LOADED),
+            "resolver observer did not load: {trace:?}"
+        );
+        assert!(
             !trace.lines().any(|name| name == DISABLED_HOST),
             "resolved disabled host: {trace:?}"
         );
@@ -532,7 +537,10 @@ fn forwarding_absent_or_disabled_never_connects_and_enabling_drains_the_backlog(
         assert!(home.status().starts_with("status running"));
         running.stop();
         let trace = fs::read_to_string(&resolver.log).unwrap();
-        assert!(trace.is_empty(), "unexpected resolver calls: {trace:?}");
+        assert_eq!(
+            trace, RESOLVER_LOADED,
+            "expected observer load only, got: {trace:?}"
+        );
         let log = fs::read_to_string(&log_path).unwrap();
         assert!(
             !log.contains("password_file"),

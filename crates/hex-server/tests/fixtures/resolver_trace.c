@@ -18,19 +18,27 @@ static const struct {
 #define trace_getaddrinfo getaddrinfo
 #endif
 
-int trace_getaddrinfo(const char *node, const char *service, const struct addrinfo *hints,
-                      struct addrinfo **result) {
+static void trace_line(const char *name) {
     const char *path = getenv("HEX_TEST_RESOLVER_TRACE");
     if (path == NULL) {
         abort();
     }
-    const char *name = node == NULL ? "(null)" : node;
     size_t length = strlen(name);
     int fd = open(path, O_WRONLY | O_APPEND);
     struct iovec line[] = {{(void *)name, length}, {"\n", 1}};
     if (fd < 0 || writev(fd, line, 2) != (ssize_t)(length + 1) || close(fd) != 0) {
         abort();
     }
+}
+
+__attribute__((constructor))
+static void trace_loaded(void) {
+    trace_line("(resolver loaded)");
+}
+
+int trace_getaddrinfo(const char *node, const char *service, const struct addrinfo *hints,
+                      struct addrinfo **result) {
+    trace_line(node == NULL ? "(null)" : node);
 
     /* Record forbidden lookups without querying external DNS, even in a break proof. */
     if (node != NULL && strcmp(node, "disabled.invalid") == 0) {
