@@ -61,19 +61,15 @@ pub(super) fn run(
                     store_error = true;
                 }
                 Ok(pending) => {
-                    for row in pending {
+                    for error in pending.iter().filter_map(|row| row.as_ref().err()) {
+                        diagnose!(
+                            "hex-server: Forwarding {target}: cannot read pending Document {error}"
+                        );
+                    }
+                    for item in pending.into_iter().flatten() {
                         if stop.is_stopped() {
                             return;
                         }
-                        let item = match row {
-                            Ok(item) => item,
-                            Err(error) => {
-                                diagnose!(
-                                    "hex-server: Forwarding {target}: cannot read pending Document {error}"
-                                );
-                                continue;
-                            }
-                        };
                         if item.due > SystemClock.now() {
                             earlier(&mut next, item.due);
                             continue;

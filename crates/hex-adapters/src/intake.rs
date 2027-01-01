@@ -310,14 +310,22 @@ impl SqliteIntakeStore {
         let Some(row) = rows.next().map_err(storage(during))? else {
             return Ok(None);
         };
-        let column = |i| row.get_ref(i).map_err(storage(during));
-        let state = decode_forwarding_state(column(3)?, column(4)?)?;
-        Ok(Some((
-            forwarding_attempt(column(0)?, column(1)?)?,
-            forwarding_due(column(2)?)?,
-            state,
-        )))
+        forwarding_row(row, 0, during).map(Some)
     }
+}
+
+fn forwarding_row(
+    row: &Row<'_>,
+    start: usize,
+    during: &'static str,
+) -> Result<(ForwardingAttempt, OccurredAt, ForwardingState), LedgerError> {
+    let column = |i: usize| row.get_ref(start + i).map_err(storage(during));
+    let state = decode_forwarding_state(column(3)?, column(4)?)?;
+    Ok((
+        forwarding_attempt(column(0)?, column(1)?)?,
+        forwarding_due(column(2)?)?,
+        state,
+    ))
 }
 
 fn decode_forwarding_state(
@@ -375,15 +383,12 @@ impl ForwardingStore for SqliteIntakeStore {
         let connection = self.connection();
         let mut statement = connection
             .prepare(
-                "SELECT h.document, f.run, f.attempts, COALESCE(f.due_at, e.occurred_at) AS due,
-                    h.rowid, f.state, f.cause, f.document IS NOT NULL
+                "SELECT h.document, h.rowid, e.occurred_at, f.document IS NOT NULL,
+                    f.run, f.attempts, f.due_at, f.state, f.cause
              FROM document_handoffs h LEFT JOIN document_events e USING (document)
              LEFT JOIN forwarding f ON f.document = h.document AND f.target = ?1
-             WHERE h.consumer = 'forwarding' AND (
-                (f.state = 'succeeded' AND f.cause IS NULL)
-                OR (f.state = 'failed' AND f.cause IN ('unauthorized', 'rejected', 'expired', 'missing', 'exhausted'))
-             ) IS NOT TRUE
-             ORDER BY due, e.rowid",
+             WHERE h.consumer = 'forwarding'
+             ORDER BY COALESCE(f.due_at, e.occurred_at), e.rowid",
             )
             .map_err(storage(during))?;
         let mut rows = statement
@@ -397,28 +402,29 @@ impl ForwardingStore for SqliteIntakeStore {
             {
                 Ok(document) => document,
                 Err(error) => {
-                    let rowid = row.get(4).map_err(storage(during))?;
+                    let rowid = row.get(1).map_err(storage(during))?;
                     pending.push(Err(PendingForwardingError::Handoff(rowid, error)));
                     continue;
                 }
             };
-            let item = || {
-                let attempt = if row.get::<_, bool>(7).map_err(storage(during))? {
-                    if decode_forwarding_state(column(5)?, column(6)?)? != ForwardingState::Pending
-                    {
-                        return Err(LedgerError::Corrupt("Forwarding state"));
-                    }
-                    Some(forwarding_attempt(column(1)?, column(2)?)?)
-                } else {
-                    None
-                };
-                Ok(PendingForwarding {
-                    document,
-                    attempt,
-                    due: forwarding_due(column(3)?)?,
-                })
+            let attempt_and_due = if row.get::<_, bool>(3).map_err(storage(during))? {
+                match forwarding_row(row, 4, during) {
+                    Ok((attempt, due, ForwardingState::Pending)) => Ok((Some(attempt), due)),
+                    Ok(_) => continue,
+                    Err(error) => Err(error),
+                }
+            } else {
+                column(2).and_then(forwarding_due).map(|due| (None, due))
             };
-            pending.push(item().map_err(|error| PendingForwardingError::Document(document, error)));
+            pending.push(
+                attempt_and_due
+                    .map(|(attempt, due)| PendingForwarding {
+                        document,
+                        attempt,
+                        due,
+                    })
+                    .map_err(|error| PendingForwardingError::Document(document, error)),
+            );
         }
         Ok(pending)
     }

@@ -1035,31 +1035,46 @@ fn an_unrecorded_forwarding_outcome_survives_reopening_beside_a_corrupt_row() {
 #[test]
 fn malformed_forwarding_fields_are_rejected_or_reported_without_row_values() {
     use hex_application::forwarding::{ForwardingStore, PendingForwarding, PendingForwardingError};
-    use hex_domain::ForwardingTarget::SevDesk;
+    use hex_domain::{ForwardingFailure, ForwardingTarget::SevDesk};
 
     let source = MailSource::new("hex", "imap.example.com", 993);
     let at = OccurredAt::from_unix_millis(10);
-    for (corruption, field) in [
-        ("attempts = 0", "Forwarding attempt count"),
-        ("attempts = 9", "Forwarding attempt count"),
-        ("due_at = -99", "Forwarding due time"),
-        ("state = 'private state'", "Forwarding state"),
-        ("state = 'failed'", "Forwarding failure"),
+    let metadata_cases = [
+        (
+            "run = x'550e8400e29b41d4a716446655440000'",
+            "Forwarding run",
+            true,
+        ),
+        ("attempts = 0", "Forwarding attempt count", false),
+        ("attempts = 9", "Forwarding attempt count", false),
+        ("due_at = -99", "Forwarding due time", false),
+    ];
+    let state_cases = [
+        ("state = 'private state'", "Forwarding state", false),
+        ("state = 'failed'", "Forwarding failure", false),
         (
             "state = 'failed', cause = 'private cause'",
             "Forwarding failure",
+            false,
         ),
-        ("cause = 'rejected'", "Forwarding state"),
+        ("cause = 'rejected'", "Forwarding state", false),
         (
             "state = 'succeeded', cause = 'rejected'",
             "Forwarding state",
+            false,
         ),
-    ] {
+    ];
+    let cases = [None, Some(None), Some(Some(ForwardingFailure::Expired))]
+        .into_iter()
+        .flat_map(|finished| metadata_cases.map(|case| (finished, case)))
+        .chain(state_cases.map(|case| (None, case)));
+    for (finished, (corruption, field, passes_checks)) in cases {
         let dir = private_dir();
         let store = SqliteIntakeStore::open(dir.path()).unwrap();
         let mail = accepted(delivery(1, 1), b"raw");
         store.accept(&source, &mail, b"raw").unwrap();
         let document = hand_off(&store, mail.intake, 1, at);
+        let run = RunId::generate();
         store
             .begin_forwarding(
                 SevDesk,
@@ -1068,23 +1083,30 @@ fn malformed_forwarding_fields_are_rejected_or_reported_without_row_values() {
                     attempt: None,
                     due: at,
                 },
-                RunId::generate(),
+                run,
                 at,
                 at,
             )
             .unwrap();
+        if let Some(failure) = finished {
+            store
+                .finish_forwarding(SevDesk, document, run, failure)
+                .unwrap();
+        }
         drop(store);
 
         let db = rusqlite::Connection::open(dir.path().join(FILE)).unwrap();
         let update = format!("UPDATE forwarding SET {corruption}");
-        let error = db.execute(&update, []).unwrap_err();
-        assert_eq!(
-            error.sqlite_error_code(),
-            Some(rusqlite::ErrorCode::ConstraintViolation),
-            "{error:?}"
-        );
-        db.pragma_update(None, "ignore_check_constraints", true)
-            .unwrap();
+        if !passes_checks {
+            let error = db.execute(&update, []).unwrap_err();
+            assert_eq!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::ConstraintViolation),
+                "{error:?}"
+            );
+            db.pragma_update(None, "ignore_check_constraints", true)
+                .unwrap();
+        }
         db.execute(&update, []).unwrap();
         drop(db);
 
@@ -1099,7 +1121,7 @@ fn malformed_forwarding_fields_are_rejected_or_reported_without_row_values() {
         assert_corrupt(&store.forwarding_state(SevDesk, document).unwrap_err());
         let rows = store.pending_forwarding(SevDesk).unwrap();
         let [Err(PendingForwardingError::Document(id, error))] = rows.as_slice() else {
-            panic!("{corruption}: expected a corrupt pending row, got {rows:?}");
+            panic!("{finished:?}, {corruption}: expected a corrupt row, got {rows:?}");
         };
         assert_eq!(*id, document);
         assert_corrupt(error);

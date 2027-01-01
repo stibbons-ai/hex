@@ -538,16 +538,26 @@ fn refused_recipient_pauses_the_target_until_restart_without_failing_the_backlog
 #[test]
 fn unreadable_forwarding_row_logs_its_document_id_and_does_not_block_its_sibling() {
     let valid_run = RunId::generate().to_bytes();
-    for (run, state, cause, field) in [
-        (*b"SENTINEL-row-val", "pending", None, "run"),
-        (valid_run, "SENTINEL-row-state", None, "state"),
-        (valid_run, "pending", Some("rejected"), "state"),
+    let v4_run = 0x550e8400e29b41d4a716446655440000_u128.to_be_bytes();
+    for (run, state, cause, field, refusal) in [
+        (*b"SENTINEL-row-val", "pending", None, "run", None),
+        (valid_run, "SENTINEL-row-state", None, "state", None),
+        (valid_run, "pending", Some("rejected"), "state", None),
+        (v4_run, "succeeded", None, "run", None),
+        (v4_run, "failed", Some("expired"), "run", None),
+        (v4_run, "pending", None, "run", Some(Stage::Auth)),
+        (v4_run, "pending", None, "run", Some(Stage::Rcpt)),
     ] {
         let (imap, home, log_path) = two_waiting_documents();
         let (store, _) = home.store(&imap);
         let rows = store.pending_forwarding(ForwardingTarget::SevDesk).unwrap();
-        let [Ok(corrupt), Ok(healthy)] = rows.as_slice() else {
+        let [Ok(first), Ok(second)] = rows.as_slice() else {
             panic!("expected two pending Documents: {rows:?}");
+        };
+        let (corrupt, healthy, due) = if refusal.is_some() {
+            (second, first, i64::MAX)
+        } else {
+            (first, second, 0)
         };
         drop(store);
         let db_path = home.path("state").join(hex_adapters::intake::FILE);
@@ -556,44 +566,57 @@ fn unreadable_forwarding_row_logs_its_document_id_and_does_not_block_its_sibling
             .unwrap();
         db.execute(
             "INSERT INTO forwarding (document, target, run, attempts, due_at, state, cause)
-             VALUES (?1, 'sevdesk', ?2, 1, 0, ?3, ?4)",
-            (corrupt.document.to_bytes(), run, state, cause),
+             VALUES (?1, 'sevdesk', ?2, 1, ?3, ?4, ?5)",
+            (corrupt.document.to_bytes(), run, due, state, cause),
         )
         .unwrap();
         drop(db);
 
-        let accepting = SmtpPeer::start(|_, _| Action::Normal);
+        let peer = SmtpPeer::start(move |_, stage| match (refusal, stage) {
+            (Some(Stage::Auth), Stage::Auth) => Action::Reply("535 SENTINEL-smtp-reply\r\n"),
+            (Some(Stage::Rcpt), Stage::Rcpt) => Action::Reply("550 SENTINEL-smtp-reply\r\n"),
+            _ => Action::Normal,
+        });
         setup(
             &home,
             &imap,
-            &target(&home, "sevdesk", accepting.port, SEV, true, 1),
+            &target(&home, "sevdesk", peer.port, SEV, true, 1),
         );
         let running = home.spawn_logged(&log_path);
-        let sent = accepting.next();
-        wait_for_log(&log_path, |log| log.contains("SMTP handoff confirmed"));
+        let outcome = match refusal {
+            Some(Stage::Auth) => "stopped until restart: credentials refused",
+            Some(Stage::Rcpt) => "paused for 10 minutes: server refused the target",
+            _ => {
+                let sent = peer.next();
+                assert_eq!(
+                    header(&sent, "Subject: hex: Document "),
+                    healthy.document.to_string()
+                );
+                "SMTP handoff confirmed"
+            }
+        };
+        wait_for_log(&log_path, |log| log.contains(outcome));
         running.stop();
-        assert_eq!(
-            header(&sent, "Subject: hex: Document "),
-            healthy.document.to_string()
-        );
         let log = fs::read_to_string(&log_path).unwrap();
+        let diagnostic = format!(
+            "cannot read pending Document {}: stored Forwarding {field} is invalid",
+            corrupt.document
+        );
         assert!(
-            log.contains(&format!(
-                "cannot read pending Document {}: stored Forwarding {field} is invalid",
-                corrupt.document
-            )),
-            "{log}"
+            log.find(&diagnostic)
+                .is_some_and(|at| at < log.find(outcome).unwrap()),
+            "{refusal:?}: {log}"
         );
         home.assert_private_log(&log, &PRIVATE);
         assert!(!log.contains("SENTINEL-row"));
-        assert_eq!(accepting.count(), 1);
+        assert_eq!(peer.count(), 1);
 
         let db = rusqlite::Connection::open(db_path).unwrap();
         let unchanged: bool = db
             .query_row(
-                "SELECT run = ?2 AND attempts = 1 AND due_at = 0 AND state = ?3 AND cause IS ?4
+                "SELECT run = ?2 AND attempts = 1 AND due_at = ?3 AND state = ?4 AND cause IS ?5
                  FROM forwarding WHERE document = ?1 AND target = 'sevdesk'",
-                (corrupt.document.to_bytes(), run, state, cause),
+                (corrupt.document.to_bytes(), run, due, state, cause),
                 |row| row.get(0),
             )
             .unwrap();
