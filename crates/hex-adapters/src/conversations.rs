@@ -394,7 +394,7 @@ impl ConversationStore for SqliteConversationStore {
                     )
                     .map_err(storage(during))?;
                 let mut rows = statement.query([message]).map_err(storage(during))?;
-                let pending = if let Some(row) = rows.next().map_err(storage(during))? {
+                if let Some(row) = rows.next().map_err(storage(during))? {
                     if !row.get::<_, bool>(5).map_err(storage(during))? {
                         return Err(LedgerError::Corrupt("turn kind"));
                     }
@@ -421,15 +421,14 @@ impl ConversationStore for SqliteConversationStore {
                     if object(&call.arguments).is_none() {
                         return Err(LedgerError::Corrupt("tool arguments"));
                     }
-                    Some(PendingCall {
+                    ChatState::AwaitingTool(PendingCall {
                         turn,
                         position,
                         call,
                     })
                 } else {
-                    None
-                };
-                ChatState::Working { turns, pending }
+                    ChatState::AwaitingModel { turns }
+                }
             }
             ("replying", true) => ChatState::Replying(None),
             ("replying", false) => {

@@ -287,51 +287,48 @@ impl<'a> AnswerChat<'a> {
         self.wait(Duration::ZERO)?;
         loop {
             let ChatProgress { attempts, state } = self.storage(|| self.store.load(message.id))?;
-            let (turns, pending) = match state {
-                ChatState::Working { turns, pending } => (turns, pending),
+            match state {
                 ChatState::Replying(Some(text)) => return self.post(message, attempts, &text),
                 ChatState::Replying(None) => {
                     self.post_apology(message, attempts);
                     return Ok(());
                 }
-            };
-            if attempts >= ATTEMPTS {
-                return Err(Halt::Failed(ChatFailure::Attempts));
-            }
-            if let Some(PendingCall {
-                turn,
-                position,
-                call,
-            }) = pending
-            {
-                let outcome = match self.descriptions.iter().position(|d| d.name == call.name) {
-                    Some(index) => self.effect(message.id, attempts, || {
-                        let id = ToolCallId::derive(message.id, turn, position);
-                        self.tools[index]
-                            .run(id, &call.arguments)
-                            .map_err(|_| ChatFailure::Tool)
-                    })?,
-                    None => ToolOutcome::Failed("This tool is not available.".into()),
-                };
-                self.storage(|| {
-                    self.store
-                        .record_outcome(message.id, turn, position, &outcome)
-                })?;
-            } else {
-                if turns >= TURNS {
-                    return Err(Halt::Failed(ChatFailure::Turns));
+                _ if attempts >= ATTEMPTS => return Err(Halt::Failed(ChatFailure::Attempts)),
+                ChatState::AwaitingTool(PendingCall {
+                    turn,
+                    position,
+                    call,
+                }) => {
+                    let outcome = match self.descriptions.iter().position(|d| d.name == call.name) {
+                        Some(index) => self.effect(message.id, attempts, || {
+                            let id = ToolCallId::derive(message.id, turn, position);
+                            self.tools[index]
+                                .run(id, &call.arguments)
+                                .map_err(|_| ChatFailure::Tool)
+                        })?,
+                        None => ToolOutcome::Failed("This tool is not available.".into()),
+                    };
+                    self.storage(|| {
+                        self.store
+                            .record_outcome(message.id, turn, position, &outcome)
+                    })?;
                 }
-                // shortcut: send complete Conversation history until #99 adds a token budget.
-                let history = self.storage(|| self.store.history(message.id))?;
-                let turn = self.effect(message.id, attempts, || {
-                    if let Err(e) = self.channel.typing(&message.conversation) {
-                        self.runtime.report(ChatEvent::TypingFailed(e));
+                ChatState::AwaitingModel { turns } => {
+                    if turns >= TURNS {
+                        return Err(Halt::Failed(ChatFailure::Turns));
                     }
-                    self.model
-                        .turn(&history, &self.descriptions)
-                        .map_err(ChatFailure::Model)
-                })?;
-                self.storage(|| self.store.record_turn(message.id, turns, &turn))?;
+                    // shortcut: send complete Conversation history until #99 adds a token budget.
+                    let history = self.storage(|| self.store.history(message.id))?;
+                    let turn = self.effect(message.id, attempts, || {
+                        if let Err(e) = self.channel.typing(&message.conversation) {
+                            self.runtime.report(ChatEvent::TypingFailed(e));
+                        }
+                        self.model
+                            .turn(&history, &self.descriptions)
+                            .map_err(ChatFailure::Model)
+                    })?;
+                    self.storage(|| self.store.record_turn(message.id, turns, &turn))?;
+                }
             }
             self.wait(Duration::ZERO)?;
         }

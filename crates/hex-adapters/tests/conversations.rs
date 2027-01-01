@@ -1077,11 +1077,7 @@ fn checkpoints_round_trip_and_terminal_failure_completes_only_pending_calls() {
                 },
             )
             .unwrap();
-        let ChatState::Working {
-            turns: 1,
-            pending: Some(pending),
-        } = store.load(first.id()).unwrap().state
-        else {
+        let ChatState::AwaitingTool(pending) = store.load(first.id()).unwrap().state else {
             panic!("expected the first pending call");
         };
         assert_eq!(
@@ -1107,11 +1103,7 @@ fn checkpoints_round_trip_and_terminal_failure_completes_only_pending_calls() {
         Err(LedgerError::Corrupt(_))
     ));
     assert_eq!(store.load(first.id()).unwrap().attempts, 4);
-    let ChatState::Working {
-        turns: 1,
-        pending: Some(pending),
-    } = progress.state
-    else {
+    let ChatState::AwaitingTool(pending) = progress.state else {
         panic!("expected one turn with a pending call")
     };
     assert_eq!(
@@ -1220,22 +1212,13 @@ fn concurrent_conversations_keep_their_own_calls_outcomes_and_attempts_across_re
             continuation: None,
         })
     };
-    let assert_pending = |state, turns, turn, position, call: &ToolCall| {
-        let ChatState::Working {
-            turns: recorded_turns,
-            pending: Some(pending),
-        } = state
-        else {
+    let assert_pending = |state, turn, position, call: &ToolCall| {
+        let ChatState::AwaitingTool(pending) = state else {
             panic!("expected pending call at ({turn}, {position}), got {state:?}");
         };
         assert_eq!(
-            (
-                recorded_turns,
-                pending.turn,
-                pending.position,
-                &pending.call
-            ),
-            (turns, turn, position, call)
+            (pending.turn, pending.position, &pending.call),
+            (turn, position, call)
         );
     };
     let a_result = ToolOutcome::Succeeded("first result".into());
@@ -1264,7 +1247,7 @@ fn concurrent_conversations_keep_their_own_calls_outcomes_and_attempts_across_re
         b_progress.attempts, 3,
         "A's outcome must not reset B's budget"
     );
-    assert_pending(b_progress.state, 1, 0, 0, &b0);
+    assert_pending(b_progress.state, 0, 0, &b0);
     store
         .record_turn(a.id(), 1, &tools(&[a1.clone(), a2.clone()]))
         .unwrap();
@@ -1272,9 +1255,9 @@ fn concurrent_conversations_keep_their_own_calls_outcomes_and_attempts_across_re
 
     let store = open();
     let a_progress = store.load(a.id()).expect("A can resume its second turn");
-    assert_pending(a_progress.state, 2, 1, 0, &a1);
+    assert_pending(a_progress.state, 1, 0, &a1);
     let b_progress = store.load(b.id()).expect("B can resume its own turn");
-    assert_pending(b_progress.state.clone(), 1, 0, 0, &b0);
+    assert_pending(b_progress.state.clone(), 0, 0, &b0);
     store.record_failure(a.id()).unwrap();
     drop(store);
 
@@ -1345,7 +1328,7 @@ fn successful_fourth_attempt_resets_the_next_steps_budget_across_reopen() {
         let progress = store.load(id).unwrap();
         assert_eq!(progress.attempts, 0, "before call {position}");
         assert!(matches!(progress.state,
-            ChatState::Working { turns: 1, pending: Some(call) }
+            ChatState::AwaitingTool(call)
                 if (call.turn, call.position) == (0, position)));
         if position == 0 {
             reserve_all(&store);
@@ -1405,10 +1388,7 @@ fn a_failed_call_insert_leaves_no_partially_recorded_turn() {
             store.load(id).unwrap(),
             ChatProgress {
                 attempts: 1,
-                state: ChatState::Working {
-                    turns: 0,
-                    pending: None
-                },
+                state: ChatState::AwaitingModel { turns: 0 },
             }
         );
         assert_eq!(
@@ -1425,7 +1405,7 @@ fn a_failed_call_insert_leaves_no_partially_recorded_turn() {
     let progress = store.load(id).unwrap();
     assert_eq!(progress.attempts, 0);
     assert!(matches!(progress.state,
-        ChatState::Working { turns: 1, pending: Some(call) }
+        ChatState::AwaitingTool(call)
             if (call.turn, call.position, call.call.provider_id.as_str()) == (0, 0, "one")));
 }
 

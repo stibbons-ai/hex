@@ -143,10 +143,10 @@ pub struct ChatProgress {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatState {
-    Working {
+    AwaitingModel {
         turns: u32,
-        pending: Option<PendingCall>,
     },
+    AwaitingTool(PendingCall),
     /// No text means to post the fixed apology, which is not a model turn.
     Replying(Option<MessageText>),
 }
