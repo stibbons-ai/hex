@@ -151,6 +151,7 @@ impl SendDocument for Smtp<'_> {
 
 fn filename<E>(name: &str, mut emit: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
     if name.len() <= 60
+        && !name.contains("=?")
         && name
             .bytes()
             .all(|b| (0x20..0x7f).contains(&b) && !matches!(b, b'"' | b'\\'))

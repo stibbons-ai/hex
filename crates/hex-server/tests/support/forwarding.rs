@@ -676,6 +676,7 @@ fn smtp_small_message_literal_and_filenames_round_trip_without_injection() {
         Some(r#"x"; filename="other.pdf"#),
         Some(r"a\b.pdf"),
         Some("café.pdf"),
+        Some("=?utf-8?B?Zm9v?=.pdf"),
         Some(long.as_str()),
         None,
     ] {
@@ -683,11 +684,6 @@ fn smtp_small_message_literal_and_filenames_round_trip_without_injection() {
         let message = peer.next();
         assert_envelope(&message, SEV, "sevdesk");
         assert!(!message.message.windows(5).any(|line| line == b"\nBcc:"));
-        if name.is_some() {
-            let raw = std::str::from_utf8(&message.message).unwrap();
-            assert!(raw.contains("\r\n filename*0*="), "{name:?}");
-            assert!(!raw.contains("filename="), "{name:?}");
-        }
         let expected = name
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{}.pdf", document_id()));
@@ -695,6 +691,11 @@ fn smtp_small_message_literal_and_filenames_round_trip_without_injection() {
             attachment(&message),
             (expected, "application/pdf".into(), PDF.to_vec())
         );
+        if name.is_some() {
+            let raw = std::str::from_utf8(&message.message).unwrap();
+            assert!(raw.contains("\r\n filename*0*="), "{name:?}");
+            assert!(!raw.contains("filename="), "{name:?}");
+        }
     }
 }
 
