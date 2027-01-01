@@ -388,7 +388,6 @@ impl SocketMode<'_> {
                         post_apologies(
                             receive,
                             || self.shutdown.wait(Duration::ZERO),
-                            API_DEADLINE,
                             Instant::now,
                             |conversation| self.apologize(conversation),
                         );
@@ -641,7 +640,6 @@ fn start_apology_worker(
 fn post_apologies(
     receive: Receiver<Conversation>,
     shutdown: impl Fn() -> bool,
-    budget: Duration,
     now: impl Fn() -> Instant,
     post: impl Fn(&Conversation),
 ) {
@@ -649,7 +647,7 @@ fn post_apologies(
     for conversation in &receive {
         if deadline.is_some() || shutdown() {
             let now = now();
-            if now >= *deadline.get_or_insert(now + budget) {
+            if now >= *deadline.get_or_insert(now + API_DEADLINE) {
                 // The receiver drops its sender on shutdown; count any last handoffs too.
                 let dropped = 1 + receive.into_iter().count();
                 diagnose!("hex-server: slack: dropped {dropped} acceptance apologies on shutdown");
@@ -803,33 +801,6 @@ mod tests {
     }
 
     #[test]
-    fn apology_worker_drops_remaining_work_after_shutdown_budget() {
-        assert_apology_diagnostic(
-            "slack::tests::apology_worker_drops_remaining_work_after_shutdown_budget",
-            "hex-server: slack: dropped 2 acceptance apologies on shutdown",
-            || {
-                let (send, receive) = sync_channel(3);
-                for root in ["1.1", "2.1", "3.1"] {
-                    send.send(apology_target(root)).unwrap();
-                }
-                drop(send);
-                let stopped = std::cell::Cell::new(false);
-                post_apologies(
-                    receive,
-                    || stopped.get(),
-                    Duration::ZERO,
-                    Instant::now,
-                    |conversation| {
-                        assert_eq!(conversation.root.as_str(), "1.1");
-                        assert!(!stopped.replace(true));
-                    },
-                );
-                assert!(stopped.get());
-            },
-        );
-    }
-
-    #[test]
     fn apology_worker_shares_one_shutdown_budget_across_posts() {
         use std::cell::{Cell, RefCell};
 
@@ -837,27 +808,43 @@ mod tests {
             "slack::tests::apology_worker_shares_one_shutdown_budget_across_posts",
             "hex-server: slack: dropped 2 acceptance apologies on shutdown",
             || {
-                let (send, receive) = sync_channel(4);
-                for root in ["1.1", "2.1", "3.1", "4.1"] {
+                let (send, receive) = sync_channel(5);
+                for root in ["1.1", "2.1", "3.1", "4.1", "5.1"] {
                     send.send(apology_target(root)).unwrap();
                 }
                 drop(send);
                 let start = Instant::now();
+                let stopped = Cell::new(false);
                 let elapsed = Cell::new(Duration::ZERO);
                 let starts = RefCell::new(Vec::new());
                 post_apologies(
                     receive,
-                    || true,
-                    Duration::from_secs(10),
+                    || stopped.get(),
                     || start + elapsed.get(),
-                    |_| {
-                        starts.borrow_mut().push(elapsed.get());
-                        elapsed.set(elapsed.get() + Duration::from_secs(6));
+                    |conversation| {
+                        let mut starts = starts.borrow_mut();
+                        starts.push((conversation.root.as_str().to_owned(), elapsed.get()));
+                        elapsed.set(match starts.len() {
+                            1 => {
+                                stopped.set(true);
+                                Duration::from_secs(20)
+                            }
+                            2 => Duration::from_millis(29_999),
+                            _ => Duration::from_secs(30),
+                        });
                     },
                 );
+                let starts = starts.into_inner();
                 assert_eq!(
-                    starts.into_inner(),
-                    [Duration::ZERO, Duration::from_secs(6)]
+                    starts
+                        .iter()
+                        .map(|(root, time)| (root.as_str(), *time))
+                        .collect::<Vec<_>>(),
+                    [
+                        ("1.1", Duration::ZERO),
+                        ("2.1", Duration::from_secs(20)),
+                        ("3.1", Duration::from_millis(29_999)),
+                    ]
                 );
             },
         );
