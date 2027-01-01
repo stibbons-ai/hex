@@ -637,6 +637,48 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_interrupts_a_failed_listing_retry() {
+        let retry = Duration::from_secs(4);
+        let bound = Duration::from_secs(2);
+        let claims = ChatClaims::default();
+        let shutdown = ShutdownSignal::install().unwrap();
+        let (listed, listing) = mpsc::channel();
+        let (send, received) = mpsc::channel();
+
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut count = 0;
+                let mut first = None;
+                let result = claims.next(&shutdown, retry, |_| {
+                    count += 1;
+                    if count == 1 {
+                        first = Some(Instant::now());
+                        let _ = listed.send(());
+                    }
+                    Err(LedgerError::InUse)
+                });
+                let _ = send.send((result.is_none(), count, first.map(|at| at.elapsed())));
+            });
+
+            let initial = listing.recv_timeout(bound);
+            // Give the worker time to enter the wait; slow scheduling only weakens the test.
+            thread::sleep(Duration::from_millis(100));
+            shutdown.raise();
+            let result = received.recv_timeout(retry + bound);
+            claims.stop();
+
+            initial.expect("first listing must run");
+            let (stopped, count, elapsed) = result.expect("shutdown must end the retry wait");
+            assert!(stopped, "shutdown must return no claim");
+            assert_eq!(count, 1, "shutdown must not relist");
+            assert!(
+                elapsed.is_some_and(|elapsed| elapsed < bound),
+                "listing backoff ignored shutdown: {elapsed:?}"
+            );
+        });
+    }
+
+    #[test]
     fn definite_duplicates_do_not_wake_idle_claims() {
         let claims = ChatClaims::default();
         let shutdown = ShutdownSignal::install().unwrap();
