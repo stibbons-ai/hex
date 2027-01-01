@@ -337,7 +337,7 @@ fn only_the_allowed_user_gets_one_answer_in_the_originating_thread() {
     let posts = peer.wait_for("/api/chat.postMessage", 3);
     assert_eq!(
         posts[2].body,
-        json!({"channel": DM, "thread_ts": "300.000100", "text": FAILURE_REPLY})
+        json!({"channel": DM, "thread_ts": "300.000100", "text": "Sorry, I could not answer that just now. Please try again in a moment."})
     );
 
     assert_eq!(

@@ -1166,7 +1166,9 @@ fn checkpoints_round_trip_and_terminal_failure_completes_only_pending_calls() {
     );
     assert_eq!(
         calls.as_slice()[1].outcome,
-        Some(ToolOutcome::Failed(UNRECORDED_OUTCOME.into()))
+        Some(ToolOutcome::Failed(
+            "No result was recorded; the call may or may not have taken effect.".into()
+        ))
     );
 
     let id = next.id();
