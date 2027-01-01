@@ -1,4 +1,6 @@
 use super::*;
+use rusqlite::ffi;
+use std::ffi::{CStr, c_char, c_int, c_void};
 
 fn acceptance_fixture() -> (tempfile::TempDir, SqliteConversationStore, ChatRequest) {
     use std::os::unix::fs::PermissionsExt;
@@ -66,10 +68,7 @@ fn an_uncertain_commit_is_accepted_only_if_its_message_can_be_read() {
     ));
 }
 
-fn deny_transaction(store: &SqliteConversationStore, operation: Option<&'static std::ffi::CStr>) {
-    use rusqlite::ffi;
-    use std::ffi::{CStr, c_char, c_int, c_void};
-
+fn deny_transaction(store: &SqliteConversationStore, operation: Option<&'static &CStr>) {
     unsafe extern "C" fn authorize(
         denied: *mut c_void,
         action: c_int,
@@ -81,8 +80,8 @@ fn deny_transaction(store: &SqliteConversationStore, operation: Option<&'static 
         if action == ffi::SQLITE_TRANSACTION {
             // SAFETY: For SQLITE_TRANSACTION SQLite passes a NUL-terminated operation name.
             let name = unsafe { CStr::from_ptr(operation) };
-            // SAFETY: The installed callback's context points to a static C string.
-            if name == c"COMMIT" || name == unsafe { CStr::from_ptr(denied.cast()) } {
+            // SAFETY: The installed callback's context points to a static C-string reference.
+            if name == c"COMMIT" || name == unsafe { *denied.cast::<&CStr>() } {
                 return ffi::SQLITE_DENY;
             }
         }
@@ -92,28 +91,28 @@ fn deny_transaction(store: &SqliteConversationStore, operation: Option<&'static 
     set_test_authorizer(store, authorize, operation);
 }
 
-fn set_test_authorizer(
+fn set_test_authorizer<T>(
     store: &SqliteConversationStore,
     callback: unsafe extern "C" fn(
-        *mut std::ffi::c_void,
-        std::ffi::c_int,
-        *const std::ffi::c_char,
-        *const std::ffi::c_char,
-        *const std::ffi::c_char,
-        *const std::ffi::c_char,
-    ) -> std::ffi::c_int,
-    context: Option<&'static std::ffi::CStr>,
+        *mut c_void,
+        c_int,
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        *const c_char,
+    ) -> c_int,
+    context: Option<&'static T>,
 ) {
-    use rusqlite::ffi;
-
     let connection = store.connection.lock().unwrap();
-    // SAFETY: The guard holds the live connection exclusively. If installed, the
-    // callback receives a pointer to a static C string.
+    // SAFETY: The guard holds the live connection exclusively. If installed, the callback
+    // receives a pointer to its static context, which it only reads.
     let result = unsafe {
         ffi::sqlite3_set_authorizer(
             connection.handle(),
             context.map(|_| callback),
-            context.map_or(std::ptr::null_mut(), |name| name.as_ptr().cast_mut().cast()),
+            context.map_or(std::ptr::null_mut(), |context| {
+                std::ptr::from_ref(context).cast_mut().cast()
+            }),
         )
     };
     assert_eq!(result, ffi::SQLITE_OK);
@@ -122,7 +121,7 @@ fn set_test_authorizer(
 #[test]
 fn acceptance_is_undetermined_when_the_transaction_cannot_start() {
     let (_dir, store, request) = acceptance_fixture();
-    deny_transaction(&store, Some(c"BEGIN"));
+    deny_transaction(&store, Some(&c"BEGIN"));
     assert!(matches!(
         store.accept(&request),
         Err(AcceptError::Undetermined(LedgerError::Storage {
@@ -142,9 +141,9 @@ fn a_failed_commit_without_rollback_cannot_accept_a_phantom_question() {
         deny_transaction(
             &store,
             Some(if deny_rollback {
-                c"ROLLBACK"
+                &c"ROLLBACK"
             } else {
-                c"COMMIT"
+                &c"COMMIT"
             }),
         );
         let accepted = store.accept(&request);
@@ -192,35 +191,143 @@ fn a_failed_commit_without_rollback_cannot_accept_a_phantom_question() {
     }
 }
 
-fn deny_update(store: &SqliteConversationStore, table: Option<&'static std::ffi::CStr>) {
-    use rusqlite::ffi;
-    use std::ffi::{CStr, c_char, c_int, c_void};
+type Denial = (c_int, &'static CStr, Option<&'static CStr>);
 
+fn deny_statement(store: &SqliteConversationStore, denial: Option<&'static Denial>) {
     unsafe extern "C" fn authorize(
         context: *mut c_void,
         action: c_int,
         table: *const c_char,
-        _: *const c_char,
+        column: *const c_char,
         _: *const c_char,
         _: *const c_char,
     ) -> c_int {
-        if action != ffi::SQLITE_UPDATE {
-            return ffi::SQLITE_OK;
-        }
-        // SAFETY: SQLite passes a NUL-terminated table name for SQLITE_UPDATE;
-        // the context points to a static C string.
-        if unsafe { CStr::from_ptr(table) == CStr::from_ptr(context.cast()) } {
+        // SAFETY: The installed callback's context points to a static Denial.
+        let (denied_action, denied_table, denied_column) = unsafe { *context.cast::<Denial>() };
+        // SAFETY: Non-null SQLite authorizer strings are NUL-terminated for the callback.
+        if action == denied_action
+            && !table.is_null()
+            && unsafe { CStr::from_ptr(table) } == denied_table
+            && denied_column
+                .is_none_or(|name| !column.is_null() && unsafe { CStr::from_ptr(column) } == name)
+        {
             ffi::SQLITE_DENY
         } else {
             ffi::SQLITE_OK
         }
     }
 
-    set_test_authorizer(store, authorize, table);
+    set_test_authorizer(store, authorize, denial);
+}
+
+#[test]
+fn acceptance_rolls_back_when_preparing_the_conversation_fails() {
+    fn snapshot(store: &SqliteConversationStore) -> [Vec<Vec<rusqlite::types::Value>>; 2] {
+        let connection = store.connection().unwrap();
+        [
+            "SELECT * FROM conversations ORDER BY id",
+            "SELECT * FROM messages ORDER BY position",
+        ]
+        .map(|sql| {
+            connection
+                .prepare(sql)
+                .unwrap()
+                .query_map([], |row| {
+                    (0..row.as_ref().column_count())
+                        .map(|column| row.get(column))
+                        .collect()
+                })
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        })
+    }
+
+    for (denial, during, existing) in [
+        (
+            &(ffi::SQLITE_INSERT, c"conversations", None),
+            "record a conversation",
+            false,
+        ),
+        (
+            &(ffi::SQLITE_READ, c"messages", Some(c"conversation")),
+            "check for orphaned messages",
+            false,
+        ),
+        (
+            &(ffi::SQLITE_READ, c"conversations", Some(c"adapter")),
+            "check for a miskeyed conversation",
+            false,
+        ),
+        (
+            &(ffi::SQLITE_READ, c"conversations", Some(c"adapter")),
+            "check the keyed conversation",
+            true,
+        ),
+    ] {
+        let (dir, store, mut request) = acceptance_fixture();
+        if existing {
+            assert!(store.accept(&request).unwrap());
+            request.ts = MessageTs::parse("1.2").unwrap();
+            request.text = MessageText::parse("follow-up question").unwrap();
+        }
+        let before = snapshot(&store);
+
+        deny_statement(&store, Some(denial));
+        let result = store.accept(&request);
+        assert!(
+            matches!(result, Err(AcceptError::Failed(LedgerError::Storage { during: actual, .. })) if actual == during),
+            "{during}: {result:?}"
+        );
+        assert!(
+            store.connection.lock().unwrap().is_autocommit(),
+            "{during}: transaction still open"
+        );
+        deny_statement(&store, None);
+        assert_eq!(snapshot(&store), before, "{during}: rows changed");
+        drop(store);
+
+        let store = SqliteConversationStore::open(dir.path()).unwrap();
+        assert_eq!(snapshot(&store), before, "{during}: reopened rows changed");
+        assert!(store.accept(&request).unwrap(), "{during}: retry rejected");
+        let [conversations, messages] = snapshot(&store);
+        assert_eq!(conversations.len(), 1, "{during}: conversation count");
+        if existing {
+            assert_eq!(conversations, before[0], "{during}: conversation changed");
+        }
+        assert_eq!(
+            messages.len(),
+            before[1].len() + 1,
+            "{during}: message count"
+        );
+        assert_eq!(
+            messages[..before[1].len()],
+            before[1],
+            "{during}: first question changed"
+        );
+        let connection = store.connection().unwrap();
+        let question: String = connection
+            .query_row(
+                "SELECT m.question FROM messages m JOIN conversations c ON m.conversation = c.id
+                 WHERE m.id = ?1 AND c.id = ?2 AND c.adapter = ?3 AND c.workspace = ?4
+                   AND c.channel = ?5 AND c.root = ?6",
+                (
+                    request.id().to_bytes(),
+                    ConversationId::derive(&request.conversation).to_bytes(),
+                    request.conversation.adapter.as_str(),
+                    request.conversation.workspace.as_str(),
+                    request.conversation.channel.as_str(),
+                    request.conversation.root.as_str(),
+                ),
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(question, request.text.as_str(), "{during}: wrong question");
+    }
 }
 
 fn assert_second_update_rolls_back(
-    table: &'static std::ffi::CStr,
+    denial: &'static Denial,
     during: &'static str,
     completed_calls: usize,
     write: impl Fn(&SqliteConversationStore, MessageId) -> Result<(), LedgerError>,
@@ -262,9 +369,9 @@ fn assert_second_update_rolls_back(
         assert_eq!(store.history(id).unwrap(), history, "history changed");
     };
 
-    deny_update(&store, Some(table));
+    deny_statement(&store, Some(denial));
     let result = write(&store, id);
-    deny_update(&store, None);
+    deny_statement(&store, None);
     assert!(
         matches!(result, Err(LedgerError::Storage { during: operation, .. }) if operation == during),
         "{result:?}"
@@ -279,36 +386,47 @@ fn assert_second_update_rolls_back(
 
 #[test]
 fn turn_is_rolled_back_when_resetting_attempts_fails() {
-    assert_second_update_rolls_back(c"messages", "record a model turn", 2, |store, id| {
-        store.record_turn(
-            id,
-            1,
-            &Turn::Tools {
-                text: None,
-                calls: ToolCalls::new(vec![ToolCall {
-                    provider_id: ProviderCallId::parse("third").unwrap(),
-                    name: "test".into(),
-                    arguments: "{}".into(),
-                }])
-                .unwrap(),
-                continuation: None,
-            },
-        )
-    });
+    assert_second_update_rolls_back(
+        &(ffi::SQLITE_UPDATE, c"messages", None),
+        "record a model turn",
+        2,
+        |store, id| {
+            store.record_turn(
+                id,
+                1,
+                &Turn::Tools {
+                    text: None,
+                    calls: ToolCalls::new(vec![ToolCall {
+                        provider_id: ProviderCallId::parse("third").unwrap(),
+                        name: "test".into(),
+                        arguments: "{}".into(),
+                    }])
+                    .unwrap(),
+                    continuation: None,
+                },
+            )
+        },
+    );
 }
 
 #[test]
 fn outcome_is_rolled_back_when_resetting_attempts_fails() {
-    assert_second_update_rolls_back(c"messages", "record a tool outcome", 1, |store, id| {
-        store.record_outcome(id, 0, 1, &ToolOutcome::Succeeded("second result".into()))
-    });
+    assert_second_update_rolls_back(
+        &(ffi::SQLITE_UPDATE, c"messages", None),
+        "record a tool outcome",
+        1,
+        |store, id| store.record_outcome(id, 0, 1, &ToolOutcome::Succeeded("second result".into())),
+    );
 }
 
 #[test]
 fn failure_is_rolled_back_when_completing_calls_fails() {
-    assert_second_update_rolls_back(c"calls", "record a chat failure", 1, |store, id| {
-        store.record_failure(id).map(drop)
-    });
+    assert_second_update_rolls_back(
+        &(ffi::SQLITE_UPDATE, c"calls", None),
+        "record a chat failure",
+        1,
+        |store, id| store.record_failure(id).map(drop),
+    );
 }
 
 #[test]
@@ -318,7 +436,7 @@ fn standalone_writes_cannot_succeed_inside_a_leftover_transaction() {
     store.record_failure(request.id()).unwrap();
     let mut phantom = request.clone();
     phantom.ts = MessageTs::parse("1.2").unwrap();
-    deny_transaction(&store, Some(c"ROLLBACK"));
+    deny_transaction(&store, Some(&c"ROLLBACK"));
     let _ = store.accept(&phantom);
     assert!(!store.connection.lock().unwrap().is_autocommit());
     assert!(matches!(
