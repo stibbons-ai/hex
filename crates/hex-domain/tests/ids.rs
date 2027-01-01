@@ -33,6 +33,10 @@ fn tool_call_identity_uses_message_and_both_positions() {
             "call_1b229dbd-e7ff-519c-8e2f-ab2bcc96d1fc",
         ),
         (
+            ToolCallId::derive(message, 0, 256),
+            "call_f16eb9ff-9a9e-5730-8a2b-fef360448c9c",
+        ),
+        (
             ToolCallId::derive(other, 0, 0),
             "call_6b33b3cb-1718-5933-b9a6-d6f668287870",
         ),
