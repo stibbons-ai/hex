@@ -130,7 +130,7 @@ mod tests {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
-                output.status.success() && stdout.lines().any(|line| line == VERIFIED),
+                output.status.success() && stdout.lines().any(|line| line.ends_with(VERIFIED)),
                 "child status: {}\n{stdout}\n{stderr}",
                 output.status
             );

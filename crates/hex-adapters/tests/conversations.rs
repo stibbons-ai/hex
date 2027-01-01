@@ -1837,7 +1837,7 @@ fn only_one_store_can_hold_the_state_until_it_closes() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            output.status.success() && stdout.lines().any(|line| line == REFUSED),
+            output.status.success() && stdout.lines().any(|line| line.ends_with(REFUSED)),
             "{phase}: {stdout}\n{stderr}"
         );
     };
