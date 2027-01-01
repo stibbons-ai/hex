@@ -1239,6 +1239,7 @@ fn stalled_conversation_does_not_block_another_and_keeps_its_messages_in_order()
     let ws = WsPeer::start();
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
     let held = gate.clone();
+    let (release_result, released) = mpsc::channel();
     let peer = HttpPeer::scripted(ws.port, move |request| {
         if request.path == "/v1/messages"
             && request.body["messages"]
@@ -1247,11 +1248,12 @@ fn stalled_conversation_does_not_block_another_and_keeps_its_messages_in_order()
                 ])
         {
             let (released, ready) = &*held;
-            let (_released, _) = ready
+            let (_released, wait) = ready
                 .wait_timeout_while(released.lock().unwrap(), Duration::from_secs(8), |ready| {
                     !*ready
                 })
                 .unwrap();
+            let _ = release_result.send(wait.timed_out());
         }
         None
     });
@@ -1263,12 +1265,18 @@ fn stalled_conversation_does_not_block_another_and_keeps_its_messages_in_order()
     peer.wait_for("/v1/messages", 1);
     slack.dm(USER, "QUESTION-same thread", "1.2", Some("1.1"));
     slack.dm(USER, "QUESTION-independent", "2.1", None);
-    let posts = peer.wait_for("/api/chat.postMessage", 1);
+    let posts = peer.wait_for_within("/api/chat.postMessage", 1, Duration::from_secs(4));
     assert_eq!(posts[0].body["thread_ts"], "2.1");
     assert_eq!(peer.seen("/v1/messages").len(), 2);
 
     *gate.0.lock().unwrap() = true;
     gate.1.notify_all();
+    assert!(
+        !released
+            .recv_timeout(Duration::from_secs(10))
+            .expect("held model handler must report how it resumed"),
+        "held model handler timed out instead of being released"
+    );
     let posts = peer.wait_for("/api/chat.postMessage", 3);
     service.stop();
     assert_eq!(
