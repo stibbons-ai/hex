@@ -3,7 +3,7 @@
 //! `cargo test --workspace` (which builds `hex-cli` too).
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -243,6 +243,7 @@ fn peer_content_is_never_logged_and_tricklers_are_bounded() {
     let home = Home::new();
     let server = home.start();
 
+    let connecting = Instant::now();
     let trickler = UnixStream::connect(home.socket()).unwrap();
     let connected = Instant::now();
     let mut writer = trickler.try_clone().unwrap();
@@ -277,12 +278,24 @@ fn peer_content_is_never_logged_and_tricklers_are_bounded() {
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let mut rest = Vec::new();
-    reader
-        .read_to_end(&mut rest)
-        .expect("service kept the trickling connection open");
+    // Linux can reset the connection when the service drops a socket with unread bytes.
+    match reader.read_to_end(&mut rest) {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::ConnectionReset => {}
+        Err(e) => panic!("service kept the trickling connection open: {e:?}"),
+    }
     assert!(rest.is_empty(), "{rest:?}");
-    let closed = connected.elapsed();
-    assert!(closed < Duration::from_secs(3), "closed after {closed:?}");
+    let closed = Instant::now();
+    let since_connecting = closed.duration_since(connecting);
+    let since_connected = closed.duration_since(connected);
+    assert!(
+        since_connecting >= Duration::from_millis(1500),
+        "closed too early after {since_connecting:?}"
+    );
+    assert!(
+        since_connected < Duration::from_secs(3),
+        "closed after {since_connected:?}"
+    );
 
     let out = server.wait();
     let stopped = signalled.elapsed();

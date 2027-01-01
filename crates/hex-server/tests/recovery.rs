@@ -291,6 +291,7 @@ fn serve(args: &[String]) -> ExitCode {
             },
             clock: &SystemClock,
         }),
+        &[],
     )
 }
 

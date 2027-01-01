@@ -214,8 +214,8 @@ pub enum CallError {
     TooLarge,
 }
 
-/// POSTs `body` as JSON with `headers` to `url`; returns the status and at most
-/// [`MAX_RESPONSE`] bytes of body.
+/// POSTs `body` as JSON with `headers` to `url`; returns the status and, only for 200,
+/// at most [`MAX_RESPONSE`] bytes of body.
 pub fn post_json(
     agent: &Agent,
     url: &str,
@@ -223,6 +223,15 @@ pub fn post_json(
     body: &serde_json::Value,
 ) -> Result<(u16, Vec<u8>), CallError> {
     let body = serde_json::to_vec(body).expect("JSON values serialize");
+    post_json_bytes(agent, url, headers, &body)
+}
+
+pub(crate) fn post_json_bytes(
+    agent: &Agent,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Result<(u16, Vec<u8>), CallError> {
     let mut request = agent
         .post(url)
         .header("content-type", "application/json; charset=utf-8");
@@ -234,8 +243,11 @@ pub fn post_json(
         ureq::Error::BodyExceedsLimit(_) => CallError::TooLarge,
         _ => CallError::Transport,
     };
-    let mut response = request.send(&body[..]).map_err(classify)?;
+    let mut response = request.send(body).map_err(classify)?;
     let status = response.status().as_u16();
+    if status != 200 {
+        return Ok((status, Vec::new()));
+    }
     let body = response
         .body_mut()
         .with_config()

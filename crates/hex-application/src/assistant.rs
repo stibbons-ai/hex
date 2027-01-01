@@ -1,15 +1,23 @@
-//! Answering an admitted message with its Conversation's durable history and suppressing
-//! duplicates. A model answer is stored before it is posted.
+//! Drive one claimed message through durable model, tool and reply steps.
 //!
 //! Admission (who may reach the assistant, from where) is decided by the channel adapter
 //! before a [`ChatRequest`] exists, so nothing here ever sees a message it may not answer.
 
+use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
+use std::time::Duration;
 
-use hex_domain::{Conversation, MessageId, MessageText, MessageTs};
+use hex_domain::{Conversation, MessageId, MessageText, MessageTs, ToolCallId};
 
 use crate::LedgerError;
+
+mod boundaries;
+pub use boundaries::{
+    ChatMessage, ChatProgress, ChatState, ClaimedMessage, Continuation, ConversationStore,
+    LanguageModel, ModelTurn, PendingCall, ProviderCallId, RecordedCall, RecordedTurn, Tool,
+    ToolCall, ToolCalls, ToolDescription, ToolOutcome, ToolUnavailable, Turn,
+};
 
 /// Replied when an answer could not be produced or stored. Never gives failure details.
 pub const FAILURE_REPLY: &str =
@@ -30,26 +38,18 @@ impl ChatRequest {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    User,
-    Assistant,
-}
+/// Fills outcomes that could not be recorded before the loop failed.
+pub const UNRECORDED_OUTCOME: &str =
+    "No result was recorded; the call may or may not have taken effect.";
 
-/// One turn, independent of channel and model provider.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChatMessage {
-    pub role: Role,
-    pub text: MessageText,
-}
+// Raising either limit requires a Conversation schema upgrade; raising ATTEMPTS also
+// requires updating the reservation predicate in the store's count_attempt.
+const ATTEMPTS: u32 = 4;
+const TURNS: u32 = 8;
+const STORE_RECOVERY: Duration = Duration::from_secs(30);
 
-pub trait ConversationStore {
-    /// Atomically records a new question and returns its Conversation's messages in
-    /// processing order, ending with this question. `None` means it was already taken.
-    fn take(&self, request: &ChatRequest) -> Result<Option<Vec<ChatMessage>>, LedgerError>;
-
-    /// Stores the answer to a taken question before it is posted.
-    fn record_answer(&self, id: MessageId, text: &MessageText) -> Result<(), LedgerError>;
+fn backoff(attempts: u32) -> Duration {
+    Duration::from_secs(3u64.pow(attempts - 1))
 }
 
 /// Why the language model gave no answer. Never carries prompt, answer or provider text.
@@ -67,12 +67,25 @@ pub enum ModelError {
     Authentication,
     /// The provider refused the request as invalid (other HTTP 4xx).
     Rejected { status: u16 },
+    /// Recorded Conversation history cannot be encoded for the provider. The label is fixed.
+    InvalidHistory(&'static str),
+    /// A tool description cannot be encoded for the provider.
+    InvalidTool,
     /// The response is not a well-formed answer.
     InvalidResponse,
     /// The answer was cut off at the configured output limit.
     Truncated,
     /// The model declined to answer.
     Refused,
+}
+
+impl ModelError {
+    pub fn is_retryable(self) -> bool {
+        matches!(
+            self,
+            Self::Timeout | Self::Transport | Self::RateLimited | Self::Unavailable { .. }
+        )
+    }
 }
 
 impl fmt::Display for ModelError {
@@ -86,6 +99,13 @@ impl fmt::Display for ModelError {
             Self::Rejected { status } => {
                 write!(f, "model provider rejected the call (HTTP {status})")
             }
+            Self::InvalidHistory(label) => {
+                write!(
+                    f,
+                    "recorded conversation cannot be sent to the model: {label}"
+                )
+            }
+            Self::InvalidTool => f.write_str("tool description cannot be sent to the model"),
             Self::InvalidResponse => f.write_str("model response is not a valid answer"),
             Self::Truncated => f.write_str("model answer was cut off at the output limit"),
             Self::Refused => f.write_str("model declined to answer"),
@@ -108,9 +128,32 @@ pub enum ChannelError {
     /// The channel answered with an unexpected HTTP status.
     Status(u16),
     /// The channel refused the call with this error code (a short, fixed identifier).
-    Refused(String),
+    Refused(&'static str),
+    /// The channel reported a failure without proving rejection (a short, fixed label).
+    Failed(&'static str),
     /// The response is not one the adapter understands.
     InvalidResponse,
+}
+
+impl ChannelError {
+    /// Describes the delivery outcome of this attempt only.
+    pub fn posting_status(&self) -> &'static str {
+        match self {
+            Self::RateLimited | Self::Status(400..=499 | 501) | Self::Refused(_) => "not posted",
+            Self::Timeout
+            | Self::Transport
+            | Self::Status(_)
+            | Self::Failed(_)
+            | Self::InvalidResponse => "posting unconfirmed",
+        }
+    }
+
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::Timeout | Self::Transport | Self::RateLimited | Self::Status(500..=599)
+        )
+    }
 }
 
 impl fmt::Display for ChannelError {
@@ -121,17 +164,13 @@ impl fmt::Display for ChannelError {
             Self::RateLimited => f.write_str("channel rate limited the call"),
             Self::Status(status) => write!(f, "channel answered HTTP {status}"),
             Self::Refused(code) => write!(f, "channel refused the call: {code}"),
+            Self::Failed(code) => write!(f, "channel failed the call: {code}"),
             Self::InvalidResponse => f.write_str("channel response not understood"),
         }
     }
 }
 
 impl Error for ChannelError {}
-
-/// Produces an answer to the last question in a Conversation.
-pub trait LanguageModel {
-    fn answer(&self, messages: &[ChatMessage]) -> Result<MessageText, ModelError>;
-}
 
 /// A messaging channel the assistant answers in.
 pub trait ChatChannel {
@@ -146,24 +185,94 @@ pub trait ChatChannel {
 }
 
 #[derive(Debug)]
-pub enum AnswerError {
+pub enum ChatFailure {
     Store(LedgerError),
     Model(ModelError),
+    Tool,
+    Post(ChannelError),
+    Attempts,
+    Turns,
 }
 
-/// What answering a nonduplicate request did. Failed replies may still have been posted.
+impl fmt::Display for ChatFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Store(e) => write!(f, "conversation storage failed: {e}"),
+            Self::Model(e) => write!(f, "no answer: {e}"),
+            Self::Tool => f.write_str("tool unavailable"),
+            Self::Post(e) => write!(f, "reply {}: {e}", e.posting_status()),
+            Self::Attempts => f.write_str("step attempts exhausted"),
+            Self::Turns => f.write_str("model turn limit reached"),
+        }
+    }
+}
+
+impl ChatFailure {
+    fn is_retryable(&self) -> bool {
+        match self {
+            Self::Model(e) => e.is_retryable(),
+            Self::Post(e) => e.is_retryable(),
+            Self::Tool => true,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug)]
-pub struct Answered {
-    pub typing_error: Option<ChannelError>,
-    /// `Err` means the fixed [`FAILURE_REPLY`] was attempted instead of a model answer.
-    pub answer: Result<(), AnswerError>,
-    pub reply: Result<(), ChannelError>,
+pub enum ChatEvent {
+    Retrying(ChatFailure),
+    Terminal(ChatFailure),
+    TypingFailed(ChannelError),
+    ReplyPosted,
+}
+
+pub trait ChatRuntime {
+    /// True if shutdown has arrived by the end of the wait (zero just checks it).
+    fn stopped(&self, wait: Duration) -> bool;
+    fn report(&self, event: ChatEvent);
+}
+
+enum Halt {
+    Stopped,
+    Failed(ChatFailure),
+}
+
+#[derive(Debug)]
+pub struct DuplicateTool(pub &'static str);
+
+impl fmt::Display for DuplicateTool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "duplicate tool name: {}", self.0)
+    }
+}
+
+impl Error for DuplicateTool {}
+
+/// Collect descriptions in dispatch order, reading each registration's metadata once.
+pub fn tool_descriptions<'a>(
+    tools: &[&'a (impl Tool + ?Sized)],
+) -> Result<Vec<&'a ToolDescription>, DuplicateTool> {
+    let mut names = HashSet::with_capacity(tools.len());
+    tools
+        .iter()
+        .map(|tool| {
+            let description = tool.description();
+            if names.insert(description.name) {
+                Ok(description)
+            } else {
+                Err(DuplicateTool(description.name))
+            }
+        })
+        .collect()
 }
 
 pub struct AnswerChat<'a> {
     store: &'a dyn ConversationStore,
     model: &'a dyn LanguageModel,
     channel: &'a dyn ChatChannel,
+    tools: &'a [&'a dyn Tool],
+    descriptions: Vec<&'a ToolDescription>,
+    runtime: &'a dyn ChatRuntime,
 }
 
 impl<'a> AnswerChat<'a> {
@@ -171,251 +280,300 @@ impl<'a> AnswerChat<'a> {
         store: &'a dyn ConversationStore,
         model: &'a dyn LanguageModel,
         channel: &'a dyn ChatChannel,
-    ) -> Self {
-        Self {
+        tools: &'a [&'a dyn Tool],
+        runtime: &'a dyn ChatRuntime,
+    ) -> Result<Self, DuplicateTool> {
+        Ok(Self {
             store,
             model,
             channel,
+            tools,
+            descriptions: tool_descriptions(tools)?,
+            runtime,
+        })
+    }
+
+    pub fn run(&self, message: &ClaimedMessage) {
+        let Err(Halt::Failed(failure)) = self.process(message) else {
+            return;
+        };
+        self.runtime.report(ChatEvent::Terminal(failure));
+        let record_failure = || self.store.record_failure(message.id);
+        let attempts = match self.storage(record_failure) {
+            Ok(attempts) => attempts,
+            Err(Halt::Stopped) => return,
+            Err(Halt::Failed(failure)) => {
+                self.runtime.report(ChatEvent::Terminal(failure));
+                let Some(attempts) = self.repair(record_failure) else {
+                    return;
+                };
+                attempts
+            }
+        };
+        self.post_apology(message, attempts);
+    }
+
+    fn process(&self, message: &ClaimedMessage) -> Result<(), Halt> {
+        self.wait(Duration::ZERO)?;
+        loop {
+            let ChatProgress { attempts, state } = self.storage(|| self.store.load(message.id))?;
+            match state {
+                ChatState::Replying(Some(text)) => return self.post(message, attempts, &text),
+                ChatState::Replying(None) => {
+                    self.post_apology(message, attempts);
+                    return Ok(());
+                }
+                _ if attempts >= ATTEMPTS => return Err(Halt::Failed(ChatFailure::Attempts)),
+                ChatState::AwaitingTool(PendingCall {
+                    turn,
+                    position,
+                    call,
+                }) => {
+                    let outcome = match self.descriptions.iter().position(|d| d.name == call.name) {
+                        Some(index) => self.effect(message.id, attempts, || {
+                            let id = ToolCallId::derive(message.id, turn, position);
+                            self.tools[index]
+                                .run(id, &call.arguments)
+                                .map_err(|_| ChatFailure::Tool)
+                        })?,
+                        None => ToolOutcome::Failed("This tool is not available.".into()),
+                    };
+                    self.storage(|| {
+                        self.store
+                            .record_outcome(message.id, turn, position, &outcome)
+                    })?;
+                }
+                ChatState::AwaitingModel { turns } => {
+                    if turns >= TURNS {
+                        return Err(Halt::Failed(ChatFailure::Turns));
+                    }
+                    // shortcut: send complete Conversation history until #99 adds a token budget.
+                    let history = self.storage(|| self.store.history(message.id))?;
+                    let turn = self.effect(message.id, attempts, || {
+                        if let Err(e) = self.channel.typing(&message.conversation) {
+                            self.runtime.report(ChatEvent::TypingFailed(e));
+                        }
+                        self.model
+                            .turn(&history, &self.descriptions)
+                            .map_err(ChatFailure::Model)
+                    })?;
+                    self.storage(|| self.store.record_turn(message.id, turns, &turn))?;
+                }
+            }
+            self.wait(Duration::ZERO)?;
         }
     }
 
-    /// `None` indicates a duplicate, ignored without typing or a reply.
-    pub fn answer(&self, request: &ChatRequest) -> Option<Answered> {
-        let mut typing_error = None;
-        let result = match self.store.take(request) {
-            Ok(None) => return None,
-            Err(e) => Err(AnswerError::Store(e)),
-            Ok(Some(messages)) => {
-                typing_error = self.channel.typing(&request.conversation).err();
-                // shortcut: send the complete history until #99 adds a token budget.
-                self.model
-                    .answer(&messages)
-                    .map_err(AnswerError::Model)
-                    .and_then(|text| {
-                        self.store
-                            .record_answer(request.id(), &text)
-                            .map_err(AnswerError::Store)?;
-                        Ok(text)
-                    })
+    fn post_apology(&self, message: &ClaimedMessage, mut attempts: u32) {
+        let apology = failure_reply();
+        loop {
+            match self.post(message, attempts, &apology) {
+                Ok(()) | Err(Halt::Stopped) => return,
+                Err(Halt::Failed(failure)) => self.runtime.report(ChatEvent::Terminal(failure)),
             }
-        };
-        let (answer, text) = match result {
-            Ok(text) => (Ok(()), text),
-            Err(e) => (
-                Err(e),
-                MessageText::parse(FAILURE_REPLY).expect("a valid fixed reply"),
-            ),
-        };
-        Some(Answered {
-            typing_error,
-            answer,
-            reply: self.channel.reply(&request.conversation, &text),
-        })
+            let Some(used) = self.repair(|| self.store.record_failure(message.id)) else {
+                return;
+            };
+            attempts = used;
+        }
+    }
+
+    fn post(
+        &self,
+        message: &ClaimedMessage,
+        attempts: u32,
+        text: &MessageText,
+    ) -> Result<(), Halt> {
+        match self.effect(message.id, attempts, || {
+            self.channel
+                .reply(&message.conversation, text)
+                .map_err(ChatFailure::Post)
+        }) {
+            Ok(()) => self.runtime.report(ChatEvent::ReplyPosted),
+            Err(failure @ Halt::Failed(ChatFailure::Store(_))) => return Err(failure),
+            Err(Halt::Failed(failure)) => self.runtime.report(ChatEvent::Terminal(failure)),
+            Err(Halt::Stopped) => return Err(Halt::Stopped),
+        }
+        self.close(message.id);
+        Ok(())
+    }
+
+    fn close(&self, id: MessageId) {
+        if let Err(Halt::Failed(failure)) = self.storage(|| self.store.close(id)) {
+            self.runtime.report(ChatEvent::Terminal(failure));
+            let _ = self.repair(|| self.store.close(id));
+        }
+    }
+
+    fn repair<T>(&self, mut write: impl FnMut() -> Result<T, LedgerError>) -> Option<T> {
+        while !self.runtime.stopped(STORE_RECOVERY) {
+            match write() {
+                Ok(value) => return Some(value),
+                Err(e) => self
+                    .runtime
+                    .report(ChatEvent::Retrying(ChatFailure::Store(e))),
+            }
+        }
+        None
+    }
+
+    fn wait(&self, duration: Duration) -> Result<(), Halt> {
+        if self.runtime.stopped(duration) {
+            Err(Halt::Stopped)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn effect<T>(
+        &self,
+        id: MessageId,
+        used: u32,
+        mut attempt: impl FnMut() -> Result<T, ChatFailure>,
+    ) -> Result<T, Halt> {
+        if used >= ATTEMPTS {
+            return Err(Halt::Failed(ChatFailure::Attempts));
+        }
+        for previous in used..ATTEMPTS {
+            self.wait(if previous == 0 {
+                Duration::ZERO
+            } else {
+                backoff(previous)
+            })?;
+            self.storage(|| self.store.count_attempt(id, previous))?;
+            match attempt() {
+                Ok(value) => return Ok(value),
+                Err(failure) if previous + 1 == ATTEMPTS || !failure.is_retryable() => {
+                    return Err(Halt::Failed(failure));
+                }
+                Err(failure) => self.runtime.report(ChatEvent::Retrying(failure)),
+            }
+        }
+        unreachable!("the last attempt returns")
+    }
+
+    fn storage<T>(&self, mut write: impl FnMut() -> Result<T, LedgerError>) -> Result<T, Halt> {
+        for attempt in 1..=ATTEMPTS {
+            match write() {
+                Ok(value) => return Ok(value),
+                Err(e) if attempt == ATTEMPTS => return Err(Halt::Failed(ChatFailure::Store(e))),
+                Err(e) => {
+                    self.runtime
+                        .report(ChatEvent::Retrying(ChatFailure::Store(e)));
+                    self.wait(backoff(attempt))?;
+                }
+            }
+        }
+        unreachable!("the last attempt returns")
+    }
+}
+
+pub fn failure_reply() -> MessageText {
+    MessageText::parse(FAILURE_REPLY).expect("a valid fixed reply")
+}
+
+#[cfg(test)]
+#[test]
+fn reply_diagnostic_distinguishes_rejection_from_an_unconfirmed_post() {
+    for (error, expected, retryable) in [
+        (
+            ChannelError::Transport,
+            "posting unconfirmed: channel unreachable",
+            true,
+        ),
+        (
+            ChannelError::Timeout,
+            "posting unconfirmed: channel call timed out",
+            true,
+        ),
+        (
+            ChannelError::RateLimited,
+            "not posted: channel rate limited the call",
+            true,
+        ),
+        (
+            ChannelError::Status(204),
+            "posting unconfirmed: channel answered HTTP 204",
+            false,
+        ),
+        (
+            ChannelError::Status(302),
+            "posting unconfirmed: channel answered HTTP 302",
+            false,
+        ),
+        (
+            ChannelError::Status(303),
+            "posting unconfirmed: channel answered HTTP 303",
+            false,
+        ),
+        (
+            ChannelError::Status(400),
+            "not posted: channel answered HTTP 400",
+            false,
+        ),
+        (
+            ChannelError::Status(404),
+            "not posted: channel answered HTTP 404",
+            false,
+        ),
+        (
+            ChannelError::Status(499),
+            "not posted: channel answered HTTP 499",
+            false,
+        ),
+        (
+            ChannelError::Status(500),
+            "posting unconfirmed: channel answered HTTP 500",
+            true,
+        ),
+        (
+            ChannelError::Status(501),
+            "not posted: channel answered HTTP 501",
+            true,
+        ),
+        (
+            ChannelError::Status(502),
+            "posting unconfirmed: channel answered HTTP 502",
+            true,
+        ),
+        (
+            ChannelError::Status(503),
+            "posting unconfirmed: channel answered HTTP 503",
+            true,
+        ),
+        (
+            ChannelError::Refused("channel_not_found"),
+            "not posted: channel refused the call: channel_not_found",
+            false,
+        ),
+        (
+            ChannelError::Failed("internal_error"),
+            "posting unconfirmed: channel failed the call: internal_error",
+            false,
+        ),
+        (
+            ChannelError::Failed("unknown"),
+            "posting unconfirmed: channel failed the call: unknown",
+            false,
+        ),
+        (
+            ChannelError::Failed("service_unavailable"),
+            "posting unconfirmed: channel failed the call: service_unavailable",
+            false,
+        ),
+        (
+            ChannelError::InvalidResponse,
+            "posting unconfirmed: channel response not understood",
+            false,
+        ),
+    ] {
+        assert_eq!(error.is_retryable(), retryable, "{error:?}");
+        assert_eq!(
+            ChatFailure::Post(error).to_string(),
+            format!("reply {expected}")
+        );
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::cell::RefCell;
-
-    use hex_domain::{ChatAdapter, ChatId};
-
-    use super::*;
-
-    #[derive(Default)]
-    struct Peer {
-        effects: RefCell<Vec<&'static str>>,
-        replies: RefCell<Vec<(Conversation, MessageText)>>,
-        history: RefCell<Vec<ChatMessage>>,
-        duplicate: bool,
-        take_error: bool,
-        record_error: bool,
-        model_error: bool,
-        typing_error: bool,
-    }
-
-    impl ConversationStore for Peer {
-        fn take(&self, request: &ChatRequest) -> Result<Option<Vec<ChatMessage>>, LedgerError> {
-            self.effects.borrow_mut().push("take");
-            if self.take_error {
-                return Err(LedgerError::InUse);
-            }
-            if self.duplicate {
-                return Ok(None);
-            }
-            let mut history = self.history.borrow_mut();
-            history.push(ChatMessage {
-                role: Role::User,
-                text: request.text.clone(),
-            });
-            Ok(Some(history.clone()))
-        }
-
-        fn record_answer(&self, id: MessageId, text: &MessageText) -> Result<(), LedgerError> {
-            self.effects.borrow_mut().push("record");
-            assert_eq!(id, request().id());
-            if self.record_error {
-                return Err(LedgerError::InUse);
-            }
-            self.history.borrow_mut().push(ChatMessage {
-                role: Role::Assistant,
-                text: text.clone(),
-            });
-            Ok(())
-        }
-    }
-
-    impl LanguageModel for Peer {
-        fn answer(&self, messages: &[ChatMessage]) -> Result<MessageText, ModelError> {
-            self.effects.borrow_mut().push("model");
-            assert_eq!(messages, self.history.borrow().as_slice());
-            if self.model_error {
-                Err(ModelError::Unavailable { status: 503 })
-            } else {
-                Ok(MessageText::parse("an answer").unwrap())
-            }
-        }
-    }
-
-    impl ChatChannel for Peer {
-        fn typing(&self, _: &Conversation) -> Result<(), ChannelError> {
-            self.effects.borrow_mut().push("typing");
-            if self.typing_error {
-                Err(ChannelError::Refused("not_supported".into()))
-            } else {
-                Ok(())
-            }
-        }
-
-        fn reply(
-            &self,
-            conversation: &Conversation,
-            text: &MessageText,
-        ) -> Result<(), ChannelError> {
-            self.effects.borrow_mut().push("reply");
-            self.replies
-                .borrow_mut()
-                .push((conversation.clone(), text.clone()));
-            Ok(())
-        }
-    }
-
-    fn request() -> ChatRequest {
-        ChatRequest {
-            conversation: Conversation {
-                adapter: ChatAdapter::new("test"),
-                workspace: ChatId::parse("T1").unwrap(),
-                channel: ChatId::parse("D1").unwrap(),
-                root: MessageTs::parse("1.000100").unwrap(),
-            },
-            ts: MessageTs::parse("1.000200").unwrap(),
-            text: MessageText::parse("question").unwrap(),
-        }
-    }
-
-    fn reply_is(peer: &Peer, expected: &str) {
-        assert_eq!(
-            *peer.replies.borrow(),
-            [(
-                request().conversation,
-                MessageText::parse(expected).unwrap()
-            )]
-        );
-    }
-
-    #[test]
-    fn a_failed_typing_indication_does_not_block_the_recorded_answer() {
-        let peer = Peer {
-            typing_error: true,
-            ..Peer::default()
-        };
-        let outcome = AnswerChat::new(&peer, &peer, &peer)
-            .answer(&request())
-            .unwrap();
-        assert_eq!(
-            outcome.typing_error,
-            Some(ChannelError::Refused("not_supported".into()))
-        );
-        assert!(outcome.answer.is_ok());
-        assert_eq!(
-            *peer.effects.borrow(),
-            ["take", "typing", "model", "record", "reply"]
-        );
-        reply_is(&peer, "an answer");
-    }
-
-    #[test]
-    fn duplicate_has_no_effect_after_take() {
-        let peer = Peer {
-            duplicate: true,
-            ..Peer::default()
-        };
-        assert!(
-            AnswerChat::new(&peer, &peer, &peer)
-                .answer(&request())
-                .is_none()
-        );
-        assert_eq!(*peer.effects.borrow(), ["take"]);
-    }
-
-    #[test]
-    fn a_take_failure_posts_only_the_apology_without_calling_the_model() {
-        let peer = Peer {
-            take_error: true,
-            ..Peer::default()
-        };
-        let outcome = AnswerChat::new(&peer, &peer, &peer)
-            .answer(&request())
-            .unwrap();
-        assert!(matches!(
-            outcome.answer,
-            Err(AnswerError::Store(LedgerError::InUse))
-        ));
-        assert_eq!(*peer.effects.borrow(), ["take", "reply"]);
-        reply_is(&peer, FAILURE_REPLY);
-    }
-
-    #[test]
-    fn an_answer_that_cannot_be_recorded_is_not_posted() {
-        let peer = Peer {
-            record_error: true,
-            ..Peer::default()
-        };
-        let outcome = AnswerChat::new(&peer, &peer, &peer)
-            .answer(&request())
-            .unwrap();
-        assert!(matches!(
-            outcome.answer,
-            Err(AnswerError::Store(LedgerError::InUse))
-        ));
-        assert_eq!(
-            *peer.effects.borrow(),
-            ["take", "typing", "model", "record", "reply"]
-        );
-        reply_is(&peer, FAILURE_REPLY);
-    }
-
-    #[test]
-    fn a_model_failure_keeps_the_question_and_posts_only_the_apology() {
-        let peer = Peer {
-            model_error: true,
-            ..Peer::default()
-        };
-        let outcome = AnswerChat::new(&peer, &peer, &peer)
-            .answer(&request())
-            .unwrap();
-        assert!(matches!(
-            outcome.answer,
-            Err(AnswerError::Model(ModelError::Unavailable { status: 503 }))
-        ));
-        assert_eq!(*peer.effects.borrow(), ["take", "typing", "model", "reply"]);
-        assert_eq!(
-            *peer.history.borrow(),
-            [ChatMessage {
-                role: Role::User,
-                text: request().text
-            }]
-        );
-        reply_is(&peer, FAILURE_REPLY);
-    }
-}
+mod tests;

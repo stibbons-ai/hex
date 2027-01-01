@@ -5,7 +5,7 @@ What runs today is [hex-sync](crates/hex-sync/README.md): it moves filed Documen
 Outbox into the Archive, one way and additively. The V1 service ([#76](https://github.com/stibbons-ai/hex/issues/76))
 answers local status queries ([Run the service](#run-the-service)). When configured, it
 durably accepts mail from INBOX and extracts eligible Documents ([Accept mail](#accept-mail)),
-and answers Daniel's Slack direct messages with a language model
+and durably answers Daniel's Slack direct messages with a language model
 ([Slack assistant](#slack-assistant)).
 
 ## What it does
@@ -127,9 +127,9 @@ Exit codes: `0` stopped by signal (`hex-server`) or success (`hex-cli`), `1` fai
 With `[slack]` and `[model]` set, the service handles direct messages from one allowed Slack
 user and attempts one final, non-streamed reply in the originating thread. It connects out to
 Slack over Socket Mode, so nothing listens on the network. Each DM root and its replies
-form a separate Conversation, with history that survives restarts. Edits are ignored, as are
-redeliveries of recorded questions. Tool use and message recovery are not available yet
-([#98](https://github.com/stibbons-ai/hex/issues/98)).
+form a separate Conversation. Accepted messages resume after restart; edits and redeliveries
+of recorded questions are ignored. The loop can run tools, but none are enabled in production
+([#102](https://github.com/stibbons-ai/hex/issues/102)).
 
 1. Create a Slack app in the one workspace hex serves ([Using Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode)),
    from this manifest:
@@ -175,10 +175,24 @@ redeliveries of recorded questions. Tool use and message recovery are not availa
 - Fail closed: missing or malformed settings or credentials stop the service at startup.
   Startup checks credential format, not whether the provider accepts the credentials.
   `allowed_users` must list exactly one user, and `main_channel` must be a direct message.
-- Slack envelopes with a readable ID are acknowledged before event handling. Only a plain
-  message from that user, in the `main_channel` DM in the configured workspace, can reach
-  the model. Other events (other users, channels, bots, edits and other workspaces) are neither
-  queued nor sent to the model. Denials log the reason, not the content. The model gets `&`,
+- Hex accepts new questions only from that user, as plain messages in the `main_channel` DM in
+  the configured workspace. Hex checks for a duplicate before acknowledging and commits a new
+  question before acknowledging it. If the duplicate check cannot be completed, hex logs it
+  without acknowledging or apologising. By default, Slack redelivers up to three times within
+  a few minutes. Slack's [Delayed Events setting](https://docs.slack.dev/apis/events-api/#delayed-events-retry)
+  adds hourly retries for 24 hours. If a new question fails acceptance after the check, hex
+  makes one best-effort apology attempt in the original thread only after sending the
+  acknowledgement. If sending it fails, hex skips the apology, reconnects and relies on
+  Slack's redelivery.
+  A separate worker posts these apologies, with up to 1024 waiting. Overflow is dropped and
+  logged. At shutdown, the worker drops and logs apologies not started within 10 seconds of
+  first seeing shutdown between posts. If the worker is unavailable, the receiver posts
+  directly, which can delay later acknowledgements by up to 10 seconds per apology. If both
+  commit and verification fail, Slack may receive the apology and later an answer if the
+  question did commit.
+  New events from other users, channels, bots and workspaces, and edits, are neither stored
+  nor sent to the model.
+  Denials log the reason, not the content. The model gets `&`,
   `<` and `>` as typed (Slack's `&amp;`, `&lt;` and `&gt;` decoded); mentions and links stay in
   Slack's `<…>` form. Text over 40,000 bytes after decoding is also dropped without a reply,
   even if it fits Slack's character limit.
@@ -187,28 +201,52 @@ redeliveries of recorded questions. Tool use and message recovery are not availa
   lengthens text; an answer that then exceeds Slack's 40,000-character limit (counted as
   UTF-16 code units, so an emoji counts two) is cut at a whole character and ends with
   "[Answer truncated: too long for Slack.]", still in one message.
-- Questions taken for processing and model answers are stored in `<state>/conversations.sqlite`
-  (mode 600) until deleted. The model gets the full history of the current Conversation only.
-  If that history grows too long for the model, hex posts the apology; start a new Conversation
-  ([#99](https://github.com/stibbons-ai/hex/issues/99)). Denied or dropped events are not stored.
-  The log never holds message text, answers, tokens, the Socket Mode URL or provider error bodies.
-  If any store was switched to SQLite's WAL mode, stop hex and back up the store with its `-wal`
-  file, or use SQLite's `.backup` command.
-- While answering, the service asks Slack to show "is thinking…" in the thread
-  (`assistant.threads.setStatus`), at most 3 seconds. Refusal or timeout does not stop the
-  model call or reply attempt. If storage or the model fails, hex attempts to post a fixed
-  apology instead. A model answer is stored before posting; the apology is not part of history.
-- At most one model call per message, at most 120 seconds, `max_tokens` output (default 1024); a cut-off
-  answer counts as a failure. Requests are answered one at a time; at most 16 wait, and further
-  ones are dropped (logged). Slack Web API calls are bounded to 10 seconds, and opening a Socket
-  Mode connection (name lookup, TLS and handshake together) too; a silent connection is pinged
-  after 30 seconds and replaced after 60, reconnecting with backoff up to 30 seconds.
-- Messages that arrive while the service is down, and requests still waiting at shutdown,
-  are not answered. If the service dies after recording a question but before answering,
-  the question stays in history and a redelivery is ignored; ask again in a new message.
-  A request already being answered can take about 133 seconds to finish
-  (typing, model and post timeouts); a process supervisor may stop it sooner. A reply whose
-  post timed out may still have been posted.
+- Accepted questions, model turns, tool arguments and results, and provider continuation data
+  (including thinking blocks and signatures) are retained in `<state>/conversations.sqlite`
+  (mode 600). Logs contain outcomes, not chat content, continuation data, credentials or provider
+  error bodies. A v1 file upgrades in one transaction and keeps its history. Before the first
+  start with v2, stop hex and back up the v1 file together with its `-wal` file, if present,
+  or use SQLite's `.backup` command. The previous binary refuses a v2 file; to roll back,
+  restore the v1 backup. Ask old unanswered questions again in new messages. A foreign
+  schema is refused unchanged.
+- Up to four Conversations progress independently; messages within one Conversation run in
+  acceptance order. There is no 16-message waiting limit. The model gets that Conversation's
+  history through the current question only. If that history grows too long, start a new
+  Conversation ([#99](https://github.com/stibbons-ai/hex/issues/99)).
+- Before each model call, hex tries to show "is thinking…" in the thread for at most 3 seconds.
+  Each model call has a 120-second deadline and the configured `max_tokens` output limit
+  (default 1024). A message can have up to eight model turns. Tool calls in each turn run in
+  order. Transient errors allow up to four attempts per step, counted before the attempt, with
+  waits of 1, 3 and 9 seconds. Slack Web API calls have a 10-second deadline. Socket Mode
+  uses one such call to get a connection URL, then has a separate 10-second deadline for
+  connecting and completing the WebSocket handshake. A silent connection is pinged after
+  30 seconds and replaced after 60, reconnecting with backoff up to 30 seconds.
+- Startup resumes accepted work for the configured workspace and channel without waiting for
+  redelivery. Other pending Conversations stay untouched. Changing only `allowed_users`
+  affects new messages; after restart, already accepted questions from the previous user
+  are still answered in the same DM. Hex skips a pending message if its ID, or its
+  Conversation's root or ID, is invalid, or the Conversation row is missing. Hex
+  reports the first blocked message of each such thread once per start and leaves it unchanged;
+  later messages in the thread wait behind it. Hex refuses new questions if an existing thread's
+  row is missing, has the wrong ID, or the ID points to a different thread. It attempts one
+  apology, which might not arrive.
+  Hex does not repeat recorded model turns or tool outcomes. An unrecorded attempt may repeat,
+  including a reply Slack received just before timeout or termination. If hex stops between every reservation
+  and send, no reply reaches Slack. Messages that never reached hex and are not redelivered
+  by Slack are not recovered. If the duplicate check keeps failing through Slack's retries,
+  a new question is lost without a reply; only the log shows the failure.
+- A terminal model, tool or storage failure before posting selects a fixed in-thread apology,
+  not part of history. A terminal posting failure is logged and the message is closed.
+  A post that returns a channel error logs “not posted” for a definite rejection or
+  “posting unconfirmed” when delivery is uncertain. A panic while processing a claimed
+  message logs only “step panicked”. Storage retries repeat the write, not the model or tool.
+  If hex cannot record the failure or reserve a posting attempt, it posts no apology until
+  storage recovers and it can count the attempt.
+  If hex stops before recording the failure, it resumes from the last saved step on restart
+  and may not need to apologise.
+  A panicking step waits 30 seconds, then the usual 1, 3 or 9 seconds for an attempt already
+  counted, under the same attempt limit. An already attempted post is not repeated in the
+  same process just because closing the message fails.
 - Calls use the system's trusted root certificates, no proxy and no redirects. `api_base`
   overrides exist for local verification peers and accept plain `http` only to loopback.
 
@@ -285,7 +323,7 @@ extension; without `MOVE` nothing is moved and the service keeps reporting why.
   there is eligible for retry, after the same delay or a restart. An already recorded delivery
   is only moved, not fetched or accepted again. Accepted mail put back in INBOX under new
   delivery coordinates is fetched to identify it, then moved without another Intake.
-- Each state store initializes only a zero-byte file and requires its expected schema version,
+- Each mail store initializes only a zero-byte file and requires its expected schema version,
   apart from the Document store upgrade below. Refusal writes no database or WAL bytes, except
   that SQLite may roll back an interrupted rollback-journal transaction while opening the file.
   Hex requires `intake.sqlite` version 4.
@@ -358,7 +396,7 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
 - Every service dependency, including service to service inside Application, is a trait; data stays concrete.
 - Borrow first, `Box` for exclusive ownership, `Arc` only for necessary sharing; dependency injection never imposes `'static`, `Send` or `Sync`.
 - Business logic is synchronous. Isolate justified async, and bound every external operation and retry.
-- The Server crate wires services with plain constructors, no DI container ([ADR 0010](docs/adr/0010-v1-composes-services-explicitly-without-shaku.md)). Runtime, engine and model-client choices are left to spikes.
+- The Server crate wires services with plain constructors, no DI container ([ADR 0010](docs/adr/0010-v1-composes-services-explicitly-without-shaku.md)). The assistant checkpoints its loop in SQLite ([ADR 0013](docs/adr/0013-checkpoint-assistant-work-in-sqlite.md)).
 - IDs, dates, addresses and paths are validated, distinct newtypes, also on decode and persistence reads. Share repeated ID behaviour with a small declarative macro; no aliases, no raw UUIDs.
 - Give each internal UUID type an explicit, unique prefix that survives Rust renames. The macro uses `<prefix>_<canonical UUID>` (e.g. `doc_550e8400-e29b-51d4-a716-446655440000`) for `Display` and serialization, and includes it in `Debug`. `FromStr` and deserialization must round-trip that form and reject missing or wrong prefixes.
 - Bind UUIDs directly to native UUID columns or 16-byte SQLite BLOBs. Keep prefixes out of database keys and UUIDv5 inputs; never derive either from formatted or serialized IDs.
@@ -379,14 +417,14 @@ Design and testing rules for humans and agents. [#76](https://github.com/stibbon
   ```
 
   `cargo test --workspace` builds both binaries for the service walkthrough (`crates/hex-server/tests/walkthrough.rs`).
-  It also runs the assistant walkthrough (`crates/hex-server/tests/assistant.rs`): the service
-  against loopback peers playing Socket Mode, the Slack Web API and the model provider. Denied events
-  are not stored and leak nothing. Replies use only their own Conversation's history, including
-  after SIGKILL and restart; redeliveries and edits have no effect, even when the interrupted
-  question has no answer. The walkthrough also covers missing or non-private state, a failed
-  answer write, refused or stalled typing, a failing model and Slack reconnects.
-  It also runs the kill-and-recover walkthrough (`crates/hex-server/tests/recovery.rs`): its test
-  binary runs itself as a verification-only service, composed by `hex_server::run` with the SQLite
+  The assistant walkthrough (`crates/hex-server/tests/assistant.rs`) drives the service
+  through loopback peers for Socket Mode, the Slack Web API and Anthropic. It covers denial,
+  deduplication, independent Conversations, ordering, retries, storage failure, privacy and
+  reconnects. `crates/hex-server/tests/chat_recovery.rs` runs itself as a verification-only
+  service with a tool, kills it during model, tool and reply steps, and checks reuse of recorded
+  work and stable tool identity after restart. These tests do not exercise power-loss survival.
+  The operations kill-and-recover walkthrough (`crates/hex-server/tests/recovery.rs`) runs its test
+  binary as a verification-only service, composed by `hex_server::run` with the SQLite
   operation ledger, and as a verification-only CLI that sends every start over the control socket.
   The walkthrough records one success, accepts another operation, then kills the service after
   that acceptance commits and before dispatch. Restarting on the same state without a new request

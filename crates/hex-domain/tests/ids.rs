@@ -5,7 +5,7 @@ use std::str::FromStr;
 
 use hex_domain::{
     ChatAdapter, ChatId, Conversation, ConversationId, DocumentId, EventId, IdError, IntakeId,
-    MessageId, MessageTs, OperationId, OperationName, PREFIXES, PartPosition, RunId,
+    MessageId, MessageTs, OperationId, OperationName, PREFIXES, PartPosition, RunId, ToolCallId,
 };
 
 const RUN: &str = "run_01890a5d-ac96-774b-bcce-b302099a8057";
@@ -16,6 +16,44 @@ const BRAVO: &str = "op_38be927e-152a-50ac-8e7d-023a761a7236";
 
 const CONVERSATION: &str = "conv_60f12063-a0a4-5b63-805d-9f13430f5dcd";
 const MESSAGE: &str = "msg_40b9019a-6217-5f58-ab58-e589a246d1a0";
+
+#[test]
+fn tool_call_identity_uses_message_and_both_positions() {
+    let message = MESSAGE.parse().unwrap();
+    let other = "msg_40b9019a-6217-5f58-ab58-e589a246d1a1".parse().unwrap();
+    let call = ToolCallId::derive(message, 0, 0);
+    for (id, expected) in [
+        (call, "call_4818d95b-bbff-576c-af74-8c28c8bb61d3"),
+        (
+            ToolCallId::derive(message, 1, 0),
+            "call_c484a6c7-ef5d-5f78-affc-349caa01c160",
+        ),
+        (
+            ToolCallId::derive(message, 0, 1),
+            "call_1b229dbd-e7ff-519c-8e2f-ab2bcc96d1fc",
+        ),
+        (
+            ToolCallId::derive(message, 0, 256),
+            "call_f16eb9ff-9a9e-5730-8a2b-fef360448c9c",
+        ),
+        (
+            ToolCallId::derive(other, 0, 0),
+            "call_6b33b3cb-1718-5933-b9a6-d6f668287870",
+        ),
+    ] {
+        assert_eq!(id.to_string(), expected);
+        assert_eq!(expected.parse(), Ok(id));
+        assert_eq!(ToolCallId::from_bytes(id.to_bytes()), Ok(id));
+    }
+    assert!(matches!(
+        MESSAGE.parse::<ToolCallId>(),
+        Err(IdError::WrongPrefix { .. })
+    ));
+    assert!(matches!(
+        "call_01890a5d-ac96-774b-bcce-b302099a8057".parse::<ToolCallId>(),
+        Err(IdError::WrongVersion { expected: 5 })
+    ));
+}
 
 fn conversation(adapter: ChatAdapter, workspace: &str, channel: &str, root: &str) -> Conversation {
     Conversation {

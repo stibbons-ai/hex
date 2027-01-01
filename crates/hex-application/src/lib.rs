@@ -8,8 +8,11 @@ mod mail;
 mod operations;
 
 pub use assistant::{
-    AnswerChat, AnswerError, Answered, ChannelError, ChatChannel, ChatMessage, ChatRequest,
-    ConversationStore, FAILURE_REPLY, LanguageModel, ModelError, Role,
+    AnswerChat, ChannelError, ChatChannel, ChatEvent, ChatFailure, ChatMessage, ChatProgress,
+    ChatRequest, ChatRuntime, ChatState, ClaimedMessage, Continuation, ConversationStore,
+    DuplicateTool, FAILURE_REPLY, LanguageModel, ModelError, ModelTurn, PendingCall,
+    ProviderCallId, RecordedCall, RecordedTurn, Tool, ToolCall, ToolCalls, ToolDescription,
+    ToolOutcome, ToolUnavailable, Turn, UNRECORDED_OUTCOME, failure_reply, tool_descriptions,
 };
 pub use extraction::{
     CandidatePart, Document, DocumentExpired, DocumentReadError, DocumentStore, DocumentStoreError,
