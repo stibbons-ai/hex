@@ -175,8 +175,9 @@ mod tests {
     use hex_adapters::documents::SqliteDocumentStore;
     use hex_application::forwarding::{
         ForwardingAttempt, MAX_FORWARDING_ATTEMPTS, PendingForwarding, PendingForwardingError,
+        SendCause,
     };
-    use hex_application::{Document, DocumentStore, LedgerError};
+    use hex_application::{ConnectionCause, Document, DocumentStore, LedgerError, MailError};
     use hex_domain::{DocumentId, DocumentType, ForwardingFailure, IntakeId, PartPosition, RunId};
     use tempfile::TempDir;
 
@@ -194,6 +195,23 @@ mod tests {
         Defer(DocumentId, OccurredAt),
         Finish(DocumentId, Option<ForwardingFailure>),
         Sleep(Duration),
+    }
+
+    struct ControlledStop<'a> {
+        stop: &'a Stop,
+        calls: Sender<Call>,
+        release: Receiver<()>,
+    }
+
+    impl WorkerStop for ControlledStop<'_> {
+        fn is_stopped(&self) -> bool {
+            self.stop.is_stopped()
+        }
+
+        fn sleep(&self, duration: Duration) -> bool {
+            self.calls.send(Call::Sleep(duration)).unwrap();
+            self.release.recv_timeout(Duration::from_secs(5)).is_ok() && !self.is_stopped()
+        }
     }
 
     /// Lists `pending`, or fails the scan without any.
@@ -342,23 +360,6 @@ mod tests {
 
     #[test]
     fn the_same_worker_resumes_after_target_and_store_pauses_without_a_wake() {
-        struct ControlledStop<'a> {
-            stop: &'a Stop,
-            calls: Sender<Call>,
-            release: Receiver<()>,
-        }
-
-        impl WorkerStop for ControlledStop<'_> {
-            fn is_stopped(&self) -> bool {
-                self.stop.is_stopped()
-            }
-
-            fn sleep(&self, duration: Duration) -> bool {
-                self.calls.send(Call::Sleep(duration)).unwrap();
-                self.release.recv_timeout(Duration::from_secs(5)).is_ok() && !self.is_stopped()
-            }
-        }
-
         let dir = tempfile::tempdir().unwrap();
         let documents = stored(&dir);
         for (refused, seconds) in [(true, 600), (false, 60)] {
@@ -431,6 +432,81 @@ mod tests {
                             if *id == document(2) && id == finished
                     ),
                     "{seconds}s pause: {resumed:?}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn an_ordinary_retry_does_not_delay_the_next_due_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let documents = stored(&dir);
+        for (case, error) in [
+            (
+                "Transient",
+                SendError::Transient(SendCause::Reply {
+                    stage: "SMTP final reply",
+                    code: 451,
+                }),
+            ),
+            (
+                "Uncertain",
+                SendError::Uncertain(SendCause::Connection(MailError::Connection {
+                    during: "SMTP final reply",
+                    cause: ConnectionCause::Closed,
+                })),
+            ),
+        ] {
+            let (calls, seen) = channel();
+            let fake = Fake {
+                calls: calls.clone(),
+                pending: vec![Ok(pending(1, 0)), Ok(pending(2, 0))],
+                first_scan: Mutex::default(),
+                send_error: Mutex::new(Some(error)),
+                record: true,
+                stop: None,
+            };
+            let (release, released) = channel();
+            let stop = Stop::new();
+            let controlled = ControlledStop {
+                stop: &stop,
+                calls,
+                release: released,
+            };
+            let (wake, woken) = sync_channel(1);
+            thread::scope(|scope| {
+                let documents = &documents;
+                scope.spawn(move || {
+                    run(
+                        documents,
+                        &fake,
+                        &fake,
+                        TARGET,
+                        woken,
+                        &controlled,
+                        RETENTION,
+                    );
+                });
+                let pass = [(); 7].map(|()| seen.recv_timeout(Duration::from_secs(2)));
+                stop.trigger();
+                drop(release);
+                drop(wake);
+
+                assert!(
+                    matches!(
+                        pass,
+                        [
+                            Ok(Call::Scan),
+                            Ok(Call::Begin(first, _)),
+                            Ok(Call::Send),
+                            Ok(Call::Defer(deferred, _)),
+                            Ok(Call::Begin(second, _)),
+                            Ok(Call::Send),
+                            Ok(Call::Finish(finished, None)),
+                        ] if first == document(1) && deferred == first
+                            && second == document(2) && finished == second
+                    ),
+                    "{case}: {pass:?}"
                 );
             });
         }
