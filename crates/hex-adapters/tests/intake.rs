@@ -37,6 +37,19 @@ fn accepted(delivery: MailDelivery, raw: &[u8]) -> IntakeAccepted {
     }
 }
 
+fn hand_off(store: &SqliteIntakeStore, intake: IntakeId, part: u32, at: OccurredAt) -> DocumentId {
+    let document = DocumentId::derive(intake, PartPosition::new(part));
+    store
+        .hand_off(&DocumentReceived {
+            id: EventId::generate(),
+            document,
+            intake,
+            at,
+        })
+        .unwrap();
+    document
+}
+
 #[test]
 fn completing_an_intake_scrubs_inline_and_overflow_raw_bytes_while_open() {
     const SENTINEL: &[u8] = b"private-raw-email-sentinel";
@@ -774,7 +787,8 @@ fn other_intake_schema_versions_are_refused_unchanged() {
         (1, false),
         (2, false),
         (3, false),
-        (5, false),
+        (4, false),
+        (6, false),
     ] {
         let dir = private_dir();
         let path = dir.path().join(FILE);
@@ -797,13 +811,13 @@ fn other_intake_schema_versions_are_refused_unchanged() {
             .err()
             .unwrap_or_else(|| panic!("opened populated schema version {version}"));
         let mut expected =
-            format!("stored schema version {version} is not supported (this build reads 4)");
-        if matches!(version, 1..=3) {
+            format!("stored schema version {version} is not supported (this build reads 5)");
+        if matches!(version, 1..=4) {
             expected.push_str("; stop hex and remove intake.sqlite and documents.sqlite together");
         } else {
             assert!(matches!(
                 error,
-                LedgerError::UnsupportedSchema { found, expected: 4 } if found == version
+                LedgerError::UnsupportedSchema { found, expected: 5 } if found == version
             ));
         }
         assert_eq!(error.to_string(), expected);
@@ -818,7 +832,7 @@ fn other_intake_schema_versions_are_refused_unchanged() {
 
 #[test]
 fn obsolete_intake_versions_in_the_wal_are_refused_unchanged() {
-    for version in [1, 2, 3] {
+    for version in [1, 2, 3, 4] {
         let source = private_dir();
         let source_db = source.path().join(FILE);
         let db = rusqlite::Connection::open(&source_db).unwrap();
@@ -850,7 +864,7 @@ fn obsolete_intake_versions_in_the_wal_are_refused_unchanged() {
         assert_eq!(
             error.to_string(),
             format!(
-                "stored schema version {version} is not supported (this build reads 4); \
+                "stored schema version {version} is not supported (this build reads 5); \
                  stop hex and remove intake.sqlite and documents.sqlite together"
             )
         );
@@ -909,14 +923,14 @@ fn an_obsolete_intake_store_is_refused_after_rollback_journal_recovery() {
             error,
             LedgerError::ObsoleteIntakeSchema {
                 found: 1,
-                expected: 4
+                expected: 5
             }
         ),
         "{error:?}"
     );
     assert_eq!(
         error.to_string(),
-        "stored schema version 1 is not supported (this build reads 4); stop hex and remove intake.sqlite and documents.sqlite together"
+        "stored schema version 1 is not supported (this build reads 5); stop hex and remove intake.sqlite and documents.sqlite together"
     );
     assert!(
         fs::read(&copy).unwrap() == committed,
@@ -928,4 +942,482 @@ fn an_obsolete_intake_store_is_refused_after_rollback_journal_recovery() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
     assert_eq!(version, 1);
+}
+
+#[test]
+fn an_unrecorded_forwarding_outcome_survives_reopening_beside_a_corrupt_row() {
+    use hex_application::forwarding::{ForwardingAttempt, ForwardingStore, PendingForwarding};
+    use hex_domain::ForwardingTarget::SevDesk;
+
+    let dir = private_dir();
+    let source = MailSource::new("hex", "imap.example.com", 993);
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    let mail = accepted(delivery(1, 1), b"raw");
+    store.accept(&source, &mail, b"raw").unwrap();
+    let at = OccurredAt::from_unix_millis;
+    let [healthy, corrupt, bad_id] =
+        [1, 2, 3].map(|part| hand_off(&store, mail.intake, part, at(10)));
+    let begin = |document, attempt, due, next| {
+        let run = RunId::generate();
+        let pending = PendingForwarding {
+            document,
+            attempt,
+            due: at(due),
+        };
+        store
+            .begin_forwarding(SevDesk, pending, run, at(due), at(next))
+            .unwrap();
+        run
+    };
+    let stale = begin(healthy, None, 10, 100);
+    let run = begin(
+        healthy,
+        Some(ForwardingAttempt {
+            run: stale,
+            count: 1,
+        }),
+        100,
+        200,
+    );
+    assert!(matches!(
+        store.defer_forwarding(SevDesk, healthy, stale, at(900)),
+        Err(LedgerError::NotPending)
+    ));
+    begin(corrupt, None, 10, 50);
+    drop(store);
+    let db = rusqlite::Connection::open(dir.path().join(FILE)).unwrap();
+    db.execute(
+        "UPDATE forwarding SET run = zeroblob(16) WHERE document = ?1",
+        [corrupt.to_bytes()],
+    )
+    .unwrap();
+    db.pragma_update(None, "foreign_keys", false).unwrap();
+    let rowid: i64 = db
+        .query_row(
+            "UPDATE document_handoffs SET document = x'70726976617465'
+             WHERE document = ?1 AND consumer = 'forwarding' RETURNING rowid",
+            [bad_id.to_bytes()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    drop(db);
+
+    use hex_application::forwarding::PendingForwardingError::{Document, Handoff};
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    let rows = store.pending_forwarding(SevDesk).unwrap();
+    let [
+        Err(bad_handoff @ Handoff(actual_rowid, LedgerError::Corrupt("Document ID"))),
+        Err(bad_run @ Document(id, LedgerError::Corrupt("Forwarding run"))),
+        Ok(row),
+    ] = rows.as_slice()
+    else {
+        panic!("expected two corrupt rows, then their sibling: {rows:?}");
+    };
+    assert_eq!((*actual_rowid, *id), (rowid, corrupt));
+    assert_eq!(
+        bad_handoff.to_string(),
+        format!("(handoff rowid {rowid}): stored Document ID is invalid")
+    );
+    assert_eq!(
+        bad_run.to_string(),
+        format!("{corrupt}: stored Forwarding run is invalid")
+    );
+    assert_eq!(
+        *row,
+        PendingForwarding {
+            document: healthy,
+            attempt: Some(ForwardingAttempt { run, count: 2 }),
+            due: at(200),
+        }
+    );
+}
+
+#[test]
+fn malformed_forwarding_fields_are_rejected_or_reported_without_row_values() {
+    use hex_application::forwarding::{ForwardingStore, PendingForwarding, PendingForwardingError};
+    use hex_domain::{ForwardingFailure, ForwardingTarget::SevDesk};
+
+    let source = MailSource::new("hex", "imap.example.com", 993);
+    let at = OccurredAt::from_unix_millis(10);
+    let metadata_cases = [
+        (
+            "run = x'550e8400e29b41d4a716446655440000'",
+            "Forwarding run",
+            true,
+        ),
+        ("attempts = 0", "Forwarding attempt count", false),
+        ("attempts = 9", "Forwarding attempt count", false),
+        ("due_at = -99", "Forwarding due time", false),
+    ];
+    let state_cases = [
+        ("state = 'private state'", "Forwarding state", false),
+        ("state = 'failed'", "Forwarding failure", false),
+        (
+            "state = 'failed', cause = 'private cause'",
+            "Forwarding failure",
+            false,
+        ),
+        ("cause = 'rejected'", "Forwarding state", false),
+        (
+            "state = 'succeeded', cause = 'rejected'",
+            "Forwarding state",
+            false,
+        ),
+    ];
+    let cases = [None, Some(None), Some(Some(ForwardingFailure::Expired))]
+        .into_iter()
+        .flat_map(|finished| metadata_cases.map(|case| (finished, case)))
+        .chain(state_cases.map(|case| (None, case)));
+    for (finished, (corruption, field, passes_checks)) in cases {
+        let dir = private_dir();
+        let store = SqliteIntakeStore::open(dir.path()).unwrap();
+        let mail = accepted(delivery(1, 1), b"raw");
+        store.accept(&source, &mail, b"raw").unwrap();
+        let document = hand_off(&store, mail.intake, 1, at);
+        let run = RunId::generate();
+        store
+            .begin_forwarding(
+                SevDesk,
+                PendingForwarding {
+                    document,
+                    attempt: None,
+                    due: at,
+                },
+                run,
+                at,
+                at,
+            )
+            .unwrap();
+        if let Some(failure) = finished {
+            store
+                .finish_forwarding(SevDesk, document, run, failure)
+                .unwrap();
+        }
+        drop(store);
+
+        let db = rusqlite::Connection::open(dir.path().join(FILE)).unwrap();
+        let update = format!("UPDATE forwarding SET {corruption}");
+        if !passes_checks {
+            let error = db.execute(&update, []).unwrap_err();
+            assert_eq!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::ConstraintViolation),
+                "{error:?}"
+            );
+            db.pragma_update(None, "ignore_check_constraints", true)
+                .unwrap();
+        }
+        db.execute(&update, []).unwrap();
+        drop(db);
+
+        let store = SqliteIntakeStore::open(dir.path()).unwrap();
+        let assert_corrupt = |error: &LedgerError| {
+            assert!(
+                matches!(error, LedgerError::Corrupt(actual) if *actual == field),
+                "{error:?}"
+            );
+            assert_eq!(error.to_string(), format!("stored {field} is invalid"));
+        };
+        assert_corrupt(&store.forwarding_state(SevDesk, document).unwrap_err());
+        let rows = store.pending_forwarding(SevDesk).unwrap();
+        let [Err(PendingForwardingError::Document(id, error))] = rows.as_slice() else {
+            panic!("{finished:?}, {corruption}: expected a corrupt row, got {rows:?}");
+        };
+        assert_eq!(*id, document);
+        assert_corrupt(error);
+    }
+}
+
+#[test]
+fn forwarding_reads_only_its_own_handoff() {
+    use hex_application::forwarding::{ForwardingStore, PendingForwarding};
+    use hex_domain::ForwardingTarget::SevDesk;
+
+    let dir = private_dir();
+    let source = MailSource::new("hex", "imap.example.com", 993);
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    let mail = accepted(delivery(1, 1), b"raw");
+    store.accept(&source, &mail, b"raw").unwrap();
+    let at = OccurredAt::from_unix_millis(10);
+    let [forwarded, filed] = [1, 2].map(|part| hand_off(&store, mail.intake, part, at));
+    drop(store);
+    let db = rusqlite::Connection::open(dir.path().join(FILE)).unwrap();
+    for (document, consumer) in [(forwarded, "filing"), (filed, "forwarding")] {
+        let deleted = db
+            .execute(
+                "DELETE FROM document_handoffs WHERE document = ?1 AND consumer = ?2",
+                (document.to_bytes(), consumer),
+            )
+            .unwrap();
+        assert_eq!(deleted, 1);
+    }
+    drop(db);
+
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    let first = |document| PendingForwarding {
+        document,
+        attempt: None,
+        due: at,
+    };
+    let rows = store.pending_forwarding(SevDesk).unwrap();
+    let [Ok(row)] = rows.as_slice() else {
+        panic!("expected only the forwarding handoff: {rows:?}");
+    };
+    assert_eq!(*row, first(forwarded));
+    let claim =
+        |document| store.begin_forwarding(SevDesk, first(document), RunId::generate(), at, at);
+    claim(forwarded).unwrap();
+    assert!(matches!(claim(filed), Err(LedgerError::NotPending)));
+    assert_eq!(store.forwarding_state(SevDesk, filed).unwrap(), None);
+}
+
+#[test]
+fn early_stale_and_finished_forwarding_claims_change_nothing() {
+    use hex_adapters::intake::ForwardingState;
+    use hex_application::forwarding::{ForwardingAttempt, ForwardingStore, PendingForwarding};
+    use hex_domain::{ForwardingFailure, ForwardingTarget::SevDesk};
+
+    let dir = private_dir();
+    let source = MailSource::new("hex", "imap.example.com", 993);
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    let mail = accepted(delivery(1, 1), b"raw");
+    store.accept(&source, &mail, b"raw").unwrap();
+    let at = OccurredAt::from_unix_millis;
+    for (part, failure) in [(1, None), (2, Some(ForwardingFailure::Rejected))] {
+        let document = hand_off(&store, mail.intake, part, at(10));
+        let state = || store.forwarding_state(SevDesk, document).unwrap();
+        let claim = |attempt, run, now| {
+            let pending = PendingForwarding {
+                document,
+                attempt,
+                due: at(10),
+            };
+            store.begin_forwarding(SevDesk, pending, run, at(now), at(100))
+        };
+        let refused = |result| {
+            assert!(matches!(result, Err(LedgerError::NotPending)), "{result:?}");
+        };
+        refused(claim(None, RunId::generate(), 9));
+        assert_eq!(state(), None);
+
+        let run = RunId::generate();
+        claim(None, run, 10).unwrap();
+        let current = ForwardingAttempt { run, count: 1 };
+        let pending = Some((current, at(100), ForwardingState::Pending));
+        for stale in [
+            ForwardingAttempt {
+                run: RunId::generate(),
+                count: 1,
+            },
+            ForwardingAttempt { run, count: 2 },
+        ] {
+            refused(claim(Some(stale), RunId::generate(), 100));
+            assert_eq!(state(), pending);
+        }
+
+        store
+            .finish_forwarding(SevDesk, document, run, failure)
+            .unwrap();
+        let finished = failure.map_or(ForwardingState::Succeeded, ForwardingState::Failed);
+        refused(claim(Some(current), RunId::generate(), 100));
+        refused(claim(None, RunId::generate(), 100));
+        refused(store.defer_forwarding(SevDesk, document, run, at(200)));
+        assert_eq!(state(), Some((current, at(100), finished)));
+    }
+}
+
+#[test]
+fn forwarding_is_per_target_guarded_bounded_and_durable() {
+    use std::time::Duration;
+
+    use hex_adapters::clock::SystemClock;
+    use hex_adapters::documents::SqliteDocumentStore;
+    use hex_adapters::intake::ForwardingState;
+    use hex_application::Document;
+    use hex_application::forwarding::{
+        ForwardDocument, ForwardingAttempt, ForwardingOutcome, ForwardingStore, PendingForwarding,
+        SendDocument, SendError,
+    };
+    use hex_domain::{
+        ForwardingFailure,
+        ForwardingTarget::{Paperless, SevDesk},
+    };
+
+    let dir = private_dir();
+    let source = MailSource::new("hex", "imap.example.com", 993);
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    let mail = accepted(delivery(1, 1), b"raw");
+    store.accept(&source, &mail, b"raw").unwrap();
+    let at = OccurredAt::from_unix_millis;
+    let first = hand_off(&store, mail.intake, 1, at(20));
+    let second = hand_off(&store, mail.intake, 2, at(10));
+    let pending = |store: &SqliteIntakeStore, target| {
+        store
+            .pending_forwarding(target)
+            .unwrap()
+            .into_iter()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+    };
+    let snapshot = pending(&store, SevDesk);
+    assert_eq!(
+        snapshot.iter().map(|row| row.document).collect::<Vec<_>>(),
+        [second, first]
+    );
+    assert_eq!(snapshot, pending(&store, Paperless));
+    let before = snapshot[0];
+    let initial = RunId::generate();
+    store
+        .begin_forwarding(SevDesk, before, initial, at(21), at(100))
+        .unwrap();
+    assert!(matches!(
+        store.begin_forwarding(SevDesk, before, RunId::generate(), at(21), at(100)),
+        Err(LedgerError::NotPending)
+    ));
+    let after = pending(&store, SevDesk)[1];
+    assert_eq!(after.due, at(100));
+    store
+        .defer_forwarding(SevDesk, second, initial, at(150))
+        .unwrap();
+    drop(store);
+
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    let deferred = pending(&store, SevDesk)[1];
+    assert_eq!(
+        deferred,
+        PendingForwarding {
+            due: at(150),
+            ..after
+        }
+    );
+    assert_eq!(
+        deferred.attempt,
+        Some(ForwardingAttempt {
+            run: initial,
+            count: 1
+        })
+    );
+    assert!(matches!(
+        store.begin_forwarding(SevDesk, deferred, RunId::generate(), at(100), at(200)),
+        Err(LedgerError::NotPending)
+    ));
+    let replacement = RunId::generate();
+    store
+        .begin_forwarding(SevDesk, deferred, replacement, at(150), at(200))
+        .unwrap();
+    assert!(matches!(
+        store.finish_forwarding(SevDesk, second, initial, None),
+        Err(LedgerError::NotPending)
+    ));
+    store
+        .finish_forwarding(SevDesk, second, replacement, None)
+        .unwrap();
+    assert!(matches!(
+        store.finish_forwarding(
+            SevDesk,
+            second,
+            replacement,
+            Some(ForwardingFailure::Rejected)
+        ),
+        Err(LedgerError::NotPending)
+    ));
+    assert_eq!(pending(&store, SevDesk), [snapshot[1]]);
+    assert_eq!(pending(&store, Paperless), snapshot);
+    drop(store);
+
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    assert_eq!(pending(&store, SevDesk), [snapshot[1]]);
+    assert_eq!(
+        store.forwarding_state(SevDesk, second).unwrap().unwrap().2,
+        ForwardingState::Succeeded
+    );
+    let sibling_run = RunId::generate();
+    store
+        .begin_forwarding(Paperless, snapshot[1], sibling_run, at(20), at(100))
+        .unwrap();
+    store
+        .finish_forwarding(Paperless, first, sibling_run, None)
+        .unwrap();
+    for count in 1..=8 {
+        let current = pending(&store, Paperless)[0];
+        let run = RunId::generate();
+        store
+            .begin_forwarding(Paperless, current, run, at(100), at(100))
+            .unwrap();
+        assert_eq!(
+            store
+                .forwarding_state(Paperless, second)
+                .unwrap()
+                .unwrap()
+                .0
+                .count,
+            count
+        );
+    }
+    let current = pending(&store, Paperless)[0];
+    assert!(matches!(
+        store.begin_forwarding(Paperless, current, RunId::generate(), at(100), at(101)),
+        Err(LedgerError::NotPending)
+    ));
+    let eighth = current.attempt.unwrap();
+    drop(store);
+
+    let store = SqliteIntakeStore::open(dir.path()).unwrap();
+    let current = pending(&store, Paperless)[0];
+    struct MustNotSend;
+    impl SendDocument for MustNotSend {
+        fn send(&self, _: DocumentId, _: &Document<'_>, _: OccurredAt) -> Result<(), SendError> {
+            panic!("exhausted Document was sent");
+        }
+    }
+    let documents = SqliteDocumentStore::open(dir.path()).unwrap();
+    let (run, outcome) = ForwardDocument {
+        store: &store,
+        documents: &documents,
+        sender: &MustNotSend,
+        clock: &SystemClock,
+        target: Paperless,
+        retention: Duration::from_secs(86_400),
+    }
+    .forward(current)
+    .unwrap();
+    assert_eq!(run, eighth.run);
+    assert!(matches!(
+        outcome,
+        ForwardingOutcome::Failed {
+            failure: ForwardingFailure::Exhausted,
+            error: None
+        }
+    ));
+    let (attempt, _, state) = store.forwarding_state(Paperless, second).unwrap().unwrap();
+    assert_eq!(
+        attempt,
+        ForwardingAttempt {
+            run: eighth.run,
+            count: 8
+        }
+    );
+    assert_eq!(state, ForwardingState::Failed(ForwardingFailure::Exhausted));
+    assert!(pending(&store, Paperless).is_empty());
+
+    for (part, failure) in [
+        ForwardingFailure::Unauthorized,
+        ForwardingFailure::Rejected,
+        ForwardingFailure::Expired,
+        ForwardingFailure::Missing,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let document = hand_off(&store, mail.intake, part as u32 + 3, at(10));
+        let current = pending(&store, Paperless)[0];
+        let run = RunId::generate();
+        store
+            .begin_forwarding(Paperless, current, run, at(10), at(100))
+            .unwrap();
+        store
+            .finish_forwarding(Paperless, document, run, Some(failure))
+            .unwrap();
+        assert!(pending(&store, Paperless).is_empty(), "{failure}");
+    }
 }

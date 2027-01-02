@@ -143,15 +143,18 @@ impl<'a> ExpireDocuments<'a> {
     /// Returns the time used for this cleanup and the number of Documents expired.
     pub fn expire(&self) -> Result<(OccurredAt, usize), LedgerError> {
         let now = self.clock.now();
-        let Some(cutoff) = Duration::from_millis(now.unix_millis()).checked_sub(self.retention)
-        else {
+        let Some(cutoff) = retention_cutoff(now, self.retention) else {
             return Ok((now, 0));
         };
-        let purged = self
-            .documents
-            .purge_through(OccurredAt::from_unix_millis(cutoff.as_millis() as u64))?;
+        let purged = self.documents.purge_through(cutoff)?;
         Ok((now, purged))
     }
+}
+
+pub(crate) fn retention_cutoff(now: OccurredAt, retention: Duration) -> Option<OccurredAt> {
+    Duration::from_millis(now.unix_millis())
+        .checked_sub(retention)
+        .map(|cutoff| OccurredAt::from_unix_millis(cutoff.as_millis() as u64))
 }
 
 /// A scan position and the corresponding Intake ID, which may be corrupt.

@@ -3,11 +3,13 @@
 //! until SIGINT or SIGTERM.
 
 mod extraction;
+mod forwarding;
 mod mail;
 
 use std::io;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread;
 use std::time::Duration;
@@ -19,18 +21,20 @@ use hex_adapters::control::Endpoint;
 use hex_adapters::conversations::SqliteConversationStore;
 use hex_adapters::diagnose;
 use hex_adapters::http::Tls;
-use hex_adapters::imap::{ImapMailbox, Stop};
+use hex_adapters::imap::ImapMailbox;
 use hex_adapters::intake::SqliteIntakeStore;
+use hex_adapters::mail_transport::Stop;
 use hex_adapters::secret::Secret;
 use hex_adapters::signal::ShutdownSignal;
 use hex_adapters::slack::{SlackSettings, SlackWeb, SocketMode};
+use hex_adapters::smtp::Smtp;
 use hex_application::{
     AcceptMail, AnswerChat, AnswerError, Answered, ChatRequest, Clock, DispatchAborted,
     DispatchPending, Dispatched, FailedPage, LedgerError, OperationLedger, Perform, PerformFailed,
     RecoverRuns, Recovery, RegisterOperation, ReportStatus, Retry, RunView, StartFailed,
     StartOperation, Started, Unrecorded,
 };
-use hex_domain::{OperationId, OperationName, RunId};
+use hex_domain::{ForwardingTarget, OperationId, OperationName, RunId};
 
 /// Environment variables holding the assistant's credentials.
 const SLACK_APP_TOKEN: &str = "HEX_SLACK_APP_TOKEN";
@@ -69,6 +73,30 @@ pub fn run(config_path: &Path, operations: Option<Operations<'_>>) -> ExitCode {
             }
         },
     };
+    let mut smtp = Vec::new();
+    if mailbox.is_some() {
+        for target in ForwardingTarget::ALL {
+            if let Some(config) = settings
+                .forwarding
+                .iter()
+                .find(|config| config.target == target && config.enabled)
+            {
+                match Smtp::new(config, &stop) {
+                    Ok(sender) => {
+                        diagnose!("hex-server: Forwarding {target} enabled");
+                        smtp.push(sender);
+                    }
+                    Err(error) => {
+                        diagnose!(
+                            "hex-server: Forwarding {target} unavailable until restart: {error}"
+                        );
+                    }
+                }
+            } else {
+                diagnose!("hex-server: Forwarding {target} off");
+            }
+        }
+    }
     let assistant = match &settings.assistant {
         None => None,
         Some(assistant) => match Assistant::compose(
@@ -85,7 +113,14 @@ pub fn run(config_path: &Path, operations: Option<Operations<'_>>) -> ExitCode {
             }
         },
     };
-    match serve(&settings, &stop, mailbox, assistant.as_ref(), operations) {
+    match serve(
+        &settings,
+        &stop,
+        mailbox,
+        &smtp,
+        assistant.as_ref(),
+        operations,
+    ) {
         Ok(()) => {
             diagnose!("hex-server: stopped");
             ExitCode::SUCCESS
@@ -185,6 +220,7 @@ fn serve(
     settings: &Settings,
     stop: &Stop,
     mailbox: Option<(&MailboxSettings, ImapMailbox<'_>)>,
+    smtp: &[Smtp<'_>],
     assistant: Option<&Assistant<'_>>,
     operations: Option<Operations<'_>>,
 ) -> Result<(), ()> {
@@ -200,7 +236,11 @@ fn serve(
                 .expect("settings require state with a mailbox");
             let store = SqliteIntakeStore::open(state)
                 .map_err(|e| diagnose!("hex-server: cannot open Intake store: {e}"))?;
-            Some((store, imap, mailbox, state))
+            let documents = extraction::Documents {
+                state,
+                store: OnceLock::new(),
+            };
+            Some((store, imap, mailbox, documents))
         }
         None => None,
     };
@@ -219,11 +259,28 @@ fn serve(
                 assistant.answer(requests, shutdown)
             })?;
         }
-        if let Some((store, imap, mailbox, state)) = &mail {
+        if let Some((store, imap, mailbox, documents)) = &mail {
+            let mut forward = Vec::new();
+            for sender in smtp {
+                let target = sender.target();
+                let (wake, woken) = mpsc::sync_channel(1);
+                start_worker(scope, target.as_str(), move || {
+                    forwarding::run(
+                        documents,
+                        store,
+                        sender,
+                        target,
+                        woken,
+                        stop,
+                        settings.document_retention,
+                    );
+                })?;
+                forward.push(wake);
+            }
             let (wake, woken) = mpsc::sync_channel(1);
             start_worker(scope, "Document extraction", move || {
                 extraction::run(
-                    state,
+                    (documents, &forward),
                     store,
                     woken,
                     stop,

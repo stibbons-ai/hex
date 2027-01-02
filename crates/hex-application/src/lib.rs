@@ -4,6 +4,7 @@ use std::time::Instant;
 
 mod assistant;
 mod extraction;
+pub mod forwarding;
 mod mail;
 mod operations;
 

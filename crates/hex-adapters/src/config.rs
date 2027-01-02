@@ -10,7 +10,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hex_domain::Category;
+use hex_domain::{Category, ForwardingTarget, MailAddress};
 use rustls::pki_types::ServerName;
 
 use crate::anthropic::{MAX_OUTPUT_TOKENS, ModelName, ModelSettings};
@@ -38,6 +38,7 @@ pub struct Settings {
     pub state: Option<PathBuf>,
     /// The mailbox whose INBOX hex accepts mail from, if configured.
     pub mailbox: Option<MailboxSettings>,
+    pub forwarding: Vec<ForwardingSettings>,
     /// How long temporary Document bytes are kept from first storage.
     pub document_retention: Duration,
 }
@@ -72,6 +73,29 @@ pub struct MailboxSettings {
     pub timeout: Duration,
     /// Rescan interval when the server lacks IDLE.
     pub poll: Duration,
+}
+
+/// A configured SMTP target over implicit TLS. Disabled targets are never opened.
+#[derive(Debug)]
+pub struct ForwardingSettings {
+    pub target: ForwardingTarget,
+    pub enabled: bool,
+    /// Wait for SMTP confirmation after sending the end-of-DATA marker.
+    pub final_reply_timeout: Duration,
+    pub(crate) connection: ConnectionSettings,
+    pub(crate) from: MailAddress,
+    pub(crate) to: MailAddress,
+}
+
+#[derive(Debug)]
+pub(crate) struct ConnectionSettings {
+    pub host: String,
+    pub server_name: ServerName<'static>,
+    pub port: u16,
+    pub user: String,
+    pub password_file: PathBuf,
+    pub ca_file: Option<PathBuf>,
+    pub timeout: Duration,
 }
 
 /// Why the settings were rejected.
@@ -166,6 +190,11 @@ pub fn parse(text: &str) -> Result<Settings, ConfigError> {
             Some(parsed)
         }
     };
+    let forwarding = match subtable(&mut table, "forwarding")? {
+        None => Vec::new(),
+        Some(_) if mailbox.is_none() => return Err(ConfigError::Missing("mailbox")),
+        Some(mut targets) => parse_forwarding(&mut targets)?,
+    };
     if !table.is_empty() {
         return Err(ConfigError::UnknownSetting("the top level"));
     }
@@ -187,6 +216,7 @@ pub fn parse(text: &str) -> Result<Settings, ConfigError> {
         assistant,
         state,
         mailbox,
+        forwarding,
         document_retention: Duration::from_secs(retention_days * 86_400),
     })
 }
@@ -349,33 +379,142 @@ fn printable(
     }
 }
 
-fn parse_mailbox(table: &mut toml::Table) -> Result<MailboxSettings, ConfigError> {
-    let host = string(table, "host")?.ok_or(ConfigError::Missing("mailbox.host"))?;
+// Keep diagnostics fully qualified and static, without allocating dotted names.
+macro_rules! connection_keys {
+    ($table:literal) => {
+        [
+            concat!($table, ".host"),
+            concat!($table, ".port"),
+            concat!($table, ".user"),
+            concat!($table, ".password_file"),
+            concat!($table, ".ca_file"),
+            concat!($table, ".timeout_secs"),
+        ]
+    };
+}
+
+fn parse_connection(
+    table: &mut toml::Table,
+    [
+        host_key,
+        port_key,
+        user_key,
+        password_key,
+        ca_key,
+        timeout_key,
+    ]: [&'static str; 6],
+    default_port: u64,
+) -> Result<ConnectionSettings, ConfigError> {
+    let host = required(table, host_key)?;
     let server_name = ServerName::try_from(host.as_str())
         .map(|name| name.to_owned())
         .map_err(|_| ConfigError::Invalid {
-            setting: "mailbox.host",
+            setting: host_key,
             reason: "must be a DNS name or IP address",
         })?;
     let port = integer(
         table,
-        ("port", "mailbox.port"),
-        (1, 65535, 993),
+        ("port", port_key),
+        (1, 65535, default_port),
         "must be a TCP port (1 to 65535)",
     )?;
     let user = printable(
-        string(table, "user")?.ok_or(ConfigError::Missing("mailbox.user"))?,
-        "mailbox.user",
+        required(table, user_key)?,
+        user_key,
         256,
         "must be 1 to 256 bytes of printable ASCII",
     )?;
-    let password_file = absolute(
-        string(table, "password_file")?.ok_or(ConfigError::Missing("mailbox.password_file"))?,
-        "mailbox.password_file",
-    )?;
-    let ca_file = string(table, "ca_file")?
-        .map(|path| absolute(path, "mailbox.ca_file"))
+    let password_file = absolute(required(table, password_key)?, password_key)?;
+    let ca_file = string(table, ca_key)?
+        .map(|path| absolute(path, ca_key))
         .transpose()?;
+    let timeout = integer(
+        table,
+        ("timeout_secs", timeout_key),
+        (1, 600, 30),
+        "must be 1 to 600 seconds",
+    )?;
+    Ok(ConnectionSettings {
+        host,
+        server_name,
+        port: u16::try_from(port).expect("validated range"),
+        user,
+        password_file,
+        ca_file,
+        timeout: Duration::from_secs(timeout),
+    })
+}
+
+fn parse_forwarding(targets: &mut toml::Table) -> Result<Vec<ForwardingSettings>, ConfigError> {
+    let mut forwarding = Vec::new();
+    for target in ForwardingTarget::ALL {
+        let Some(mut table) = subtable(targets, target.as_str())? else {
+            continue;
+        };
+        let (connection, enabled, from, to, table_name) = match target {
+            ForwardingTarget::SevDesk => (
+                connection_keys!("forwarding.sevdesk"),
+                "forwarding.sevdesk.enabled",
+                "forwarding.sevdesk.from",
+                "forwarding.sevdesk.to",
+                "[forwarding.sevdesk]",
+            ),
+            ForwardingTarget::Paperless => (
+                connection_keys!("forwarding.paperless-ngx"),
+                "forwarding.paperless-ngx.enabled",
+                "forwarding.paperless-ngx.from",
+                "forwarding.paperless-ngx.to",
+                "[forwarding.paperless-ngx]",
+            ),
+        };
+        let enabled = match table.remove("enabled") {
+            Some(toml::Value::Boolean(value)) => value,
+            None => return Err(ConfigError::Missing(enabled)),
+            Some(_) => {
+                return Err(ConfigError::Invalid {
+                    setting: enabled,
+                    reason: "must be a boolean",
+                });
+            }
+        };
+        let connection = parse_connection(&mut table, connection, 465)?;
+        let address = |table: &mut toml::Table, setting| {
+            MailAddress::parse(required(table, setting)?).ok_or(ConfigError::Invalid {
+                setting,
+                reason: "must be a bare ASCII address",
+            })
+        };
+        let from = address(&mut table, from)?;
+        let to = address(&mut table, to)?;
+        if !table.is_empty() {
+            return Err(ConfigError::UnknownSetting(table_name));
+        }
+        forwarding.push(ForwardingSettings {
+            target,
+            enabled,
+            // RFC 5321 §4.5.3.2.6: do not retransmit while the server may still accept DATA.
+            final_reply_timeout: Duration::from_secs(600),
+            connection,
+            from,
+            to,
+        });
+    }
+    if !targets.is_empty() {
+        return Err(ConfigError::UnknownSetting("[forwarding]"));
+    }
+    Ok(forwarding)
+}
+
+fn parse_mailbox(table: &mut toml::Table) -> Result<MailboxSettings, ConfigError> {
+    let ConnectionSettings {
+        host,
+        server_name,
+        port,
+        user,
+        password_file,
+        ca_file,
+        timeout,
+    } = parse_connection(table, connection_keys!("mailbox"), 993)?;
     let category = Category::parse(
         &string(table, "category")?.ok_or(ConfigError::Missing("mailbox.category"))?,
     )
@@ -420,12 +559,6 @@ fn parse_mailbox(table: &mut toml::Table) -> Result<MailboxSettings, ConfigError
         (1, 256 * 1024 * 1024, 25 * 1024 * 1024),
         "must be 1 to 268435456 bytes",
     )?;
-    let timeout = integer(
-        table,
-        ("timeout_secs", "mailbox.timeout_secs"),
-        (1, 600, 30),
-        "must be 1 to 600 seconds",
-    )?;
     let poll = integer(
         table,
         ("poll_secs", "mailbox.poll_secs"),
@@ -435,7 +568,7 @@ fn parse_mailbox(table: &mut toml::Table) -> Result<MailboxSettings, ConfigError
     Ok(MailboxSettings {
         host,
         server_name,
-        port: u16::try_from(port).expect("validated range"),
+        port,
         user,
         password_file,
         ca_file,
@@ -443,7 +576,7 @@ fn parse_mailbox(table: &mut toml::Table) -> Result<MailboxSettings, ConfigError
         accepted,
         failed,
         max_bytes,
-        timeout: Duration::from_secs(timeout),
+        timeout,
         poll: Duration::from_secs(poll),
     })
 }
@@ -454,6 +587,85 @@ mod tests {
 
     fn err(text: &str) -> ConfigError {
         parse(text).unwrap_err()
+    }
+
+    const FORWARDING_MAILBOX: &str = "socket = '/tmp/hex.sock'\nstate = '/tmp/hex'\n\
+        [mailbox]\nhost = 'localhost'\nuser = 'imap'\npassword_file = '/tmp/imap'\ncategory = 'ER'\n";
+    const FORWARDING_TARGET: &str = "[forwarding.sevdesk]\nenabled = false\nhost = 'localhost'\n\
+        user = 'smtp'\npassword_file = '/missing/password'\nca_file = '/missing/ca'\n\
+        from = 'source@example.test'\nto = 'target@example.test'\n";
+
+    #[test]
+    fn example_forwarding_settings_are_accepted() {
+        let example = include_str!("../../../config/hex.example.toml");
+        let sample = example
+            .lines()
+            .skip_while(|line| *line != "# [forwarding.sevdesk]")
+            .take_while(|line| !line.starts_with("# Optional: the Slack"))
+            .filter_map(|line| line.strip_prefix("# "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let settings = parse(&format!("{FORWARDING_MAILBOX}{sample}")).unwrap();
+        assert_eq!(settings.forwarding.len(), 2);
+        for (settings, target) in settings.forwarding.iter().zip(ForwardingTarget::ALL) {
+            assert_eq!(settings.target, target);
+            assert!(!settings.enabled);
+            assert_eq!(settings.connection.port, 465);
+            assert_eq!(settings.connection.timeout, Duration::from_secs(30));
+            assert_eq!(settings.final_reply_timeout, Duration::from_secs(600));
+        }
+    }
+
+    #[test]
+    fn disabled_forwarding_accepts_unopened_files_but_validates_the_table() {
+        let config = format!("{FORWARDING_MAILBOX}{FORWARDING_TARGET}");
+        assert!(parse(&config).is_ok());
+        for (old, new) in [
+            ("enabled = false", ""),
+            ("enabled = false", "enabled = 'false'"),
+            ("[forwarding.sevdesk]", "[[forwarding.sevdesk]]"),
+            ("host = 'localhost'\nuser = 'smtp'", "user = 'smtp'"),
+            ("user = 'smtp'\n", ""),
+            ("password_file = '/missing/password'\n", ""),
+            ("from = 'source@example.test'\n", ""),
+            ("to = 'target@example.test'\n", ""),
+            ("user = 'smtp'", "user = 1"),
+            ("'/missing/password'", "1"),
+            ("'/missing/ca'", "1"),
+            ("'target@example.test'", "1"),
+            ("[forwarding.sevdesk]", "[forwarding.sevdesk]\nport = '465'"),
+            (
+                "[forwarding.sevdesk]",
+                "[forwarding.sevdesk]\ntimeout_secs = '30'",
+            ),
+            ("[forwarding.sevdesk]", "[forwarding.unknown]"),
+            ("[forwarding.sevdesk]", "[forwarding.sevdesk]\nunknown = 1"),
+            ("[forwarding.sevdesk]", "[forwarding.sevdesk]\nport = 0"),
+            (
+                "[forwarding.sevdesk]",
+                "[forwarding.sevdesk]\ntimeout_secs = 601",
+            ),
+            ("'localhost'\nuser = 'smtp'", "'bad host'\nuser = 'smtp'"),
+            ("'smtp'", "''"),
+            ("'/missing/password'", "'relative'"),
+            ("'/missing/ca'", "'relative'"),
+            ("'source@example.test'", "'Name <source@example.test>'"),
+            ("'target@example.test'", "'a@b, c@d'"),
+        ] {
+            assert!(
+                parse(&config.replace(old, new)).is_err(),
+                "{old:?} → {new:?}"
+            );
+        }
+        let no_mailbox = format!("socket = '/tmp/hex.sock'\n{FORWARDING_TARGET}");
+        assert_eq!(err(&no_mailbox), ConfigError::Missing("mailbox"));
+        assert_eq!(
+            err(&format!("forwarding = 1\n{FORWARDING_MAILBOX}")),
+            ConfigError::Invalid {
+                setting: "forwarding",
+                reason: "must be a table"
+            }
+        );
     }
 
     #[test]

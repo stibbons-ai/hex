@@ -8,23 +8,18 @@
 //! Errors carry no server text, which may quote mail or credentials.
 
 use std::collections::HashSet;
-use std::fmt;
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hex_application::{ConnectionCause, InboxSession, Listed, MailError};
 use hex_domain::{MailDelivery, MailSource, Placement, Uid, UidValidity};
-use rustls::pki_types::CertificateDer;
-use rustls::pki_types::pem::PemObject;
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use rustls::ClientConfig;
 
 use crate::config::MailboxSettings;
 use crate::control::euid;
+use crate::mail_transport::{
+    Budget, Policy, Secret, SetupError, Stop, Transport, client_config, connection, read_password,
+};
 
 /// Longest response line accepted, literals excluded.
 const MAX_LINE: usize = 1024 * 1024;
@@ -37,161 +32,8 @@ const RECORD: u64 = 64;
 /// shortcut: an INBOX of more than about 100,000 emails cannot be listed; list it in UID
 /// ranges once one is seen.
 const MAX_REPLY: u64 = 16 * 1024 * 1024;
-/// Largest password or CA file read.
-const MAX_FILE: u64 = 1024 * 1024;
 /// An IDLE is renewed this often (RFC 2177 asks for less than 29 minutes), which also rescans.
 const IDLE_RENEWAL: Duration = Duration::from_secs(5 * 60);
-/// Least average transfer rate, in bytes per second, a command must keep once its
-/// `timeout_secs` are spent: each byte received extends its deadline by `1 / MIN_RATE` s.
-const MIN_RATE: u64 = 16 * 1024;
-
-/// Ends the mail worker: wakes its sleeps and shuts down its open connection.
-#[derive(Default)]
-pub struct Stop {
-    state: Mutex<(bool, Option<TcpStream>)>,
-    woken: Condvar,
-}
-
-impl Stop {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn trigger(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.0 = true;
-        if let Some(socket) = state.1.take() {
-            let _ = socket.shutdown(Shutdown::Both);
-        }
-        self.woken.notify_all();
-    }
-
-    pub fn is_stopped(&self) -> bool {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).0
-    }
-
-    /// Sleeps for `duration` unless stopped first; `false` once stopped.
-    pub fn sleep(&self, duration: Duration) -> bool {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let (state, _) = self
-            .woken
-            .wait_timeout_while(state, duration, |state| !state.0)
-            .unwrap_or_else(PoisonError::into_inner);
-        !state.0
-    }
-
-    /// Keeps a handle on `socket` so [`Stop::trigger`] can shut it down, until the returned
-    /// guard drops it with the connection.
-    fn watch(&self, socket: &TcpStream) -> Result<Watched<'_>, MailError> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.0 {
-            return Err(MailError::Stopped);
-        }
-        state.1 = Some(socket.try_clone().map_err(|e| io_error("connect", &e))?);
-        Ok(Watched(self))
-    }
-
-    fn check(&self) -> Result<(), MailError> {
-        if self.is_stopped() {
-            Err(MailError::Stopped)
-        } else {
-            Ok(())
-        }
-    }
-}
-
-/// Closes [`Stop`]'s handle on a connection's socket when the connection ends, so the server
-/// sees it closed without waiting for the next connection or for Stop.
-struct Watched<'a>(&'a Stop);
-
-impl Drop for Watched<'_> {
-    fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.1 = None;
-    }
-}
-
-/// A password read from a private file; never printed.
-struct Secret(String);
-
-impl fmt::Debug for Secret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Secret(..)")
-    }
-}
-
-/// Why the mailbox could not be set up. Names files by setting, never by content.
-#[derive(Debug)]
-pub enum SetupError {
-    /// The password file is not a regular file of this account without group or other access.
-    PasswordFileNotPrivate,
-    /// The password file is empty, too large, or not one line of printable ASCII.
-    InvalidPassword,
-    /// A file could not be read.
-    Read(&'static str, io::ErrorKind),
-    /// The CA file holds no usable PEM certificate.
-    InvalidCaFile,
-    /// The system offered no trusted certificate.
-    NoSystemRoots,
-    /// TLS could not be configured.
-    Tls,
-}
-
-impl fmt::Display for SetupError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::PasswordFileNotPrivate => f.write_str(
-                "`password_file` must be a regular file owned by the service's user with no \
-                 group or other access (mode 600)",
-            ),
-            Self::InvalidPassword => f.write_str(
-                "`password_file` must hold one line of printable ASCII, at most 1024 bytes",
-            ),
-            Self::Read(setting, kind) => write!(f, "cannot read `{setting}`: {kind}"),
-            Self::InvalidCaFile => f.write_str("`ca_file` holds no valid PEM certificate"),
-            Self::NoSystemRoots => f.write_str("the system has no trusted certificates"),
-            Self::Tls => f.write_str("cannot configure TLS"),
-        }
-    }
-}
-
-impl std::error::Error for SetupError {}
-
-fn read_limited(path: &Path, setting: &'static str) -> Result<Vec<u8>, SetupError> {
-    let mut bytes = Vec::new();
-    File::open(path)
-        .and_then(|file| file.take(MAX_FILE).read_to_end(&mut bytes))
-        .map_err(|e| SetupError::Read(setting, e.kind()))?;
-    Ok(bytes)
-}
-
-/// The password in `path`, a private file of the account `owner`. The opened file itself is
-/// checked, so a path changed meanwhile cannot substitute another; a symlink as the last
-/// component is refused, and a FIFO opens without blocking and is refused too.
-fn read_password(path: &Path, owner: u32) -> Result<Secret, SetupError> {
-    let read = |e: io::Error| SetupError::Read("password_file", e.kind());
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|e| match e.raw_os_error() {
-            Some(libc::ELOOP) => SetupError::PasswordFileNotPrivate,
-            _ => read(e),
-        })?;
-    let meta = file.metadata().map_err(read)?;
-    if !meta.is_file() || meta.uid() != owner || meta.mode() & 0o077 != 0 {
-        return Err(SetupError::PasswordFileNotPrivate);
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_FILE).read_to_end(&mut bytes).map_err(read)?;
-    let line = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
-    if line.is_empty() || line.len() > 1024 || !line.iter().all(|b| (0x20..0x7f).contains(b)) {
-        return Err(SetupError::InvalidPassword);
-    }
-    Ok(Secret(String::from_utf8_lossy(line).into_owned()))
-}
-
 /// The configured mailbox: opens sessions with its INBOX selected.
 pub struct ImapMailbox<'a> {
     settings: &'a MailboxSettings,
@@ -206,40 +48,11 @@ impl<'a> ImapMailbox<'a> {
     /// Reads the password and trusted certificates; connects nothing yet.
     pub fn new(settings: &'a MailboxSettings, stop: &'a Stop) -> Result<Self, SetupError> {
         let password = read_password(&settings.password_file, euid())?;
-        let mut roots = RootCertStore::empty();
-        match &settings.ca_file {
-            Some(path) => {
-                let pem = read_limited(path, "ca_file")?;
-                for cert in CertificateDer::pem_slice_iter(&pem) {
-                    let cert = cert.map_err(|_| SetupError::InvalidCaFile)?;
-                    roots.add(cert).map_err(|_| SetupError::InvalidCaFile)?;
-                }
-                if roots.is_empty() {
-                    return Err(SetupError::InvalidCaFile);
-                }
-            }
-            None => {
-                // Unreadable system certificates are skipped, as a browser would.
-                roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-                if roots.is_empty() {
-                    return Err(SetupError::NoSystemRoots);
-                }
-            }
-        }
-        // ring keeps the build to one small C/asm crate (aws-lc-rs vendors AWS-LC). Deprecated
-        // only for lacking post-quantum key exchange, which IMAP servers do not require.
-        // shortcut: classical key exchange; switch to aws-lc-rs once post-quantum TLS matters.
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
-        let tls = ClientConfig::builder_with_provider(Arc::new(provider))
-            .with_safe_default_protocol_versions()
-            .map_err(|_| SetupError::Tls)?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let tls = client_config(settings.ca_file.as_deref(), false)?;
         Ok(Self {
             settings,
             password,
-            tls: Arc::new(tls),
+            tls,
             stop,
             idle_renewal: IDLE_RENEWAL,
         })
@@ -252,17 +65,16 @@ impl<'a> ImapMailbox<'a> {
 
     /// Connects, authenticates and selects INBOX, within the time bound for each step.
     pub fn open(&self) -> Result<ImapSession<'_>, MailError> {
-        let socket = self.connect()?;
-        let watched = self.stop.watch(&socket)?;
-        let tls = ClientConnection::new(self.tls.clone(), self.settings.server_name.clone())
-            .map_err(|_| connection("connect", ConnectionCause::Tls))?;
         let mut conn = Conn {
-            stream: StreamOwned::new(tls, socket),
-            buf: Vec::new(),
-            budget: Budget::new(Instant::now(), self.settings.timeout, 0),
-            stop: self.stop,
-            _watched: watched,
-            broken: false,
+            transport: Transport::open(
+                &self.settings.host,
+                self.settings.port,
+                self.settings.timeout,
+                self.settings.server_name.clone(),
+                self.tls.clone(),
+                self.stop,
+                Policy::Blocking,
+            )?,
             validity: None,
         };
         let greeting = conn.response("connect", None, None, MAX_REPLY)?;
@@ -308,32 +120,6 @@ impl<'a> ImapMailbox<'a> {
             return Err(session.conn.protocol("select INBOX"));
         }
         Ok(session)
-    }
-
-    /// Tries each resolved address in turn. [`Stop`] is checked before resolving and before
-    /// each address, but cannot interrupt the step under way: stopping waits for the running
-    /// name resolution or for one connect attempt, at most `timeout`.
-    fn connect(&self) -> Result<TcpStream, MailError> {
-        self.stop.check()?;
-        // shortcut: name resolution uses the system resolver's own time bound; bound it here
-        // if a stalled resolver is ever seen.
-        let addresses = (self.settings.host.as_str(), self.settings.port)
-            .to_socket_addrs()
-            .map_err(|e| io_error("resolve the server", &e))?;
-        let mut last = connection("connect", ConnectionCause::Io(io::ErrorKind::NotFound));
-        for address in addresses {
-            self.stop.check()?;
-            match TcpStream::connect_timeout(&address, self.settings.timeout) {
-                Ok(socket) => {
-                    socket
-                        .set_write_timeout(Some(self.settings.timeout))
-                        .map_err(|e| io_error("connect", &e))?;
-                    return Ok(socket);
-                }
-                Err(e) => last = io_error("connect", &e),
-            }
-        }
-        Err(last)
     }
 }
 
@@ -381,21 +167,6 @@ fn uid_validity(line: &[u8], status: Option<&[u8]>) -> Result<Option<UidValidity
     Ok(parsed)
 }
 
-fn connection(during: &'static str, cause: ConnectionCause) -> MailError {
-    MailError::Connection { during, cause }
-}
-
-fn io_error(during: &'static str, e: &io::Error) -> MailError {
-    let cause = match e.kind() {
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => ConnectionCause::TimedOut,
-        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => ConnectionCause::Closed,
-        // rustls reports certificate and protocol failures as invalid data.
-        io::ErrorKind::InvalidData => ConnectionCause::Tls,
-        kind => ConnectionCause::Io(kind),
-    };
-    connection(during, cause)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
     Ok,
@@ -435,158 +206,13 @@ impl Reply {
     }
 }
 
-/// A command's time bounds: it fails after `quiet` without a byte, or at `deadline`, which
-/// starts `timeout` ahead and moves on by `1 / MIN_RATE` s per byte received, up to `cap`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Budget {
-    quiet: Duration,
-    deadline: Instant,
-    cap: Instant,
-}
-
-impl Budget {
-    /// From `now`: `timeout` of silence or in total, extended for up to `bytes` received.
-    fn new(now: Instant, timeout: Duration, bytes: u64) -> Self {
-        let deadline = now + timeout;
-        Self {
-            quiet: timeout,
-            deadline,
-            cap: deadline + earned(bytes),
-        }
-    }
-
-    fn received(&mut self, bytes: usize) {
-        self.deadline = (self.deadline + earned(bytes as u64)).min(self.cap);
-    }
-
-    /// How long the next read may wait from `now`; zero once the deadline passed.
-    fn wait(&self, now: Instant) -> Duration {
-        self.deadline.saturating_duration_since(now).min(self.quiet)
-    }
-}
-
-/// The time `bytes` earn at [`MIN_RATE`].
-fn earned(bytes: u64) -> Duration {
-    Duration::from_secs(bytes / MIN_RATE)
-        + Duration::from_micros((bytes % MIN_RATE) * 1_000_000 / MIN_RATE)
-}
-
-/// The TLS connection with a read buffer and the current command's time bounds.
 struct Conn<'a> {
-    stream: StreamOwned<ClientConnection, TcpStream>,
-    buf: Vec<u8>,
-    budget: Budget,
-    stop: &'a Stop,
-    _watched: Watched<'a>,
-    /// The connection can no longer be used.
-    broken: bool,
+    transport: Transport<'a>,
     /// First value announced in the session; SELECT must itself confirm it.
     validity: Option<UidValidity>,
 }
 
 impl Conn<'_> {
-    fn fail(&mut self, during: &'static str, e: &io::Error) -> MailError {
-        self.broken = true;
-        if self.stop.is_stopped() {
-            MailError::Stopped
-        } else {
-            io_error(during, e)
-        }
-    }
-
-    fn send(&mut self, during: &'static str, bytes: &[u8]) -> Result<(), MailError> {
-        let sent = self
-            .stream
-            .write_all(bytes)
-            .and_then(|()| self.stream.flush());
-        sent.map_err(|e| self.fail(during, &e))
-    }
-
-    /// Reads more plaintext within the time bounds. A probe returns false if the socket
-    /// would block. TLS is driven one read at a time, even while one record trickles in.
-    fn fill(&mut self, during: &'static str, probe: bool) -> Result<bool, MailError> {
-        let mut chunk = [0u8; 16 * 1024];
-        loop {
-            match self.stream.conn.reader().read(&mut chunk) {
-                Ok(0) => return Err(self.closed(during)),
-                Ok(n) => {
-                    self.buf.extend_from_slice(&chunk[..n]);
-                    return Ok(true);
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                Err(e) => return Err(self.fail(during, &e)),
-            }
-            // Handshake messages, alerts and key updates.
-            while self.stream.conn.wants_write() {
-                let written = self.stream.conn.write_tls(&mut self.stream.sock);
-                written.map_err(|e| self.fail(during, &e))?;
-            }
-            let remaining = self.budget.wait(Instant::now());
-            if remaining.is_zero() {
-                self.broken = true;
-                return Err(connection(during, ConnectionCause::TimedOut));
-            }
-            let mode = if probe {
-                self.stream.sock.set_nonblocking(true)
-            } else {
-                self.stream.sock.set_read_timeout(Some(remaining))
-            };
-            mode.map_err(|e| self.fail(during, &e))?;
-            let read = self.stream.conn.read_tls(&mut self.stream.sock);
-            if probe {
-                self.stream
-                    .sock
-                    .set_nonblocking(false)
-                    .map_err(|e| self.fail(during, &e))?;
-            }
-            match read {
-                Ok(0) => return Err(self.closed(during)),
-                Err(e) if probe && e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
-                Ok(n) => self.budget.received(n),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(self.fail(during, &e)),
-            }
-            if self.stream.conn.process_new_packets().is_err() {
-                // Tell the server why, as rustls's own stream does.
-                let _ = self.stream.conn.write_tls(&mut self.stream.sock);
-                let e = io::Error::from(io::ErrorKind::InvalidData);
-                return Err(self.fail(during, &e));
-            }
-        }
-    }
-
-    fn closed(&mut self, during: &'static str) -> MailError {
-        self.broken = true;
-        if self.stop.is_stopped() {
-            MailError::Stopped
-        } else {
-            connection(during, ConnectionCause::Closed)
-        }
-    }
-
-    /// One line without its CRLF. A bare CR or LF could hide a response, so it ends the connection.
-    fn line(&mut self, during: &'static str) -> Result<Vec<u8>, MailError> {
-        let mut searched = 0;
-        loop {
-            if let Some(end) = self.buf[searched..].windows(2).position(|w| w == b"\r\n") {
-                let end = searched + end;
-                if end > MAX_LINE || self.buf[..end].iter().any(|b| matches!(b, b'\r' | b'\n')) {
-                    self.broken = true;
-                    return Err(connection(during, ConnectionCause::Protocol));
-                }
-                let line = self.buf[..end].to_vec();
-                self.buf.drain(..end + 2);
-                return Ok(line);
-            }
-            if self.buf.strip_suffix(b"\r").unwrap_or(&self.buf).len() > MAX_LINE {
-                self.broken = true;
-                return Err(connection(during, ConnectionCause::Protocol));
-            }
-            searched = self.buf.len().saturating_sub(1);
-            self.fill(during, false)?;
-        }
-    }
-
     /// One response, at most `room` bytes including bookkeeping. Only a body fetch may
     /// read a literal, at most the requested limit. Only its known UID can yield `TooLarge`.
     fn response(
@@ -596,7 +222,7 @@ impl Conn<'_> {
         body: Option<(Uid, u64)>,
         room: u64,
     ) -> Result<Line, MailError> {
-        let line = self.line(during)?;
+        let line = self.transport.line(during, MAX_LINE)?;
         let (tagged, status) = if let Some(text) = line.strip_prefix(b"* ") {
             (None, Some(text))
         } else if line.starts_with(b"+") {
@@ -643,7 +269,7 @@ impl Conn<'_> {
         if size > limit || held > room {
             return Err(
                 if size > limit && before.uid == Some(u64::from(uid.get())) {
-                    self.broken = true;
+                    self.transport.broken = true;
                     MailError::TooLarge { size }
                 } else {
                     self.protocol(during)
@@ -651,14 +277,16 @@ impl Conn<'_> {
             );
         }
         let size = usize::try_from(size).expect("bounded by limit");
-        self.buf.reserve(size.saturating_sub(self.buf.len()));
-        while self.buf.len() < size {
-            self.fill(during, false)?;
+        self.transport
+            .buf
+            .reserve(size.saturating_sub(self.transport.buf.len()));
+        while self.transport.buf.len() < size {
+            self.transport.fill(during, false)?;
         }
-        let rest = self.buf.split_off(size);
-        let mut bytes = std::mem::replace(&mut self.buf, rest);
+        let rest = self.transport.buf.split_off(size);
+        let mut bytes = std::mem::replace(&mut self.transport.buf, rest);
         bytes.shrink_to_fit();
-        let suffix = self.line(during)?;
+        let suffix = self.transport.line(during, MAX_LINE)?;
         self.check_validity(&suffix, None, during)?;
         held = held.saturating_add(suffix.len() as u64);
         if held > room {
@@ -705,7 +333,7 @@ impl Conn<'_> {
     }
 
     fn protocol(&mut self, during: &'static str) -> MailError {
-        self.broken = true;
+        self.transport.broken = true;
         connection(during, ConnectionCause::Protocol)
     }
 }
@@ -775,20 +403,22 @@ impl ImapSession<'_> {
 
     /// Sends `command` under a fresh tag, which it returns, and starts its time bounds.
     fn begin(&mut self, during: &'static str, command: &str) -> Result<String, MailError> {
-        if self.conn.broken {
+        if self.conn.transport.broken {
             return Err(connection(during, ConnectionCause::Closed));
         }
         let settings = self.mailbox.settings;
         // Handle UIDVALIDITY behind the last reply; bytes still in flight cannot be seen.
-        self.conn.budget = Budget::new(Instant::now(), settings.timeout, 0);
-        while !self.conn.buf.is_empty() || self.conn.fill(during, true)? {
+        self.conn.transport.budget = Budget::new(Instant::now(), settings.timeout, 0);
+        while !self.conn.transport.buf.is_empty() || self.conn.transport.fill(during, true)? {
             let response = self.conn.response(during, None, None, MAX_REPLY)?;
             self.notice(&response.line, during)?;
         }
         self.tag += 1;
         let tag = format!("h{}", self.tag);
-        self.conn.budget = Budget::new(Instant::now(), settings.timeout, settings.max_bytes);
+        self.conn.transport.budget =
+            Budget::new(Instant::now(), settings.timeout, settings.max_bytes);
         self.conn
+            .transport
             .send(during, format!("{tag} {command}\r\n").as_bytes())?;
         Ok(tag)
     }
@@ -796,7 +426,7 @@ impl ImapSession<'_> {
     /// Notes an untagged line and returns any parsed FETCH metadata.
     fn notice(&mut self, line: &[u8], during: &'static str) -> Result<Option<Fetch>, MailError> {
         if line.starts_with(b"* BYE") {
-            return Err(self.conn.closed(during));
+            return Err(self.conn.transport.closed(during));
         }
         if let Some(count) = untagged_count(line, b"EXISTS") {
             self.new_mail |= count > self.exists;
@@ -1221,7 +851,7 @@ impl InboxSession for ImapSession<'_> {
         let tag = self.begin(during, "IDLE")?;
         let mut started = false;
         let renewal = self.mailbox.idle_renewal;
-        self.conn.budget = Budget::new(Instant::now(), renewal, 0);
+        self.conn.transport.budget = Budget::new(Instant::now(), renewal, 0);
         loop {
             let response = match self.conn.response(during, Some(&tag), None, MAX_REPLY) {
                 Ok(response) => response,
@@ -1243,16 +873,16 @@ impl InboxSession for ImapSession<'_> {
                 if self.new_mail {
                     break;
                 }
-                self.conn.budget = Budget::new(Instant::now(), renewal, 0);
+                self.conn.transport.budget = Budget::new(Instant::now(), renewal, 0);
             } else if started && self.new_mail {
                 break;
             }
         }
         // A renewal timeout leaves any partial line buffered, outside a literal; the stream
         // itself is intact.
-        self.conn.broken = false;
-        self.conn.budget = Budget::new(Instant::now(), self.mailbox.settings.timeout, 0);
-        self.conn.send(during, b"DONE\r\n")?;
+        self.conn.transport.broken = false;
+        self.conn.transport.budget = Budget::new(Instant::now(), self.mailbox.settings.timeout, 0);
+        self.conn.transport.send(during, b"DONE\r\n")?;
         self.finish(during, &tag, None)?.ok(during)
     }
 }
@@ -1261,7 +891,14 @@ impl InboxSession for ImapSession<'_> {
 mod tests {
     use super::*;
     use hex_application::InboxSession;
+    use rustls::StreamOwned;
     use std::fs;
+    use std::{
+        io::{self, Read, Write},
+        net::TcpStream,
+        path::Path,
+        sync::Mutex,
+    };
 
     #[test]
     fn size_fetch_items_are_read_by_name_without_literal_framing_rules() {
@@ -1515,27 +1152,6 @@ mod tests {
     }
 
     #[test]
-    fn a_command_may_run_long_while_bytes_arrive_but_not_past_its_cap() {
-        let start = Instant::now();
-        let second = Duration::from_secs(1);
-        let mut budget = Budget::new(start, second, 4 * MIN_RATE);
-        assert_eq!(budget.wait(start), second);
-        // Silence ends a command after `timeout`, however much it may still earn.
-        assert_eq!(budget.wait(start + second), Duration::ZERO);
-        // Each MIN_RATE bytes earn a second: the deadline moves to 4 s, but each read may
-        // still be silent for 1 s at most.
-        budget.received(MIN_RATE as usize * 3);
-        assert_eq!(budget.wait(start + 2 * second), second);
-        assert_eq!(budget.wait(start + 3 * second + second / 2), second / 2);
-        assert_eq!(budget.wait(start + 4 * second), Duration::ZERO);
-        // The cap: 1 s plus 4 s earned at most, however much arrives.
-        budget.received(MIN_RATE as usize * 10);
-        assert_eq!(budget.deadline, start + 5 * second);
-        assert_eq!(budget.wait(start + 5 * second), Duration::ZERO);
-        assert_eq!(earned(MIN_RATE / 2), second / 2);
-    }
-
-    #[test]
     fn stopping_wakes_a_long_sleep_at_once() {
         let stop = Arc::new(Stop::new());
         let sleeper = stop.clone();
@@ -1561,22 +1177,7 @@ mod tests {
         + Send
         + 'static,
     ) -> (u16, Received, std::thread::JoinHandle<()>) {
-        use rustls::pki_types::PrivateKeyDer;
-        let fixtures =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../hex-server/tests/fixtures/tls");
-        let certs = CertificateDer::pem_file_iter(fixtures.join("server.pem"))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let key = PrivateKeyDer::from_pem_file(fixtures.join("server.key")).unwrap();
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
-        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .unwrap();
+        let tls = crate::mail_transport::fixture_server_config();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let received = Received::default();
@@ -1584,7 +1185,7 @@ mod tests {
         let thread = std::thread::spawn(move || {
             let socket = listener.accept().unwrap().0;
             socket.set_nodelay(true).unwrap();
-            let conn = rustls::ServerConnection::new(Arc::new(tls)).unwrap();
+            let conn = rustls::ServerConnection::new(tls).unwrap();
             let mut stream = StreamOwned::new(conn, socket);
             let (mut buf, mut tag) = (Vec::new(), String::new());
             let mut chunk = [0u8; 4096];
@@ -1786,7 +1387,7 @@ mod tests {
         let wire_len = written
             .recv_timeout(timeout)
             .expect("peer did not send tail");
-        let socket = &session.conn.stream.sock;
+        let socket = &session.conn.transport.stream.sock;
         let mut peek = vec![0u8; wire_len];
         let deadline = Instant::now() + timeout;
         // A peer flush only queues bytes for sending; wait for the full tail at the client.
@@ -2032,15 +1633,16 @@ mod tests {
             if split {
                 session
                     .conn
+                    .transport
                     .send("test", b"h99 UID SEARCH ALL\r\n")
                     .unwrap();
             }
-            session.conn.buf.resize(len, b'x');
-            session.conn.buf.push(b'\r');
+            session.conn.transport.buf.resize(len, b'x');
+            session.conn.transport.buf.push(b'\r');
             if !split {
-                session.conn.buf.push(b'\n');
+                session.conn.transport.buf.push(b'\n');
             }
-            let result = session.conn.line("test");
+            let result = session.conn.transport.line("test", MAX_LINE);
             if accepted {
                 assert_eq!(result.unwrap().len(), len);
                 session.list().unwrap();
